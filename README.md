@@ -1733,6 +1733,47 @@ follows every play the way the automatic exits would. Its settings are in
 * Every run is summarised in `data/research/replay_runs.jsonl`, so the records
   can be followed from one run to the next.
 
+### The event-study bench and the ledger of tests
+
+The replay can only re-test the chart setups. A question of another kind - *what does a stock do
+over the days after something became known?* - goes to `research/event_study.py`. It takes a table
+of events (a stock, the moment the information was public, a side, a tag) and treats every one alike:
+
+* **Entry** at the open of the first session that opens after the information was public - never
+  the session it came out in, so a time that is hours off can put an event on the wrong day but
+  cannot let a test trade before the market knew.
+* **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st.
+* **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
+* **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings.
+* **Ranges from whole weeks**: events bunch in earnings seasons and on days the whole market
+  moves, so every range and chance of luck comes from resampling calendar weeks, not single trades.
+
+A test passes four marks or it doesn't: its group beats the control by more than luck; the group
+itself makes money after costs; the gap survives dealing the tags out again within the same week
+and stratum (so the tag isn't standing in for, say, a bigger move); and it is still above zero
+without its best stock and its best week. Too few events is "cannot say".
+
+Nothing runs unless it was written down first. `research/ledger.py` keeps
+`data/research/ledger.jsonl`, a file that only grows: a line when a rule is written down (the
+question in plain words, a hash of the rule's code and settings, the sessions and stocks, and how
+many tests those sessions have carried so far) and a line with the result once it has run.
+`event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or the
+settings is a new rule - and a rule that already has its result. Every earlier test on the same
+sessions divides the 5% allowance for luck, because the more rules are tried the luckier the best
+one looks. Each line carries the hash of the line before, so an edited or deleted line stops the
+ledger until someone has looked.
+
+```python
+from autotradebot.research import event_study as es
+from autotradebot.research.ledger import Ledger
+
+test = es.EventTest(question="Do stocks keep going for five sessions after ...?",
+                    sources=("path/to/the_rule.py",), first_session=first, last_session=last,
+                    stocks=tuple(symbols), decides=es.Decides("news", "control", horizon=5))
+es.register(test, Ledger())                      # write the rule down; nothing is computed
+line, outcomes = es.run(test, Ledger(), events, candles, spy)     # once
+```
+
 ## Reports — every session, the market and the bot
 
 At `journal.review_at` (16:15 ET) the bot writes a report on the session, kept in
@@ -2019,7 +2060,8 @@ autotradebot/
   strategies/              base (shared indicators, Douglas-framed explanations) + registry + technical + fundamental
                            + insider + statistical (Chan's gap and earnings setups)
   quant/                   the books' models in numpy: stationarity, cointegration, volatility, regime, sizing, bands, readings
-  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report
+  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report,
+                           the event-study bench on daily candles and the ledger of tests
   signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, the signal book
   pairs/                   pairs trading: the model, the finder, the backtest and the desk that trades both legs
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans
