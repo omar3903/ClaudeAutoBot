@@ -5,6 +5,7 @@
    marked "≈" and "est." wherever it is part of a figure. */
 import { $, $$, api, count, escapeHtml, num, plural, store } from "./util.js";
 import { sheet, sheetOpen } from "./sheet.js";
+import { stratLabel } from "./strategies.js";
 
 const VENUE = "results.venue", LEFT_OUT = "results.left_out";
 let data = null, selected = store.get(VENUE);
@@ -126,7 +127,28 @@ function venueHTML(v) {
         <td class="num ${tone(t.gross)}">${usd(t.gross)}</td><td class="num">${commissions(t)}</td>
         <td class="num ${tone(t.net)}">${approx(t)}${usd(t.net)}</td><td class="num ${tone(t.pct)}">${approx(t)}${inPct(t.pct)}</td>
         <td class="num ${tone(t.r)}">${approx(t)}${inR(t.r)}</td><td></td></tr>
-    </table>` : `<div class="empty">No closed trades at this account${t.left_out ? " besides the ones left out of statistics" : ""}.</div>`}`;
+    </table>` : `<div class="empty">No closed trades at this account${t.left_out ? " besides the ones left out of statistics" : ""}.</div>`}
+    ${setupsHTML(v.setups || [])}`;
+}
+
+/* The account's trades by setup. Beside the average R, the two figures it leaves out: what the trades made per
+   dollar they risked - an average R counts a small trade like a big one - and what they made a session. */
+function setupsHTML(rows) {
+  if (!rows.length) return "";
+  const est = s => s.estimated ? "≈ " : "";
+  return `<h4>By setup</h4>
+    <p class="muted">After commissions, like the sessions above. The average R counts every trade alike; the R per dollar risked is the
+      total made over the total put at risk, so a trade that risked more counts for more - when the two disagree, it is the one the account felt.</p>
+    <table class="ev-table results-table">
+      <tr><th>Setup</th><th class="num">Trades</th><th class="num" title="The trades' R, averaged">Average R</th>
+        <th class="num" data-term="r_per_dollar">R per $ risked</th><th class="num" data-term="pl_a_session">$ a session</th>
+        <th class="num" title="Sessions with one of the setup's trades closing">Sessions</th><th class="num">Net</th></tr>
+      ${rows.map(s => `<tr><td>${stratLabel(s.strategy)}</td><td class="num">${count(s.trades)} <span class="muted">${s.winners} won</span></td>
+        <td class="num ${tone(s.r_a_trade)}">${s.r_a_trade == null ? "–" : est(s) + inR(s.r_a_trade)}</td>
+        <td class="num ${tone(s.r_per_dollar)}">${s.r_per_dollar == null ? "–" : est(s) + inR(s.r_per_dollar)}</td>
+        <td class="num ${tone(s.pl_a_session)}">${s.pl_a_session == null ? "–" : est(s) + usd(s.pl_a_session)}</td>
+        <td class="num">${count(s.sessions)}</td><td class="num ${tone(s.pl)}">${est(s)}${usd(s.pl)}</td></tr>`).join("")}
+    </table>`;
 }
 
 function sessionRow(r) {

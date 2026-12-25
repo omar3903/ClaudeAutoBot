@@ -211,3 +211,66 @@ def test_the_pl_summary_gives_each_account_its_own_figures(own_db):
     broker = s["by_venue"]["ibkr-paper"]
     assert (broker["n_closed"], broker["realized_total"], broker["win_rate"], broker["profit_factor"]) == (2, 1200.0, 50.0, 4.0)
     assert (s["n_closed"], s["realized_total"]) == (3, 1600.0)                  # every account's, as before
+
+
+# ---------------------------------------------------------------- beside a setup's average R
+def test_r_per_dollar_risked_can_point_the_other_way_from_the_average_r():
+    from autotradebot.research.results import money_record
+
+    # a small trade that won and a big one that lost: +0.2R on average, and money lost
+    small = _trade("t1", MON, 90.0, qty=100, entry=50.0, stop=49.0)        # $100 at risk, +0.9R
+    big = _trade("t2", TUE, -150.0, qty=300, entry=50.0, stop=49.0)        # $300 at risk, -0.5R
+    assert (small["r_multiple"] + big["r_multiple"]) / 2 == pytest.approx(0.2)
+    rows = [{"pl": t["realized_pl"], "risk": dollars_at_risk(t), "session": session_of(t)} for t in (small, big)]
+    assert money_record(rows) == {"pl": -60.0, "risk": 400.0, "sessions": 2, "r_per_dollar": -0.15, "pl_a_session": -30.0}
+    # a record with no stop of its own has money and no risk: in the dollars, not in the R per dollar
+    with_leg = money_record([*rows, {"pl": 40.0, "risk": 0.0, "session": TUE}])
+    assert (with_leg["pl"], with_leg["r_per_dollar"], with_leg["sessions"], with_leg["pl_a_session"]) == (-20.0, -0.15, 2, -10.0)
+    assert money_record([]) == {"pl": 0.0, "risk": 0.0, "sessions": 0, "r_per_dollar": None, "pl_a_session": None}
+    assert money_record([{"pl": None, "risk": 0.0, "session": None}])["sessions"] == 0     # a row with no money in it
+
+
+def test_each_setups_real_trades_carry_their_dollars_a_session_and_r_per_dollar_risked():
+    from autotradebot.research.journal import live_records, strategy_table
+
+    trades = [_trade("t1", MON, 90.0, qty=100), _trade("t2", TUE, -150.0, qty=300), _trade("t3", TUE, -30.0, qty=100),
+              {"strategy": "pairs", "r_multiple": 0.5}]                    # a pair trade's row: an R and no money
+    live = live_records(trades)
+    record = live["setup_a"]
+    assert (record["trades"], record["expectancy_r"]) == (3, round((0.9 - 0.5 - 0.3) / 3, 3))
+    assert (record["pl"], record["risk"], record["sessions"]) == (-90.0, 500.0, 2)
+    assert (record["r_per_dollar"], record["pl_a_session"]) == (-0.18, -45.0)          # -90 / 500, -90 / 2 sessions
+    assert (live["pairs"]["trades"], live["pairs"]["r_per_dollar"], live["pairs"]["pl_a_session"]) == (1, None, None)
+
+    [row] = [r for r in strategy_table(live, {}, {}, {"setup_a": "Setup A"}) if r["strategy"] == "setup_a"]
+    assert (row["live_trades"], row["live_r"], row["live_r_per_dollar"], row["live_pl_a_session"], row["live_sessions"],
+            row["live_pl"]) == (3, record["expectancy_r"], -0.18, -45.0, 2, -90.0)
+
+
+def test_the_results_page_lists_each_setup_at_an_account_after_commissions():
+    trades = [_trade("t1", MON, 90.0, qty=100), _trade("t2", TUE, -150.0, qty=300),
+              _trade("t3", TUE, 400.0, strategy="setup_b", fees=4.0), _trade("t4", TUE, 999.0, strategy="setup_b", excluded=True)]
+    out = build_results(trades, RATE)["venues"][0]["setups"]
+    assert [row["strategy"] for row in out] == ["setup_a", "setup_b"]                 # the most traded first
+    a, b = out
+    # setup_a: no fee on record, so each order's $1.00 or $1.50 is estimated and comes off: 90-2 and -150-3
+    assert (a["trades"], a["winners"], a["estimated"], a["pl"], a["risk"], a["sessions"]) == (2, 1, 2, -65.0, 400.0, 2)
+    assert (a["r_per_dollar"], a["pl_a_session"]) == (-0.163, -32.5)                  # -65 / 400, -65 / 2
+    assert a["r_a_trade"] == pytest.approx((0.88 - 0.51) / 2, abs=1e-3)
+    assert (b["trades"], b["estimated"], b["pl"], b["r_per_dollar"], b["pl_a_session"]) == (1, 0, 400.0, 0.4, 400.0)
+    counted_in = build_results(trades, RATE, include_left_out=True)["venues"][0]["setups"]
+    assert [(row["strategy"], row["trades"]) for row in counted_in] == [("setup_a", 2), ("setup_b", 2)]
+
+
+def test_a_review_from_before_the_money_columns_gets_them_only_where_the_trades_still_match():
+    from autotradebot.research.journal import with_money
+
+    trades = [_trade("t1", MON, 90.0, qty=100), _trade("t2", TUE, -150.0, qty=300)]
+    old = {"strategies": [{"strategy": "setup_a", "live_trades": 2, "live_r": 0.2, "replay_trades": 40},
+                          {"strategy": "setup_b", "live_trades": 3, "live_r": 0.1, "replay_trades": 10},
+                          {"strategy": "setup_c", "live_trades": 0, "live_r": None, "replay_trades": 5}]}
+    a, b, c = with_money(old, trades)["strategies"]
+    assert (a["live_trades"], a["live_r"], a["live_r_per_dollar"], a["live_pl_a_session"]) == (2, 0.2, -0.15, -30.0)
+    assert "live_pl_a_session" not in b and "live_pl_a_session" not in c      # its trades aren't the ones on record now
+    new = {"strategies": [{**a}]}
+    assert with_money(new, []) == new                                          # already has them: left as it is

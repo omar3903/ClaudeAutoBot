@@ -12,6 +12,9 @@ the built-in simulator - and for each session a trade closed in:
   the session opened, and in R;
 * the running total.
 
+Under the sessions, each setup's trades at that account: their average R, and beside it what an
+average R leaves out - the R per dollar risked and the dollars a session (money_record).
+
 A record the owner marked as left out of statistics is counted in none of it; each session says how
 many it leaves out and what they came to, and the page can count them again.
 
@@ -176,6 +179,46 @@ def totals(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "r_a_trade": round(total["r"] / total["r_trades"], 3) if total["r_trades"] else None}
 
 
+def money_record(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """What an average R leaves out, for a group of closed trades given as ``{"pl", "risk", "session"}`` rows:
+
+    * ``r_per_dollar`` - R per dollar risked: the total profit over the total dollars at risk. An average R counts
+      every trade alike, whatever it risked; when the size differs from trade to trade (a tight stop hits the
+      position cap and risks less) the two can even point opposite ways, and this is the one the account felt.
+      Over the trades with a stop of their own; None when none has one.
+    * ``pl_a_session`` - the total profit over the sessions that had a closed trade of the group (``sessions``).
+    """
+    rows = [row for row in rows if row.get("pl") is not None]
+    risked = [row for row in rows if row.get("risk")]
+    risk = sum(float(row["risk"]) for row in risked)
+    total = sum(float(row["pl"]) for row in rows)
+    sessions = len({row["session"] for row in rows if row.get("session") is not None})
+    return {"pl": round(total, 2), "risk": round(risk, 2), "sessions": sessions,
+            "r_per_dollar": round(sum(float(row["pl"]) for row in risked) / risk, 3) if risk > 0 else None,
+            "pl_a_session": round(total / sessions, 2) if sessions else None}
+
+
+def setup_rows(trades: Sequence[Mapping[str, Any]], rate: FeeRate, include_left_out: bool = False) -> List[Dict[str, Any]]:
+    """One account's closed trades by setup, the most traded first: how many, their average R, and beside it the
+    R per dollar risked and the dollars a session (money_record) - all after commissions, estimated ones included
+    (``estimated``: how many of the setup's trades carry an estimate)."""
+    by_setup: Dict[str, List[Dict[str, Any]]] = {}
+    for t in trades:
+        if t.get("realized_pl") is None or (t.get("excluded") and not include_left_out):
+            continue
+        money = costed(t, rate)
+        by_setup.setdefault(t.get("strategy") or "?", []).append(
+            {"pl": money["net"], "risk": money["risk"], "session": session_of(t), "r": money["r"],
+             "estimated": money["fees_est"] > 0})
+    out = []
+    for key, rows in by_setup.items():
+        rs = [row["r"] for row in rows if row["r"] is not None]
+        out.append({"strategy": key, "trades": len(rows), "winners": sum(1 for row in rows if row["pl"] > 0),
+                    "r_a_trade": round(sum(rs) / len(rs), 3) if rs else None,
+                    "estimated": sum(1 for row in rows if row["estimated"]), **money_record(rows)})
+    return sorted(out, key=lambda row: (-row["trades"], row["strategy"]))
+
+
 def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate(), *,
                   equity_at: Optional[Callable[[str, dt.date], Optional[float]]] = None,
                   labels: Optional[Callable[[str], str]] = None, current: Optional[str] = None,
@@ -193,6 +236,6 @@ def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate()
                             equity_at=(lambda day, v=venue: equity_at(v, day)) if equity_at is not None else None)
         venues.append({"venue": venue, "label": labels(venue) if labels is not None else venue,
                        "current": venue == current, "simulator": venue == SIMULATOR, "rows": rows,
-                       "total": totals(rows)})
+                       "total": totals(rows), "setups": setup_rows(by_venue[venue], rate, include_left_out)})
     return {"venues": venues, "rate": asdict(rate), "include_left_out": bool(include_left_out),
             "fees_since": fees_since.isoformat() if fees_since else None}

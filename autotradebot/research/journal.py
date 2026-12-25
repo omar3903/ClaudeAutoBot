@@ -46,6 +46,7 @@ from ..scanner.noise import LABELS as NOISE_LABELS
 from ..util import clock
 from .features import play_features
 from .replay import ReplaySettings, shadow_trade
+from .results import dollars_at_risk, money_record, session_of
 from .significance import welch_t
 
 log = logging.getLogger(__name__)
@@ -104,10 +105,14 @@ def live_records(trades: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, Any
     statistics isn't one of them - so it is in no evidence weight, no stated odds and no half-Kelly size either,
     which are all made from these."""
     by_strategy: Dict[str, List[float]] = {}
+    money: Dict[str, List[Dict[str, Any]]] = {}
     for t in counted(trades):
         if t.get("r_multiple") is not None:
             by_strategy.setdefault(t["strategy"], []).append(round(float(t["r_multiple"]), 4))
-    return {key: {**_stats(rs), "r": rs} for key, rs in by_strategy.items()}
+            # the money behind the R, as booked (a pair trade's row carries none): see results.money_record
+            money.setdefault(t["strategy"], []).append(
+                {"pl": t.get("realized_pl"), "risk": dollars_at_risk(t), "session": session_of(t)})
+    return {key: {**_stats(rs), "r": rs, **money_record(money[key])} for key, rs in by_strategy.items()}
 
 
 def _risk_per_share(t: Mapping[str, Any]) -> float:
@@ -527,8 +532,25 @@ def strategy_table(live: Mapping[str, Mapping[str, Any]], replay: Mapping[str, M
 
 
 def _real_columns(real: Mapping[str, Any]) -> Dict[str, Any]:
-    """A setup's real-trade record (one of live_records) as the table's columns."""
-    return {"live_trades": real.get("trades", 0), "live_r": real.get("expectancy_r")}
+    """A setup's real-trade record (one of live_records) as the table's columns: how many, their average R,
+    and beside it the R per dollar risked and the dollars a session, over the sessions that had one."""
+    return {"live_trades": real.get("trades", 0), "live_r": real.get("expectancy_r"),
+            "live_r_per_dollar": real.get("r_per_dollar"), "live_pl_a_session": real.get("pl_a_session"),
+            "live_sessions": real.get("sessions", 0), "live_pl": real.get("pl")}
+
+
+def with_money(review: Mapping[str, Any], rolling: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """A review written before the per-setup table had its money columns, with them added from the same rolling
+    trades - only on the rows whose trade count still matches the records, so a figure is never set beside a
+    count it wasn't made from. Nothing else of the review changes."""
+    rows = review.get("strategies") or []
+    if not any(row.get("live_trades") and "live_pl_a_session" not in row for row in rows):
+        return dict(review)
+    live = live_records(rolling)
+    return {**review, "strategies": [
+        {**_real_columns(live[row["strategy"]]), **row}
+        if row.get("live_trades") and (live.get(row["strategy"]) or {}).get("trades") == row["live_trades"] else row
+        for row in rows]}
 
 
 def _drift(row: Dict[str, Any]) -> Dict[str, Any]:

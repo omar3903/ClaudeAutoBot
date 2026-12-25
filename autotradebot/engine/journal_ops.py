@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..research.replay import ReplaySettings
 from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, first_sightings, review_day, trade_rows,
-                                without_left_out)
+                                with_money, without_left_out)
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
 from .chart import candles
@@ -407,11 +407,17 @@ class JournalOps:
     def _as_marked(self, day: dt.date, review: Dict[str, Any]) -> Dict[str, Any]:
         """A stored review with the marks as they stand now (research/journal.py without_left_out)."""
         marked = self._left_out()
-        if not marked and not any((review.get("left_out") or {}).get(k) for k in ("day", "window")):
+        touched = marked or any((review.get("left_out") or {}).get(k) for k in ("day", "window"))
+        # a review from before the per-setup table had its money columns gets them from the same trades
+        bare = any(row.get("live_trades") and "live_pl_a_session" not in row for row in review.get("strategies") or [])
+        if not touched and not bare:
             return review                                  # nothing is marked, and nothing was when it was written
         try:
             first = min(clock.last_n_sessions(day, ROLLING_SESSIONS))
-            return without_left_out(review, {t["id"] for t in marked}, self.repo.closed_trades_between(first, day))
+            rolling = self.repo.closed_trades_between(first, day)
+            if touched:
+                review = without_left_out(review, {t["id"] for t in marked}, rolling)
+            return with_money(review, rolling)
         except Exception:  # noqa: BLE001 - the review as written is better than none
             log.debug("could not recount the review of %s", day, exc_info=True)
             return review

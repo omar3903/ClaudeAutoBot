@@ -65,7 +65,19 @@ export async function onReplayEvent(topic, p) {
   if (drawerOpen("strategies")) renderStrategies();
 }
 
-function recordLine(key) {
+/* A replayed record in dollars a session: its total R over the sessions replayed, at the risk the replay gives
+   every trade (replay.nominal_risk_usd). Every replayed trade risks the same, so its R per dollar risked is its
+   average R - unlike the real trades, whose risk differs from one to the next (Results, Reports). */
+function dollarsLine(rec, timeframe) {
+  const rp = S.replay || {}, risk = (rp.costs || {}).nominal_risk_usd;
+  const sessions = timeframe === "INTRADAY" ? rp.sessions : rp.swing_sessions;
+  if (!rec || !rec.trades || rec.total_r == null || !risk || !sessions) return "";
+  return `<div class="record muted" data-term="pl_a_session">In dollars: <b class="${rec.total_r >= 0 ? "pl-pos" : "pl-neg"}">${usd(rec.total_r * risk / sessions)} a session</b>
+    over the ${sessions} sessions replayed, at ${usd(risk)} risked on every trade (${inR(rec.total_r)} in all). Every replayed trade risks the same,
+    so its R per dollar risked is its average, ${inR(rec.expectancy_r)}.</div>`;
+}
+
+function recordLine(key, timeframe) {
   const rp = S.replay || {};
   if (!rp.ran_at) return "";
   const all = ((rp.records || {}).all || {})[key], auto = ((rp.records || {}).autopilot || {})[key];
@@ -79,7 +91,8 @@ function recordLine(key) {
   const judged = judgedText(auto && auto.trades ? auto : all);
   return `<div class="record">Replay: ${recordText(all)}${auto && auto.trades ? ` · the ones Autopilot would take: ${recordText(auto)}` : ""}${held && held.trades ? ` · held-out sessions: ${recordText(held)}` : ""}
     <span class="badge ${proven ? "good" : "warn"}" title="${escapeHtml(missing || "")}">${proven ? "proven" : "not proven"}</span></div>
-    ${judged ? `<div class="record muted">${judged}.</div>` : ""}`;
+    ${judged ? `<div class="record muted">${judged}.</div>` : ""}
+    ${dollarsLine(all, timeframe)}`;
 }
 
 /* your weight × what the record says = the weight the ranking uses */
@@ -139,7 +152,7 @@ function card(s) {
         <input type="number" min="0.1" max="3" step="0.1" value="${s.weight}" data-strat-weight="${escapeHtml(s.key)}"></label>
     </div>
     <div class="thesis">${escapeHtml(s.thesis)}</div>
-    ${recordLine(s.key)}
+    ${recordLine(s.key, s.timeframe)}
     ${weightLine(s)}
   </div>`;
 }
