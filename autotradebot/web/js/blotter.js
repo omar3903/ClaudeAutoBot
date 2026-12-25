@@ -12,6 +12,7 @@ import { loadOrders } from "./orders.js";
 import { loadPairs } from "./pairs.js";
 import { watchPrice } from "./price.js";
 import { attachTradeChart, tradeChartHTML } from "./chart.js";
+import { openResults, resultsChanged } from "./results.js";
 
 const LOADERS = {
   open: loadOpen, orders: () => loadOrders(true), history: loadHistory, stats: loadStats, watchlist: loadWatchlist,
@@ -378,26 +379,45 @@ export async function loadStats() {
   loadedAt.stats = new Date();
   const stat = (label, value, cls) => `<div class="stat"><label>${label}</label><b class="${cls || ""}">${value}</b></div>`;
   const sign = v => v >= 0 ? "pl-pos" : "pl-neg";
+  // the account orders go to now: its own trades, never added to another account's
+  const here = hereVenue(), v = (s.by_venue || {})[here] || { n_closed: 0 };
   $("#tab-stats").innerHTML = `<div class="stat-grid">
     ${stat("Realized today", usd(s.realized_today), sign(s.realized_today))}
     ${stat("Realized week", usd(s.realized_week), sign(s.realized_week))}
-    ${stat("Realized total", usd(s.realized_total), sign(s.realized_total))}
-    ${stat("Closed trades", s.n_closed)}
-    ${stat("Win rate", num(s.win_rate, 1) + "%")}
-    ${stat("Avg win", usd(s.avg_win), "pl-pos")}
-    ${stat("Avg loss", usd(s.avg_loss), "pl-neg")}
-    ${stat("Profit factor", s.profit_factor ?? "–")}
-    ${stat("Expectancy / trade", usd(s.expectancy))}
-    ${stat("Best", usd(s.best), "pl-pos")}
-    ${stat("Worst", usd(s.worst), "pl-neg")}
-  </div>` + leftOutNote(s.left_out) + byTypeHTML(s.by_type);
+    ${stat("Realized total", usd(v.realized_total ?? 0), sign(v.realized_total ?? 0))}
+    ${stat("Closed trades", v.n_closed)}
+    ${stat("Win rate", num(v.win_rate ?? 0, 1) + "%")}
+    ${stat("Avg win", usd(v.avg_win ?? 0), "pl-pos")}
+    ${stat("Avg loss", usd(v.avg_loss ?? 0), "pl-neg")}
+    ${stat("Profit factor", v.profit_factor ?? "–")}
+    ${stat("Expectancy / trade", usd(v.expectancy ?? 0))}
+    ${stat("Best", usd(v.best ?? 0), "pl-pos")}
+    ${stat("Worst", usd(v.worst ?? 0), "pl-neg")}
+  </div>
+  <p class="muted small pad-x">These are the trades of <b>${escapeHtml(VENUE_SHORT[here] || here)}</b>, the account orders go to now, as booked:
+    after the commissions on record, before any that were never recorded.
+    <button class="ghost mini" id="stats-results">Results: session by session, after commissions</button></p>`
+    + leftOutNote(s.left_out) + byVenueHTML(s.by_venue, here) + byTypeHTML(s.by_type);
+  $("#stats-results").onclick = openResults;
+}
+
+/* Every account's closed trades, each by itself: the built-in simulator's and a broker's were never the same
+   money, so they aren't added up. */
+function byVenueHTML(bv, here) {
+  const rows = Object.entries(bv || {});
+  if (rows.length < 2) return "";
+  return `<table><thead><tr><th>Closed trades by account</th><th class="num">Closed</th><th class="num">Realized</th>
+    <th class="num">Win rate</th><th class="num">Expectancy / trade</th></tr></thead><tbody>${rows.map(([venue, r]) =>
+    `<tr><td>${escapeHtml(VENUE_SHORT[venue] || venue)}${venue === here ? ` <span class="muted">· orders go here now</span>` : ""}</td>
+      <td class="num">${r.n_closed}</td><td class="num ${r.realized_total >= 0 ? "pl-pos" : "pl-neg"}">${usd(r.realized_total)}</td>
+      <td class="num">${num(r.win_rate, 1)}%</td><td class="num">${usd(r.expectancy)}</td></tr>`).join("")}</tbody></table>`;
 }
 
 /* The records marked as left out of statistics: said under the figures they aren't in. Today's and the week's
    P/L are the account's money and count every record. */
 function leftOutNote(l) {
   if (!l || !l.trades) return "";
-  return `<p class="muted small pad-x">${plural(l.trades, "record")} marked as left out of statistics (${usd(l.realized_pl)} between them)
+  return `<p class="muted small pad-x">${plural(l.trades, "record")} marked as left out of statistics (${usd(l.realized_pl)}${l.trades === 1 ? "" : " between them"})
     ${l.trades === 1 ? "isn't" : "aren't"} in these figures, except today's and the week's P/L. The mark is set on a trade's own record (Trade history).</p>`;
 }
 
@@ -594,6 +614,7 @@ function confirmStatistics(t) {
 export function statisticsChanged() {
   if (tabVisible("history")) loadHistory();
   if (tabVisible("stats")) loadStats();
+  resultsChanged();
 }
 
 export function recordGone(ids) {

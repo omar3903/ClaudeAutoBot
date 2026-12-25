@@ -13,6 +13,7 @@ import { indexStrategies, onReplayEvent } from "./strategies.js";
 import { loadOrders, ordersChanged } from "./orders.js";
 import { addNotes } from "./notes.js";
 import { reportsUpdated } from "./reports.js";
+import { resultsChanged } from "./results.js";
 import { signalsUpdated } from "./signals.js";
 import { loadPairs, showPairs } from "./pairs.js";
 import { priceTicks } from "./price.js";
@@ -190,6 +191,7 @@ function handle(topic, p) {
         (t.realized_pl || 0) >= 0 ? "good" : "bad");
       if (t.id && t.id === S.recordId && drawerOpen("record")) openRecord(t.id);
       loadOpen(); loadHistory(); loadStats(); refreshState();
+      resultsChanged();
       break;
     }
     case "trade.reduced":

@@ -326,6 +326,10 @@ button.flash-bad{color:var(--short); border-color:var(--short); transition:color
 tr.clickable-row{cursor:pointer}
 .pad{padding:10px}
 .pad-x{padding:0 10px}
+.results-table td{white-space:nowrap}
+.journal .results-table th.num{text-align:right}
+.results-table tr.total td{border-top:2px solid var(--line); font-weight:700}
+.journal label.inline{margin-left:8px; white-space:nowrap}
 #modal-body label.field{display:block; margin-top:10px; font-size:12px}
 #modal-body label.field input{display:block; width:100%; margin-top:4px}
 

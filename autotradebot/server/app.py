@@ -234,6 +234,11 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     def pnl():
         return eng().pnl_summary()
 
+    # ---- results: each account's sessions, after commissions ------------------ #
+    @app.get("/api/results")
+    def results(left_out: bool = False):
+        return eng().results(include_left_out=left_out)
+
     # ---- account and routing -------------------------------------------- #
     @app.post("/api/account/refresh")
     def account_refresh():

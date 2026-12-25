@@ -690,6 +690,36 @@ class Repository:
             return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "play": play_to_dict(p) if p is not None else None}
                     for t, p in rows]
 
+    def closed_trades_with_fills(self) -> List[Dict[str, Any]]:
+        """Every closed trade, oldest first, each with its fills (``fills``: leg, shares, price and the fee
+        booked with it) and its exits averaged - what the Results page is made from (research/results.py)."""
+        with session_scope() as s:
+            rows = s.execute(select(Trade).where(Trade.status == "CLOSED").order_by(Trade.exit_time)).scalars().all()
+            ids = [t.id for t in rows]
+            fills: Dict[str, List[Dict[str, Any]]] = {}
+            for i in range(0, len(ids), _IN_CHUNK):
+                for f in s.execute(select(Fill).where(Fill.trade_id.in_(ids[i:i + _IN_CHUNK]))
+                                   .order_by(Fill.ts, Fill.id)).scalars().all():
+                    fills.setdefault(f.trade_id, []).append({"leg": f.leg, "quantity": _f(f.quantity),
+                                                             "price": _f(f.price), "commission": _f(f.commission)})
+            exits = _exit_fills(s, ids)
+            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "fills": fills.get(t.id, [])} for t in rows]
+
+    def equity_at(self, venue: str, at: dt.datetime) -> Optional[float]:
+        """What the account at ``venue`` was worth at ``at`` (naive UTC): its last snapshot up to then, else its
+        first one within the day after - None when it has neither. A snapshot is the value as the app read it:
+        an account kept in another currency moves with the exchange rate too, so this is a base for a percentage,
+        not a check on the trades' P/L."""
+        here = (AccountSnapshot.broker == venue,)
+        with session_scope() as s:
+            value = s.execute(select(AccountSnapshot.equity).where(*here, AccountSnapshot.ts <= at)
+                              .order_by(AccountSnapshot.ts.desc()).limit(1)).scalar()
+            if value is None:
+                value = s.execute(select(AccountSnapshot.equity)
+                                  .where(*here, AccountSnapshot.ts > at, AccountSnapshot.ts < at + dt.timedelta(days=1))
+                                  .order_by(AccountSnapshot.ts).limit(1)).scalar()
+        return float(value) if value is not None and float(value) > 0 else None
+
     def trades_on(self, day: dt.date) -> List[Dict[str, Any]]:
         """Trades opened or closed during the New York session ``day``, oldest first."""
         start, end = _ny_bounds(day)
@@ -834,6 +864,11 @@ class Repository:
         closed = [t for t in every if not t.excluded]
         left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None]
         pls = [float(t.realized_pl) for t in closed if t.realized_pl is not None]
+        # each account apart: the simulator's trades and a broker's were never the same money
+        at_venue: Dict[str, List[float]] = {}
+        for t in closed:
+            if t.realized_pl is not None:
+                at_venue.setdefault(t.broker or SIMULATOR, []).append(float(t.realized_pl))
         # closed trades that made or lost money, by type: a pair is one trade - its legs' P/L together, once both
         # are closed
         by_type = {k: {"closed": 0, "profit": 0, "loss": 0, "even": 0} for k in ("INTRADAY", "SWING", "PAIRS")}
@@ -848,27 +883,16 @@ class Repository:
             _count_outcome(by_type["INTRADAY" if t.timeframe == "INTRADAY" else "SWING"], float(t.realized_pl))
         for pl in pair_pl.values():
             _count_outcome(by_type["PAIRS"], pl)
-        wins = [x for x in pls if x > 0]
-        losses = [x for x in pls if x < 0]
         here = [t for t in every if t.exit_time and (not venue or (t.broker or SIMULATOR) == venue)]
         day = sum(float(t.realized_pl or 0) for t in here if day_from <= t.exit_time < until)
         week = sum(float(t.realized_pl or 0) for t in here if week_from <= t.exit_time < until)
-        gross_win = sum(wins)
-        gross_loss = abs(sum(losses))
-        n = len(pls)
         return {
-            "n_closed": n,
-            "realized_total": round(sum(pls), 2),
+            **_pl_stats(pls),
             "realized_today": round(day, 2),
             "realized_week": round(week, 2),
-            "win_rate": round(len(wins) / n * 100, 1) if n else 0.0,
-            "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
-            "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
-            "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
-            "expectancy": round(sum(pls) / n, 2) if n else 0.0,
-            "best": round(max(pls), 2) if pls else 0.0,
-            "worst": round(min(pls), 2) if pls else 0.0,
             "by_type": by_type,
+            # the same figures for each account by itself, the one asked for first
+            "by_venue": {v: _pl_stats(at_venue[v]) for v in sorted(at_venue, key=lambda v: (v != venue, v))},
             "left_out": {"trades": len(left_out), "realized_pl": round(sum(left_out), 2)},
         }
 
@@ -900,6 +924,24 @@ class Repository:
 
 _PAIR_COLUMNS = {"first": "first_symbol", "second": "second_symbol"}
 _PAIR_TIMES = ("opened_at", "closed_at", "created_at")
+
+
+def _pl_stats(pls: List[float]) -> Dict[str, Any]:
+    """The closed trades' P/L as the summary's figures: how many, what they came to, and how the winners and
+    the losers compare."""
+    wins, losses, n = [x for x in pls if x > 0], [x for x in pls if x < 0], len(pls)
+    gross_loss = abs(sum(losses))
+    return {
+        "n_closed": n,
+        "realized_total": round(sum(pls), 2),
+        "win_rate": round(len(wins) / n * 100, 1) if n else 0.0,
+        "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
+        "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
+        "profit_factor": round(sum(wins) / gross_loss, 2) if gross_loss else None,
+        "expectancy": round(sum(pls) / n, 2) if n else 0.0,
+        "best": round(max(pls), 2) if pls else 0.0,
+        "worst": round(min(pls), 2) if pls else 0.0,
+    }
 
 
 def _count_outcome(tally: Dict[str, int], pl: float) -> None:
