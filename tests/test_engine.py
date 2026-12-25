@@ -531,6 +531,11 @@ def test_the_session_the_daily_replay_ran_for_survives_a_restart(engine, tmp_pat
         again.stop()
 
 
+def test_the_replays_earnings_history_reads_sec_times_the_way_the_news_does(engine, tmp_path):
+    assert engine.earnings._times is engine.signals.accepted        # one reader, so a filing's page is asked once
+    assert engine.signals.accepted.path == tmp_path / "data" / "signals" / "sec_accepted.json"
+
+
 def test_a_replay_a_restart_interrupted_is_resumed_once_and_an_older_one_is_dropped(engine, port, monkeypatch):
     last = clock.prev_trading_day(clock.session_date())
     checkpoint = engine.replay.checkpoint

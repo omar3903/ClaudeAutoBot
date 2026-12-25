@@ -11,7 +11,9 @@ it isn't claimed.
 News: every ``news_poll_minutes`` the watched stocks - the hot list, the stocks
 held, and those with unusual insider buying - get their recent IBKR headlines,
 their 8-K filings from SEC and, with a key, Finnhub's stories. FinBERT scores new
-headlines when it is installed.
+headlines when it is installed. A new 8-K's acceptance time is taken from the filing's
+own page, once, because SEC's list of a company's filings can give it hours off
+(signals/accepted.py).
 
 After each pass the signal book is rebuilt and ``signals.updated`` published.
 """
@@ -35,6 +37,7 @@ from ..core.eventbus import BUS
 from ..data.sec_edgar import sec_ticker
 from ..data.sec_http import SEC, SecHttp
 from ..util import clock
+from .accepted import PAGE_TIMEOUT_S, AcceptanceTimes
 from .book import SignalBook, nudge
 from .calendar import EarningsCalendarFile, next_report, sessions_until
 from .edgar import (LATEST_URL, SUBMISSIONS_URL, TICKERS_URL, FilingRef, company_filings, company_tickers,
@@ -72,7 +75,8 @@ class SignalService:
                  con_ids: Callable[[Sequence[str]], Dict[str, int]],
                  finnhub_key: Callable[[], str] = lambda: os.environ.get("FINNHUB_API_KEY", ""),
                  sec: SecHttp = SEC, sentiment: Optional[HeadlineSentiment] = None,
-                 today: Callable[[], dt.date] = lambda: clock.now_ny().date(), bus: Any = BUS) -> None:
+                 today: Callable[[], dt.date] = lambda: clock.now_ny().date(),
+                 now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc), bus: Any = BUS) -> None:
         self.cfg, self.store, self.book, self.sec, self.bus = cfg, store, book, sec, bus
         self.state_path = state_path
         self.sentiment = sentiment or HeadlineSentiment()
@@ -81,7 +85,7 @@ class SignalService:
             buy_full=cfg.buy_full, sell_floor=cfg.sell_floor, sell_full=cfg.sell_full,
             unusual_buying=cfg.unusual_buying, unusual_selling=cfg.unusual_selling)
         self._watched, self._news_source, self._con_ids = watched, news_source, con_ids
-        self._finnhub_key, self._today = finnhub_key, today
+        self._finnhub_key, self._today, self._now = finnhub_key, today, now
         self._ciks: Dict[str, int] = {}
         self._ciks_on: Optional[dt.date] = None
         self._stop: Optional[threading.Event] = None
@@ -89,6 +93,10 @@ class SignalService:
         self._insiders_at = self._news_at = self._calendar_at = float("-inf")
         #: every earnings report seen (signals/calendar.py), kept next to the signals' own state
         self.calendar = EarningsCalendarFile(state_path.parent / "earnings_calendar.json")
+        #: when SEC accepted each 8-K - shared with the replay's earnings history (signals/earnings.py). A filing's
+        #: page is read with a short wait: the news poll holds up the other checks while it runs
+        self.accepted = AcceptanceTimes(state_path.parent / "sec_accepted.json",
+                                        lambda url: self.sec.text(url, timeout=PAGE_TIMEOUT_S), now=now)
         self.book.set_earnings(self.calendar.by_symbol())
         self.report: Dict[str, Any] = {"insiders": {}, "news": {}, "calendar": {}, "errors": {}}
 
@@ -269,7 +277,7 @@ class SignalService:
 
     # ---- news ------------------------------------------------------------------ #
     def poll_news(self) -> None:
-        now = dt.datetime.now(dt.timezone.utc)
+        now = self._now()
         since = now - dt.timedelta(days=self.cfg.news_lookback_days)
         symbols = list(dict.fromkeys([*self._watched(), *self.book.unusual_buying_symbols()]))[:MAX_WATCHED]
         items = self._ibkr_news(symbols, since) + self._filings(symbols, since) + self._finnhub(symbols, since)
@@ -344,7 +352,7 @@ class SignalService:
             if not cik or self._stopping():
                 continue
             try:
-                items += eight_k_news(symbol, self.sec.json(SUBMISSIONS_URL.format(cik=cik)), since)
+                items += eight_k_news(symbol, self.sec.json(SUBMISSIONS_URL.format(cik=cik)), since, self.accepted)
             except Exception as e:  # noqa: BLE001
                 log.debug("SEC 8-K filings for %s: %s", symbol, e)
         return items

@@ -7,7 +7,9 @@ import datetime as dt
 import hashlib
 import re
 from dataclasses import asdict, dataclass
-from typing import Dict, List, Mapping, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
+
+from .accepted import FILE_ONLY, AcceptanceTimes
 
 
 @dataclass
@@ -21,6 +23,7 @@ class NewsItem:
     url: str = ""
     ref: str = ""                  # the source's own id: IBKR article id, SEC accession number, Finnhub id
     items: str = ""                # an 8-K's item numbers, like "2.02,9.01"
+    time_settled: bool = False     # an SEC filing's time is beyond doubt (signals/accepted.py): a kept one follows it
 
     @property
     def key(self) -> str:
@@ -61,6 +64,10 @@ MATERIAL_ITEMS = frozenset({"1.01", "1.02", "1.03", "1.05", "2.01", "2.02", "2.0
                             "3.01", "3.02", "4.01", "4.02", "5.01", "5.02"})
 
 
+#: how many days before ``since`` a filing's date may lie for it to be looked up still
+FILED_SLACK_DAYS = 3
+
+
 def _codes(items: str) -> List[str]:
     return [c.strip() for c in (items or "").split(",") if c.strip()]
 
@@ -76,25 +83,26 @@ def eight_k_headline(items: str) -> str:
     return "8-K: " + ("; ".join(said) if said else "current report")
 
 
-def eight_k_news(symbol: str, submissions: Mapping, since: dt.datetime) -> List[NewsItem]:
-    """A company's 8-K filings accepted since ``since`` (UTC), as news, from its SEC
-    submissions file."""
+def eight_k_news(symbol: str, submissions: Mapping, since: dt.datetime,
+                 times: Optional[AcceptanceTimes] = None) -> List[NewsItem]:
+    """A company's 8-K filings accepted since ``since`` (UTC), as news, from its SEC submissions file.
+    ``times`` reads when each was accepted (signals/accepted.py) - without it, from the file alone."""
     recent = (submissions.get("filings") or {}).get("recent") or {}
     cik = int(submissions.get("cik") or 0)
+    filed = recent.get("filingDate") or []
+    # a filing is almost always dated the day SEC accepted it or a later one - now and then a day or two
+    # earlier - so one dated well before ``since`` isn't looked up
+    floor = (since - dt.timedelta(days=FILED_SLACK_DAYS)).date().isoformat()
+    accepted_at = (times or FILE_ONLY).readings(submissions,
+                                                keep=lambda i: i >= len(filed) or str(filed[i]) >= floor)
     out: List[NewsItem] = []
-    for i, form in enumerate(recent.get("form", [])):
-        if form not in ("8-K", "8-K/A"):
+    for i, accepted in accepted_at.items():
+        if accepted.at < since:
             continue
-        accepted = _utc(recent["acceptanceDateTime"][i])
-        if accepted < since:
-            continue
+        form = recent["form"][i]
         accession, items = recent["accessionNumber"][i], (recent.get("items") or [""] * (i + 1))[i] or ""
         out.append(NewsItem(
-            symbol=symbol, source="sec", provider=form, headline=eight_k_headline(items), published_at=accepted,
-            kind="filing", ref=accession, items=items,
+            symbol=symbol, source="sec", provider=form, headline=eight_k_headline(items), published_at=accepted.at,
+            kind="filing", ref=accession, items=items, time_settled=accepted.settled,
             url=f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/{recent['primaryDocument'][i]}"))
     return out
-
-
-def _utc(stamp: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(dt.timezone.utc)

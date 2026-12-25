@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from ..persistence.db import session_scope
 from ..persistence.models_orm import FilingRead, InsiderTradeLog, NewsLog
+from .accepted import UTC, superseded
 from .edgar import FilingRef
 from .form4 import BUY, InsiderTrade
 from .news import NewsItem
@@ -73,17 +74,22 @@ class SignalStore:
 
     # ---- news -------------------------------------------------------------- #
     def save_news(self, items: Sequence[NewsItem]) -> int:
-        """Keeps the stories not kept yet; returns how many were new."""
+        """Keeps the stories not kept yet; returns how many were new. An SEC filing kept already follows its
+        acceptance time where the kept one gives way: SEC's file can give a new filing a wrong time and put it
+        right later (signals/accepted.py)."""
         by_key = {i.key: i for i in items}
         if not by_key:
             return 0
         with session_scope() as s:
-            have = set(s.scalars(select(NewsLog.key).where(NewsLog.key.in_(list(by_key)))))
+            have = {row.key: row for row in s.scalars(select(NewsLog).where(NewsLog.key.in_(list(by_key))))}
             for key, i in by_key.items():
-                if key not in have:
+                row, published = have.get(key), _naive_utc(i.published_at)
+                if row is None:
                     s.add(NewsLog(key=key, symbol=i.symbol, source=i.source, provider=i.provider[:40], kind=i.kind,
                                   headline=i.headline[:500], url=i.url[:500], ref=i.ref[:80], items=i.items[:60],
-                                  published_at=_naive_utc(i.published_at)))
+                                  published_at=published))
+                elif i.source == "sec" and _gives_way(row.published_at, i):
+                    row.published_at = published
         return len(by_key) - len(have)
 
     def news(self, symbols: Optional[Iterable[str]], since: dt.datetime,
@@ -138,3 +144,12 @@ def _news_row(r: NewsLog) -> Dict[str, Any]:
 
 def _naive_utc(when: dt.datetime) -> dt.datetime:
     return when.astimezone(dt.timezone.utc).replace(tzinfo=None) if when.tzinfo else when
+
+
+def _gives_way(kept: dt.datetime, filing: NewsItem) -> bool:
+    """Whether a filing's kept time (naive UTC) gives way to the one just read: always to a settled one,
+    otherwise only where the kept time is the likelier mistake of the two (accepted.superseded)."""
+    read = _naive_utc(filing.published_at)
+    if kept == read:
+        return False
+    return filing.time_settled or kept in {_naive_utc(old) for old in superseded(read.replace(tzinfo=UTC), False)}

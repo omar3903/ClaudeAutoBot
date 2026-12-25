@@ -1406,6 +1406,27 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
 - Every 15 minutes, for the stocks held, the hot list and those with unusual insider buying (up to 40): IBKR
   headlines (on a paper account mostly Briefing.com columns and analyst actions), SEC 8-K filings (material items
   such as earnings or an officer leaving), and Finnhub stories with a free key (Connections → Company news).
+- **When an 8-K was filed** (`autotradebot/signals/accepted.py`). SEC's list of a company's filings gives each
+  one an acceptance time marked as UTC, and on a new filing the mark can't be trusted: the list has shown New
+  York's clock time under it - four or five hours early, so an earnings release filed after the close looks
+  filed at midday, before anyone could know it - at times for every filing in a company's list, and for a while
+  times as many hours late. SEC puts them right later, mostly within a day. So an 8-K dated within the last 7
+  days gets its time from the filing's own header on EDGAR: one small request per filing, made once, the answer
+  kept in `data/signals/sec_accepted.json`. A header that can't be read is asked again at the next news check,
+  then less and less often, and meanwhile the filing keeps the list's time as a guess; after three such filings
+  in a row every header is left alone for five minutes, so EDGAR being down doesn't hold up the news. An older
+  8-K is believed as listed, unless SEC takes no filing at that hour (it takes them from 6 AM to 10 PM New York
+  time) and does at that time on New York's clock, or the company's older filings show its whole list is on New
+  York's clock. One doubt is left there: in winter time a listed 1 to 3 AM is read as a 6 to 8 AM filing listed
+  early, by far the commoner, though it could be an 8 to 10 PM one listed late.
+  When a time the app kept turns out wrong, the stored filing and the replay's earnings history follow the
+  right one: always when the filing's own header gave it or SEC's hours leave no other reading, and otherwise
+  only when the kept time is the earlier of the two (the mistake seen in nearly every case). A kept time later
+  than what the list says today stays, because the list may be the one that is wrong today.
+  Times kept before this change: `python scripts/repair_sec_times.py` says what it would put right (`--apply`
+  changes it, after copying the old times and files to `data/backups/`). It settles what the stored times alone
+  prove; `--ask-sec` also checks against each filing's header the times that merely look possible, and those
+  that fit two readings.
 - Headlines are scored from -1 (negative) to +1 (positive) by FinBERT on this computer when it is installed:
   `pip install transformers torch` (about 140 MB of packages); the model itself (ProsusAI/finbert, 438 MB) is
   downloaded from Hugging Face the first time a headline is scored and cached under `~/.cache/huggingface`.
@@ -1442,8 +1463,10 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   the moment it was published, and the S&P 500 ETF's candles feed the market model), so as the store
   grows, Autopilot learns to skip them the way it learns the statistical checks. The earnings flag
   needs a calendar history the app doesn't keep.
-- They are kept in the `insider_trades`, `filings_read` and `news_items` tables, and the calendar in
-  `data/signals/earnings_calendar.json`.
+- They are kept in the `insider_trades`, `filings_read` and `news_items` tables, the calendar in
+  `data/signals/earnings_calendar.json`, the replay's earnings history (when SEC accepted each company's
+  earnings releases) in `data/signals/earnings/`, and the acceptance times read from filings' own headers in
+  `data/signals/sec_accepted.json`.
 
 **The Signals page** (header → **Signals**)
 - **Sources**: when SEC's filings and the news were last read, whether IBKR's news feeds are connected, whether a
