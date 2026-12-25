@@ -34,6 +34,11 @@ risk:
   round_lot: 1                         # share rounding
   midday_size_pct: 60                  # a day trade sized at Mid-day (12-3 pm ET) risks this % of the usual
                                        # (Aziz: lower your size mid-day, the thin choppy hours); 100 = off
+  practice_position_pct: 25            # a setup the replay hasn't proven trades at practice size: a quarter of the
+                                       # usual risk, and a position of at most this % of the per-position cap above
+                                       # (25% of 12% = 3% of the account). A day trade's stop is tight, so the
+                                       # position cap - not the risk - decides its size; without this an unproven
+                                       # setup's position is as big as a proven one's. 1-100; 100 = off
 
 scanner:
   # Once a day before the open every US stock and ADR is ranked from its daily
@@ -196,13 +201,31 @@ autopilot:
   replay_loser_r: 0.05               # ...the loss per trade that counts as losing
   cooldown_after_loss: true          # skip a ticker for the rest of the session after it stops out
   max_daily_loss_pct: 2.0            # Aziz's daily maximum loss: once today's closed trades have lost this
-                                     # % of equity, no more entries until the next session (0 = off)
+                                     # % of equity, no more entries until the next session (0 = off). A stop that
+                                     # was reached holds for the session: moving the limit changes the next one
+  daily_loss_counts_open: true       # ...counting what the open positions are losing right now too, in the regular
+                                     # session, each from its own entry (a pair's legs together; open gains don't offset)
+  rolling_loss_pct: 1.5              # the several-session stop: once the trades closed over the last
+  rolling_loss_sessions: 5           # rolling_loss_sessions sessions (today's included; closed trades only) have
+                                     # lost this % of equity, no entries until you re-arm Autopilot on the
+                                     # dashboard (0 = off). Set under the daily stop above, it is reached first
   max_giveback_pct: 30.0             # ...or once the day trades' realized gain has given back this % of its best
                                      # (Aziz: never lose more than 30% of what the morning made; swing trades
                                      # don't count; 0 = off). Either stop holds for the rest of the session
   giveback_floor_pct: 0.25           # the give-back rule only counts a peak gain of at least this % of equity
   require_catalyst: false            # true = only auto-take plays tagged gap / catalyst
   dry_run: false                     # true = log every entry it WOULD take but place nothing
+  ceilings:                          # the loosest the dashboard may set Autopilot's limits - this file only. A
+                                     # saved value above one is brought down to it at the start, and said. The
+                                     # limit's own value above is always allowed, whatever its ceiling
+    max_auto_positions: 10           # positions open at once
+    max_auto_trades_per_day: 20      # entries in a session
+    max_per_strategy: 10             # positions of one setup at once
+    max_new_per_cycle: 10            # new entries per scan cycle
+    max_daily_loss_pct: 5.0          # the daily loss stop - and with a ceiling the dashboard can't switch the stop
+                                     # off. 0 = no ceiling (0-50, and 0 switches it off)
+    rolling_loss_pct: 5.0            # the several-session stop, the same way
+    rolling_loss_sessions: 20        # ...and the most sessions it may look back over
 
 noise:
   # Signs a play is more likely noise than an edge. Flagged plays stay visible (the

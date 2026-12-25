@@ -416,6 +416,11 @@ function handle(topic, p) {
       onDailyLoss(p);
       refreshState();                             // the strip's reading says it too
       break;
+    case "autopilot.rolling_loss":
+      // the several-session stop: the strip says so, with the Re-arm button, until the owner re-arms it
+      toast(`🤖 Autopilot stopped until you re-arm it: ${p.reason || "the several-session loss stop was reached"}`, "bad");
+      refreshState();
+      break;
     case "autopilot.skipped": {
       // it tried a play and the engine's assessment or the order was refused: a note, and the play's robot
       // keeps why (the next board push carries the same) - no toast

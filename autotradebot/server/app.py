@@ -331,6 +331,10 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     def set_autopilot(body: dict):
         return _result(eng().set_autopilot(**(body or {})))
 
+    @app.post("/api/autopilot/rearm")
+    def rearm_autopilot():
+        return _result(eng().rearm_autopilot())
+
     @app.get("/api/signals")
     def signals_state():
         return eng().signals_state()

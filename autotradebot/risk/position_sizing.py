@@ -35,16 +35,24 @@ class SizingResult:
         return self.__dict__.copy()
 
 
+#: how caps_hit names the smaller per-position cap of a strategy at practice size (``practice_position``)
+PRACTICE_POSITION_LABEL = "practice size: a smaller position until the replay proves the strategy"
+
+
 def size_play(play: Play, account: Account, cfg, open_risk_used: float = 0.0,
               symbol_notional: float = 0.0, risk_pct: Optional[float] = None,
-              risk_why: Optional[str] = None, size_factor: float = 1.0) -> SizingResult:
+              risk_why: Optional[str] = None, size_factor: float = 1.0,
+              practice_position: Optional[float] = None) -> SizingResult:
     """``symbol_notional``: dollars already in this stock - shares held at the
     broker and entry orders still working. ``risk_pct``: the strategy's half-Kelly
     risk per trade (see quant/sizing.py), which can only lower the configured one.
     ``risk_why``: what set that risk, when it isn't the record's half-Kelly - the
     practice size of a strategy the replay hasn't proven - as caps_hit names it. ``size_factor``: the
     operator's position size factor (0-5), which scales the risk budget before any cap below - so the
-    open-risk ceiling, the per-stock and liquidity caps and buying power still hold at 5x."""
+    open-risk ceiling, the per-stock and liquidity caps and buying power still hold at 5x.
+    ``practice_position``: for a strategy at practice size, the share (0-1) of the per-position cap its
+    position may hold - a day trade's tight stop makes that cap, not the risk budget, decide its size, so a
+    smaller risk alone leaves the position as big as a proven strategy's. None = the usual cap."""
     entry = play.entry
     stop = play.stop
     rps = abs(entry - stop)
@@ -80,11 +88,17 @@ def size_play(play: Play, account: Account, cfg, open_risk_used: float = 0.0,
     by_risk = qty = math.floor(risk_budget / rps)
 
     # notional cap per name
-    max_notional = equity * cfg.max_position_pct_of_equity / 100.0
-    limits["per_position"] = _limit(max_notional, entry, pct=float(cfg.max_position_pct_of_equity))
+    position_pct = float(cfg.max_position_pct_of_equity)
+    practising = practice_position is not None and 0.0 <= float(practice_position) < 1.0
+    if practising:
+        position_pct *= float(practice_position)
+    max_notional = equity * position_pct / 100.0
+    limits["per_position"] = _limit(max_notional, entry, pct=round(position_pct, 4),
+                                    **({"practice": True, "usual_pct": float(cfg.max_position_pct_of_equity)}
+                                       if practising else {}))
     if qty * entry > max_notional:
         qty = math.floor(max_notional / entry)
-        caps.append("max position % of equity")
+        caps.append(PRACTICE_POSITION_LABEL if practising else "max position % of equity")
         decided = "per_position"
 
     # everything in one stock together, however it got there

@@ -135,7 +135,12 @@ function labelPos(pct) {
   const c = S.state.capital || {};
   $("#pos-range").title = `One position may hold up to ${Math.round(Number(pct))}% of the account's value` +
     (c.account_value ? ` - about ${money(c.account_value * Number(pct) / 100, c.currency)}` : "") +
-    ". Day trades usually hit this cap first, because their stops are tight.";
+    ". Day trades usually hit this cap first, because their stops are tight." +
+    // a setup the replay hasn't proven gets a share of this cap (risk.practice_position_pct; 100 = all of it)
+    (c.practice_position_pct != null && c.practice_position_pct < 100
+      ? ` A setup the replay hasn't proven holds ${c.practice_position_pct}% of this at most: ${+(Number(pct) * c.practice_position_pct / 100).toFixed(2)}% of the account` +
+        (c.account_value ? `, about ${money(c.account_value * Number(pct) * c.practice_position_pct / 10000, c.currency)}` : "") + "."
+      : "");
 }
 
 async function savePos() {

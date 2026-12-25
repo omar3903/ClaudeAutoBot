@@ -1292,8 +1292,10 @@ day / day+swing**, plus ⚙). Defaults live in `config/config.yaml → autopilot
 | **cool off** a ticker after it stops out today | on | `cooldown_after_loss` (goes by the day the trade closed, so a position held overnight and stopped out today counts) |
 | **proof is not luck**: the replayed edge, net of the stocks' own drift, survives a reality check across every setup tried, and costs take no more than a third of it | p ≤ 0.10 | `proof_p_value` (Aronson; Carver's speed limit; 0 = the luck test off) |
 | **the learned model** | shadow | `model_mode`: `shadow` logs its odds, `gate` refuses plays under `model_min_p`, `size` also scales the risk - only while the model is usable |
-| **stop for the day** once today's closed trades have lost this % of equity | 2 % | `max_daily_loss_pct` (Aziz's daily maximum loss; every trade closed today counts, swing trades too; 0 = off) |
-| **stop for the day** once the day trades' realized gain has given back this % of its best | 30 % | `max_giveback_pct` (Aziz: never lose more than 30 % of what the morning made; only day trades count, so a swing closed at a profit doesn't make a peak one day-trade loss gives back; `giveback_floor_pct` 0.25 % of equity is the smallest gain that counts; 0 = off). Either stop holds for the rest of the session, even if a later trade brings the P/L back, and through a restart; only changing one of the two limits lifts it |
+| **stop for the day** once today's closed trades, and what the open positions are losing now, have lost this % of equity | 2 % | `max_daily_loss_pct` (Aziz's daily maximum loss; every trade closed today counts, swing trades too; 0 = off). `daily_loss_counts_open` (on) adds the open losses, in the regular session: each open position from its own entry at the broker's price, a pair's two legs together, and open gains don't offset - a loss still open is a loss |
+| **stop for the day** once the day trades' realized gain has given back this % of its best | 30 % | `max_giveback_pct` (Aziz: never lose more than 30 % of what the morning made; only day trades count, so a swing closed at a profit doesn't make a peak one day-trade loss gives back; `giveback_floor_pct` 0.25 % of equity is the smallest gain that counts; 0 = off). Either stop holds for the rest of the session, even if a later trade brings the P/L back, and through a restart. Changing a limit lifts nothing the same day: the next session is judged by the new one |
+| **stop until re-armed** once the trades closed over the last sessions have lost this % of equity | 1.5 % over 5 sessions | `rolling_loss_pct`, `rolling_loss_sessions` (today's session included; closed trades only; 0 = off). The daily stop starts every session clean, so a run of losing days would never stop anything. This one holds across sessions and restarts until you press **Re-arm** on Autopilot's strip; re-armed on the day it stopped, entries resume with the next session, and the stop then counts afresh from there. At these defaults it is tighter than the 2 % daily stop, so one day down 1.5 % already needs a re-arm. Both stops hold Autopilot's pair entries back as well |
+| **the limits have ceilings** the dashboard can't pass | 10 positions, 20 entries a day, 10 per setup, 10 per cycle, 5 % daily stop, 5 % over 20 sessions | `autopilot.ceilings` in `config.yaml` only. The server holds every save to its range whatever the form sends, a saved value above a ceiling is brought down to it at the start (the log and the settings dialog say so), and with a ceiling a loss stop can't be switched off from the dashboard (a ceiling of 0 lifts that). A limit's own value in `config.yaml` is always allowed |
 | **no new day trades** in the last minutes of the session | 30 | `min_minutes_to_close` (Aziz keeps the last half hour for closing; the exit manager flattens day trades 10 minutes before the bell; 0 = off) |
 | require a catalyst / dry-run | off | `require_catalyst`, `dry_run` |
 
@@ -1318,6 +1320,20 @@ until room frees). The
 refusal is logged too, and kept on the play's row (`evidence.autopilot_refused`)
 with the play's confidence, reward:risk, confirmations and noise flags then.
 
+**Every play keeps its first refusal.** The first time in a session Autopilot
+passes a play over - whatever the reason: one of its own checks, a cap that is
+full, the pacing, a loss stop - the play's row keeps it
+(`evidence.autopilot_first_refusal`): a short gate key (`confidence`,
+`reward_risk`, `noise`, `unconfirmed`, `unproven`, `replay_loser`,
+`setup_not_ticked`, `trade_type_off`, `late`, `model`, `already_held`,
+`cooloff`, `pacing`, `day_cap`, `sent_ceiling`, `positions_full`, `kind_full`,
+`setup_cap`, `open_risk`, `exposure`, `assessment`, `last_look`, `daily_stop`,
+`rolling_stop`, `blind`, `unread`), the reason in words, the time, and the
+play's confidence, reward:risk, confirmations and noise flags then. A play that
+arrives while Autopilot is pausing (a stop, the pacing, no prices) is noted for
+the check of its own it fails, if it fails one. So the plays each gate turned
+away can be counted, and set beside what they went on to do.
+
 **The strip under the header** says what Autopilot is doing now and why, in one
 line: off, paper-only, no prices, stopped for the day, done (the day's entries
 used, and how many more bought nothing), the orders-sent ceiling, every position
@@ -1329,7 +1345,8 @@ size and which replay losers are skipped, and ends with today's closed trades by
 setup - a chip per setup with won / closed and the R they made (pair legs aren't
 counted). Green is taking, amber waiting, red stopped or blind, grey off. When
 the daily loss limit or the give-back rule stops it, a red banner says so as
-well, with the reason, until it's dismissed or the stop is lifted.
+well, with the reason, until it's dismissed or the stop is lifted. When the
+several-session loss stop stops it, the strip says so with a **Re-arm** button.
 
 **Proof, noise and size.** A day-trade setup must show up `min_confirmations`
 (2) times in a row, and plays carrying a flag in `skip_noise` are skipped. With
@@ -1361,9 +1378,14 @@ in force whatever the setting says - the box in the Autopilot dialog is locked o
 On **paper** it is your choice: untick it and Autopilot practises the unproven
 setups too, which is how the records and the learned model get their real
 trades. Either way a strategy the replay hasn't proven is sized at **practice
-size - a quarter of the usual risk** - however good its record looks: an edge
+size - a quarter of the usual risk, and a position of at most a quarter of the
+per-position cap** (`risk.practice_position_pct`, 25; 100 = the usual cap) -
+however good its record looks: an edge
 that can't be told from luck is no reason to size up (Tharp, Aronson), and a
-setup never replayed is no reason to risk the full amount. Every trade keeps the
+setup never replayed is no reason to risk the full amount. The position part
+matters for day trades: their stops are tight, so the per-position cap, not the
+risk, decides most of their sizes - on risk alone an unproven setup's position
+came out as large as a proven one's. Every trade keeps the
 settings it was taken on (`proof_required`, the floors, the caps) and whether
 its strategy was unproven, so practice trades are never mistaken for proven ones.
 

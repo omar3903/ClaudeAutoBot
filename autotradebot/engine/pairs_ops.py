@@ -227,11 +227,13 @@ class PairsOps:
 
     def _autopilot_pairs(self, prices: Mapping[str, float]) -> None:
         """Autopilot's pairs: only with PAIRS among its trade types, only once the replay has proven
-        the pair rules, a few a day, inside its exposure cap."""
+        the pair rules, a few a day, inside its exposure cap - and never while one of its loss stops holds."""
         ap, cfg = self.autopilot, self.settings.config.pairs
         status = ap.status()
         if not (status["enabled"] and status["effective"] and "PAIRS" in ap.trade_types):
             return
+        if ap.entries_stopped():
+            return                                          # a loss stop holds: it stops Autopilot's pairs too
         if ap.proof_required and ap.proof_missing(PAIRS_KEY):
             return
         if self.repo.pair_trades_opened_on(clock.session_date()) >= int(cfg.max_new_per_day):

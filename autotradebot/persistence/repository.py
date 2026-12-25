@@ -21,6 +21,11 @@ log = logging.getLogger(__name__)
 
 #: where a play row's evidence keeps why Autopilot refused it and how the play stood then (note_refusal)
 REFUSAL = "autopilot_refused"
+#: ...and the first refusal the play met in a session, whatever the check or cap - a short gate key, the reason
+#: and how the play stood (note_first_refusals)
+FIRST_REFUSAL = "autopilot_first_refusal"
+#: the notes a play row keeps when a scan or an approval writes the play again (_keeping_refusal)
+ROW_NOTES = (REFUSAL, FIRST_REFUSAL)
 
 # the pauses before a trade write SQLite turned away as "database is locked" is tried again: once its busy wait ran out
 # (persistence/db.py), or at once where waiting could deadlock two writers. The transaction was rolled back whole, so
@@ -211,6 +216,26 @@ class Repository:
         with session_scope() as s:
             row = s.get(PlayLog, play.id) or s.merge(_play_row(play))
             row.evidence = {**(row.evidence or {}), REFUSAL: dict(refusal)}
+
+    def note_first_refusals(self, notes: Dict[str, Dict[str, Any]]) -> List[str]:
+        """The first refusal each play met this session (play id -> a note with its ``session``, ``gate`` key and
+        reason), kept in its row's evidence (FIRST_REFUSAL) - all in one write. The first stands: a row that holds
+        one for the same session keeps it. Only rows a scan has logged are written - a play the board holds
+        that no scan has logged yet is not added to the log for this. Returns the ids now settled (written, or
+        already holding the session's first), so the caller tries the others again."""
+        settled: List[str] = []
+        if not notes:
+            return settled
+        with session_scope() as s:
+            for play_id, note in notes.items():
+                row = s.get(PlayLog, play_id)
+                if row is None:
+                    continue
+                kept = (row.evidence or {}).get(FIRST_REFUSAL)
+                if not (isinstance(kept, dict) and kept.get("session") == note.get("session")):
+                    row.evidence = {**(row.evidence or {}), FIRST_REFUSAL: dict(note)}
+                settled.append(play_id)
+        return settled
 
     def get_play(self, play_id: str) -> Optional[Dict[str, Any]]:
         with session_scope() as s:
@@ -957,11 +982,13 @@ def _play_row(p: Play) -> PlayLog:
 
 
 def _keeping_refusal(row: Optional[PlayLog], new: PlayLog) -> PlayLog:
-    """``new``, the row a play is written again as, with the refusal Autopilot noted on the row it replaces
-    (note_refusal): a scan that finds the setup again writes it from the board's play, which doesn't carry it."""
-    note = (row.evidence or {}).get(REFUSAL) if row is not None else None
-    if note and REFUSAL not in (new.evidence or {}):
-        new.evidence = {**(new.evidence or {}), REFUSAL: note}
+    """``new``, the row a play is written again as, with the refusals Autopilot noted on the row it replaces
+    (note_refusal, note_first_refusals): a scan that finds the setup again writes it from the board's play, which
+    doesn't carry them."""
+    for key in ROW_NOTES:
+        note = (row.evidence or {}).get(key) if row is not None else None
+        if note and key not in (new.evidence or {}):
+            new.evidence = {**(new.evidence or {}), key: note}
     return new
 
 

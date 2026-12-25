@@ -126,6 +126,17 @@ class RiskCfg(_Model):
     round_lot: int = 1
     midday_size_pct: float = 60.0              # a day trade sized at Mid-day (12-3 pm ET) risks this % of the usual
                                                # (Aziz: lower your size mid-day); 100 = off
+    practice_position_pct: float = 25.0        # a setup the replay hasn't proven trades at practice size: a quarter of
+                                               # the usual risk, and a position of at most this % of the per-position
+                                               # cap above (a quarter of 12% = 3% of the account). A day trade's stop is
+                                               # tight, so the position cap - not the risk - decides its size, and
+                                               # without this an unproven setup's position is as big as a proven one's.
+                                               # 1-100; 100 = the usual cap (off)
+
+    @field_validator("practice_position_pct", mode="after")
+    @classmethod
+    def _a_share_of_the_cap(cls, value: float) -> float:
+        return max(1.0, min(100.0, value))
 
 
 class ScannerCfg(_Model):
@@ -284,6 +295,21 @@ class ExitManagerCfg(_Model):
     scale_out_lock_r: float = 0.0         # ...and move the stop to the entry plus this R (Aziz: break-even)
 
 
+class AutopilotCeilings(_Model):
+    """The loosest Autopilot's limits may be set from the dashboard. config.yaml only: the dashboard can go below a
+    ceiling, never above it, and a saved value above one is brought down to it at the start (and said). The limit's
+    own value in config.yaml is always allowed, whatever the ceiling."""
+
+    max_auto_positions: int = 10          # positions open at once
+    max_auto_trades_per_day: int = 20     # entries in a session
+    max_per_strategy: int = 10            # positions of one setup at once
+    max_new_per_cycle: int = 10           # new entries per scan cycle
+    max_daily_loss_pct: float = 5.0       # the daily loss stop, as % of equity - and with a ceiling the dashboard
+                                          # can't switch the stop off (0). 0 here = no ceiling: 0-50, 0 = off
+    rolling_loss_pct: float = 5.0         # the several-session loss stop, the same way
+    rolling_loss_sessions: int = 20       # ...and the most sessions it may look back over
+
+
 class AutopilotCfg(_Model):
     """Hands-off entry. Exits are already automatic; this lets the bot take the
     entry without a click. Off by default, and paper-only until ``allow_live``."""
@@ -337,11 +363,21 @@ class AutopilotCfg(_Model):
                                           # (Aronson's reality check on the replayed trades), is this or less; 0 = off
     cooldown_after_loss: bool = True
     max_daily_loss_pct: float = 2.0       # no new entries once today's closed trades have lost this % of equity (0 = off)
+    daily_loss_counts_open: bool = True   # ...counting what the open positions are losing right now as well, in the
+                                          # regular session, each from its own entry at the broker's mark (a pair's
+                                          # legs together; open gains don't offset): a loss still open is a loss, and
+                                          # until it closes the closed trades alone say nothing
+    rolling_loss_pct: float = 1.5         # no new entries once the trades closed over the last rolling_loss_sessions
+                                          # sessions, today's included, have lost this % of equity - until you re-arm
+                                          # Autopilot on the dashboard: a bad week stops it, where the daily stop
+                                          # starts every session clean. Closed trades only (0 = off)
+    rolling_loss_sessions: int = 5
     max_giveback_pct: float = 30.0        # ...or once the day trades' realized gain has given back this % of its peak
                                           # (swing and pair trades don't count; 0 = off). Either stop holds all session
     giveback_floor_pct: float = 0.25      # the give-back rule only counts a peak gain of at least this % of equity
     require_catalyst: bool = False
     dry_run: bool = False
+    ceilings: AutopilotCeilings = Field(default_factory=AutopilotCeilings)   # the most the dashboard may set
 
     @field_validator("skip_replay_losers", mode="before")
     @classmethod

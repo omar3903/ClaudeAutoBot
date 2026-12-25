@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from autotradebot.core.enums import Side, StrategyKind, Timeframe
 from autotradebot.core.models import Account, Play
 from autotradebot.risk.pdt_guard import PdtGuard
-from autotradebot.risk.position_sizing import size_play
+from autotradebot.risk.position_sizing import PRACTICE_POSITION_LABEL, size_play
 
 ACC_CFG = SimpleNamespace(
     min_start_equity=2000.0, pdt_equity_threshold=25000.0,
@@ -178,6 +178,30 @@ def test_practice_size_is_named_for_what_it_is_not_the_records_half_kelly():
     assert r.qty == 25 and r.caps_hit == [practice]
     assert size_play(_play(100, 90), _acct(100_000.0), RISK_CFG, risk_pct=0.5).caps_hit == [
         "half-Kelly from the strategy's record"]
+
+
+def test_a_practice_position_holds_a_share_of_the_usual_position_cap():
+    # a day trade's tight stop: the 35% position cap, not the risk budget, decides the size - so a quarter of the
+    # risk alone leaves the position as it was
+    usual = size_play(_play(100, 99.9), _acct(10_000), RISK_CFG, risk_pct=0.25)
+    assert usual.qty == 35 and usual.decided_by == "per_position"
+    small = size_play(_play(100, 99.9), _acct(10_000), RISK_CFG, risk_pct=0.25, practice_position=0.25)
+    assert small.qty == 8 and small.notional == 800.0                           # 8.75% of 10,000 buys 8 shares
+    assert small.decided_by == "per_position" and PRACTICE_POSITION_LABEL in small.caps_hit
+    assert "max position % of equity" not in small.caps_hit
+    assert small.limits["per_position"] == {"pct": 8.75, "practice": True, "usual_pct": 35.0, "usd": 875.0, "shares": 8}
+    # the size factor scales the risk, and the smaller cap still holds at 5x
+    assert size_play(_play(100, 99.9), _acct(10_000), RISK_CFG, practice_position=0.25, size_factor=5.0).qty == 8
+
+
+def test_the_practice_position_cap_changes_nothing_where_the_risk_decides_or_it_is_off():
+    # a wide stop: a quarter of the risk buys 25 shares, $2,500 - under the smaller cap of 8.75% of 100,000
+    wide = size_play(_play(100, 90), _acct(100_000.0), RISK_CFG, risk_pct=0.25, practice_position=0.25)
+    assert wide.qty == 25 and wide.decided_by == "risk_budget" and PRACTICE_POSITION_LABEL not in wide.caps_hit
+    for off in (None, 1.0):                                                     # a proven setup, or the setting at 100
+        r = size_play(_play(100, 99.9), _acct(10_000), RISK_CFG, practice_position=off)
+        assert r.qty == 35 and "max position % of equity" in r.caps_hit
+        assert r.limits["per_position"] == {"pct": 35.0, "usd": 3500.0, "shares": 35}
 
 
 def test_no_known_volume_means_no_liquidity_cap():
