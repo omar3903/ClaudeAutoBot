@@ -1,0 +1,213 @@
+"""The ledger of tests: every question asked of the saved sessions, written down before it is answered.
+
+A rule that is tried on the same sessions until it works proves nothing (López de Prado, *Advances in
+Financial Machine Learning*, ch. 11: every trial counts against a backtest). So a test has two lines
+here, and the file only ever grows:
+
+* a **rule** line, written before the test runs: the question in plain words, a hash of the rule's
+  code and settings, the sessions and stocks it will use, and how many tests those sessions have
+  already carried, this one included;
+* a **result** line, written once when it has run: the answer with its range.
+
+An **earlier** line records tests made before the ledger existed, so the count starts honest.
+
+Each line carries the hash of the line before it. A line that was edited or removed breaks the
+chain, and the ledger then refuses to be read or written until someone has looked.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+
+from ..config import DATA_DIR
+
+Source = Union[str, Path, Callable[..., Any]]
+
+RULE, RESULT, EARLIER = "rule", "result", "earlier"
+_FIRST = "0" * 64
+
+
+class LedgerError(RuntimeError):
+    """The ledger said no."""
+
+
+class NotRegistered(LedgerError):
+    """The rule was not written to the ledger before the run."""
+
+
+class AlreadyRegistered(LedgerError):
+    """This exact rule is in the ledger already."""
+
+
+class AlreadyRun(LedgerError):
+    """The rule has its result: a rule runs once."""
+
+
+class LedgerBroken(LedgerError):
+    """A line was edited, removed or cut short."""
+
+
+def default_path() -> Path:
+    return DATA_DIR / "research" / "ledger.jsonl"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def source_text(source: Source) -> str:
+    """The text of one piece of a rule's code - a file, or a function's source - with line endings
+    made alike, so the same code hashes the same on every machine."""
+    if callable(source):
+        text = inspect.getsource(source)
+    else:
+        text = Path(source).read_text(encoding="utf-8")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _source_name(source: Source) -> str:
+    if callable(source):
+        return f"{getattr(source, '__module__', '?')}.{getattr(source, '__qualname__', repr(source))}"
+    return Path(source).name
+
+
+def code_hashes(sources: Iterable[Source]) -> Dict[str, str]:
+    """Each piece of a rule's code by name, with the hash of its text."""
+    out: Dict[str, str] = {}
+    for source in sources:
+        name = _source_name(source)
+        if name in out:
+            raise LedgerError(f"two pieces of the rule's code are both called {name!r}")
+        out[name] = _sha(source_text(source))
+    return out
+
+
+def rule_hash(sources: Iterable[Source], settings: Mapping[str, Any]) -> str:
+    """One hash for a rule: its code and everything that was fixed with it. A changed comma in
+    either gives a different rule, which the ledger has not seen."""
+    return _sha(_canonical({"code": code_hashes(sources), "settings": settings}))
+
+
+def stocks_hash(stocks: Iterable[str]) -> str:
+    return _sha("\n".join(sorted(set(stocks))))
+
+
+def _iso(day: Union[str, dt.date]) -> str:
+    return day if isinstance(day, str) else day.isoformat()
+
+
+class Ledger:
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = Path(path) if path is not None else default_path()
+
+    # ---- reading ---------------------------------------------------------- #
+    def lines(self) -> List[Dict[str, Any]]:
+        """Every line in order, after checking that none was edited, removed or cut short."""
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        out: List[Dict[str, Any]] = []
+        prev = _FIRST
+        for number, text in enumerate(raw.splitlines(), 1):
+            if not text.strip():
+                raise LedgerBroken(f"{self.path.name}: line {number} is empty")
+            try:
+                line = json.loads(text)
+            except ValueError as exc:
+                raise LedgerBroken(f"{self.path.name}: line {number} is not a whole line") from exc
+            if not isinstance(line, dict) or line.get("n") != number or line.get("prev") != prev:
+                raise LedgerBroken(f"{self.path.name}: line {number} does not follow the line before it - "
+                                   "a line was edited or removed")
+            prev = _sha(text)
+            out.append(line)
+        return out
+
+    def rule(self, rule: str) -> Optional[Dict[str, Any]]:
+        return next((x for x in self.lines() if x["kind"] == RULE and x["rule"] == rule), None)
+
+    def result(self, rule: str) -> Optional[Dict[str, Any]]:
+        return next((x for x in self.lines() if x["kind"] == RESULT and x["rule"] == rule), None)
+
+    def tests_on(self, first: Union[str, dt.date], last: Union[str, dt.date]) -> int:
+        """How many tests have been written against any session from ``first`` to ``last``: a rule
+        counts from the moment it is written down, whether or not it has run, and an earlier line
+        counts for every try it stands for."""
+        first, last = _iso(first), _iso(last)
+        return sum(int(x.get("tries", 1)) for x in self.lines()
+                   if x["kind"] in (RULE, EARLIER) and x["first_session"] <= last and x["last_session"] >= first)
+
+    def tests(self) -> List[Dict[str, Any]]:
+        """One entry per test: its rule line with ``result`` filled in once it has run."""
+        results = {x["rule"]: x for x in self.lines() if x["kind"] == RESULT}
+        return [{**x, "result": (results.get(x["rule"]) or {}).get("result")} if x["kind"] == RULE else dict(x)
+                for x in self.lines() if x["kind"] in (RULE, EARLIER)]
+
+    # ---- writing ---------------------------------------------------------- #
+    def _append(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        lines = self.lines()                                   # refuses a broken ledger before adding to it
+        prev = _FIRST
+        if lines:
+            prev = _sha(self.path.read_text(encoding="utf-8").splitlines()[-1])
+        line = {"n": len(lines) + 1, "prev": prev,
+                "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **body}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(line, sort_keys=True, default=str) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return line
+
+    def write_rule(self, *, question: str, rule: str, code: Mapping[str, str], settings: Mapping[str, Any],
+                   first_session: Union[str, dt.date], last_session: Union[str, dt.date],
+                   stocks: Sequence[str], files: Optional[Mapping[str, str]] = None,
+                   note: str = "") -> Dict[str, Any]:
+        """Write a rule down before it is run. ``files``: hashes of the data files it will read, so
+        the run can show they are the same ones."""
+        if not str(question).strip():
+            raise LedgerError("a test needs its question in plain words")
+        if self.rule(rule) is not None:
+            raise AlreadyRegistered(f"rule {rule[:16]} is in the ledger already")
+        first, last = _iso(first_session), _iso(last_session)
+        if first > last:
+            raise LedgerError("the first session is after the last")
+        names = sorted(set(stocks))
+        return self._append({"kind": RULE, "question": str(question).strip(), "rule": rule, "code": dict(code),
+                             "settings": json.loads(_canonical(settings)), "first_session": first,
+                             "last_session": last, "stocks": {"count": len(names), "hash": stocks_hash(names),
+                                                              "symbols": names},
+                             "files": dict(files or {}), "note": note,
+                             "tests_on_these_sessions": self.tests_on(first, last) + 1})
+
+    def write_result(self, rule: str, result: Mapping[str, Any]) -> Dict[str, Any]:
+        """Write a rule's one result. Refuses a rule that was never written down, or that has run."""
+        written = self.rule(rule)
+        if written is None:
+            raise NotRegistered(f"rule {rule[:16]} was not written to the ledger first")
+        if self.result(rule) is not None:
+            raise AlreadyRun(f"rule {rule[:16]} has its result: a rule runs once")
+        return self._append({"kind": RESULT, "rule": rule, "question": written["question"],
+                             "result": json.loads(_canonical(result)),
+                             "tests_on_these_sessions": written["tests_on_these_sessions"]})
+
+    def write_earlier(self, *, question: str, first_session: Union[str, dt.date],
+                      last_session: Union[str, dt.date], tries: int, result: str,
+                      source: str = "") -> Dict[str, Any]:
+        """Record tests that were made before the ledger existed, so its count of tests on those
+        sessions starts from the truth. ``tries``: how many rules were tried; ``source``: where
+        the record of them is kept."""
+        first, last = _iso(first_session), _iso(last_session)
+        if first > last or int(tries) < 1:
+            raise LedgerError("an earlier test needs its sessions in order and at least one try")
+        return self._append({"kind": EARLIER, "question": str(question).strip(), "first_session": first,
+                             "last_session": last, "tries": int(tries), "result": str(result), "source": source})

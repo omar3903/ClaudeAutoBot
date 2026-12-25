@@ -1,0 +1,397 @@
+"""Event studies on daily candles: what a stock did over the sessions after something became known.
+
+The replay re-tests the chart setups and nothing else. This bench takes any table of events - a
+stock, the moment the information was public, a side and a tag - and treats every one alike:
+
+* **entry** at the open of the first session that opens after the information was public. Never
+  the session it came out in: a time that is hours off can then put an event on the wrong day,
+  but it cannot let a test trade on something before the market knew it;
+* **exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st;
+* **the market taken out**: SPY's move over the same sessions is subtracted, so a long in a rising
+  market earns nothing for being long (Aronson, *Evidence-Based Technical Analysis*, ch. 1);
+* **costs**: half a spread and the broker's commission, each way (Carver, *Systematic Trading*,
+  ch. 12: costs are the one number known in advance);
+* **ranges from whole weeks**: events bunch - earnings seasons, days when the whole market moves -
+  so every range and every chance of luck comes from resampling calendar weeks, not single trades.
+
+Results are fractions of the position's value: 0.004 is 0.4%.
+
+A real test is an :class:`EventTest`. Its rule is written to the ledger (:mod:`.ledger`) before it
+runs, and :func:`run` refuses a rule the ledger has not seen, or one that has its result. The
+pieces underneath (:func:`outcomes`, :func:`describe`, :func:`compare`, :func:`verdict`) are open,
+for made-up data and for recounting a result by another route.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from ..data.bars import DailyBarStore
+from ..util import clock
+from .ledger import AlreadyRun, Ledger, LedgerError, NotRegistered, Source, code_hashes, rule_hash, stocks_hash
+from .significance import SEED
+
+NY = "America/New_York"
+COLUMNS = ("symbol", "known_at", "side", "tag")
+SIDES = {1: 1, -1: -1, "long": 1, "short": -1}
+PASS, FAIL, CANNOT_SAY = "PASS", "FAIL", "CANNOT SAY"
+
+
+@dataclass(frozen=True)
+class Settings:
+    horizons: Tuple[int, ...] = (1, 3, 5)   # exits: the close of this many sessions, the entry session included
+    half_spread_bps: float = 7.0            # paid on the way in and again on the way out
+    commission_per_share: float = 0.005     # IBKR's fixed commission on each order: this much a share...
+    commission_min: float = 1.0             # ...at least this much...
+    commission_max_pct: float = 1.0         # ...and at most this % of the order's value (0 = no cap)
+    position_usd: float = 10_000.0          # the position the commission is worked out on
+    lead_minutes: float = 0.0               # how long before an open the information must have been public
+    draws: int = 10_000                     # resamples of whole weeks
+    shuffles: int = 1_000                   # reshuffles of the tags, for the "not something else" mark
+    seed: int = SEED
+    alpha: float = 0.05                     # the chance of luck allowed, shared by every test on the same sessions
+
+
+@dataclass(frozen=True)
+class Decides:
+    """What decides a test, fixed with its rule."""
+    tag: str                                # the group the question is about
+    control: Optional[str] = None           # the group it has to beat (None: it has to beat zero)
+    horizon: int = 5                        # the one exit that decides; the others are reported
+    strata: Tuple[str, ...] = ()            # event columns the tag must not merely stand in for
+    min_events: int = 300                   # fewer than this in a group: "cannot say"
+
+
+@dataclass(frozen=True)
+class EventTest:
+    """One question, with everything that is fixed before it is answered."""
+    question: str                           # in plain words
+    sources: Tuple[Source, ...]             # the rule's code: the files or functions that build the events
+    first_session: dt.date                  # no trade is entered before this session...
+    last_session: dt.date                   # ...and no price after this one is read
+    stocks: Tuple[str, ...]
+    decides: Decides
+    settings: Settings = Settings()
+
+    def fixed(self) -> Dict[str, Any]:
+        return {"settings": dataclasses.asdict(self.settings), "decides": dataclasses.asdict(self.decides),
+                "first_session": self.first_session.isoformat(), "last_session": self.last_session.isoformat(),
+                "stocks": stocks_hash(self.stocks)}
+
+    def code(self) -> Tuple[Source, ...]:
+        """The rule's own code, and this bench's: a change to how trades are entered, left or
+        charged is a change to the rule."""
+        return (*self.sources, Path(__file__))
+
+    def rule(self) -> str:
+        return rule_hash(self.code(), self.fixed())
+
+
+# ---- from events to outcomes ---------------------------------------------- #
+def week_of(day: dt.date) -> str:
+    """The Monday of ``day``'s week: the block that is resampled whole."""
+    return (day - dt.timedelta(days=day.weekday())).isoformat()
+
+
+def daily_candles(directory: Path, symbols: Iterable[str]) -> Dict[str, pd.DataFrame]:
+    """The daily candles on disk for ``symbols`` (nothing is downloaded)."""
+    return DailyBarStore(Path(directory)).frames(symbols)
+
+
+def _prices(frame: pd.DataFrame) -> Tuple[Dict[dt.date, int], np.ndarray, np.ndarray]:
+    return ({d: i for i, d in enumerate(frame.index.date)}, frame["open"].to_numpy(float),
+            frame["close"].to_numpy(float))
+
+
+def _good(price: float) -> bool:
+    return bool(np.isfinite(price) and price > 0)
+
+
+def round_trip_cost(entry_price: float, settings: Settings) -> float:
+    """What getting in and out costs, as a fraction of the position: half a spread each way and the
+    commission on the shares ``position_usd`` buys at ``entry_price``, charged twice."""
+    shares = settings.position_usd / entry_price
+    fee = max(shares * settings.commission_per_share, settings.commission_min)
+    if settings.commission_max_pct > 0:
+        fee = min(fee, settings.position_usd * settings.commission_max_pct / 100.0)
+    return 2.0 * (settings.half_spread_bps / 1e4 + fee / settings.position_usd)
+
+
+def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: pd.DataFrame,
+             settings: Settings = Settings()) -> Tuple[pd.DataFrame, Dict[str, int]]:
+    """What each event made. ``events``: ``symbol``, ``known_at`` (a time with its zone), ``side``
+    (1 / -1 or "long" / "short"), ``tag``; any other column is carried through. ``candles``: daily
+    candles by symbol; ``market``: SPY's. Returns one row per event that could be traded, and a
+    count of those that could not, by reason. Per exit ``h``:
+
+    * ``raw_h``    the move from the entry open to that close, in the trade's direction;
+    * ``market_h`` SPY's move over the same sessions, in the trade's direction;
+    * ``net_h``    ``raw_h`` less costs;
+    * ``edge_h``   ``raw_h`` less the market, less costs - the figure tests are judged on.
+
+    An event is traded at every exit or left out: all the exits then describe the same trades."""
+    missing = [c for c in COLUMNS if c not in events.columns]
+    if missing:
+        raise ValueError(f"the events need these columns: {missing}")
+    horizons = tuple(sorted(int(h) for h in settings.horizons))
+    if not horizons or horizons[0] < 1:
+        raise ValueError("exits are counted in sessions, from 1")
+    stamps = [pd.Timestamp(moment) for moment in events["known_at"]]
+    if any(moment.tzinfo is None for moment in stamps):
+        raise ValueError("known_at needs a time zone: the moment the information was public")
+    known = pd.DatetimeIndex([moment.tz_convert("UTC") for moment in stamps])
+    bad_side = [s for s in pd.unique(events["side"]) if s not in SIDES]
+    if bad_side:
+        raise ValueError(f"side is 1 / -1 or 'long' / 'short', not {bad_side[:3]}")
+    known_ns = known.asi8 + int(settings.lead_minutes * 60 * 1e9)
+
+    days: List[dt.date] = list(market.index.date)
+    opens_ns = np.array([pd.Timestamp(dt.datetime.combine(d, clock.OPEN), tz=NY).value for d in days], dtype="int64")
+    market_at, market_open, market_close = _prices(market)
+    extra = [c for c in events.columns if c not in COLUMNS]
+    dropped: Dict[str, int] = {}
+    books: Dict[str, Tuple[Dict[dt.date, int], np.ndarray, np.ndarray]] = {}
+    rows: List[Dict[str, Any]] = []
+
+    def drop(reason: str) -> None:
+        dropped[reason] = dropped.get(reason, 0) + 1
+
+    first_open = np.searchsorted(opens_ns, known_ns, side="right")       # the first open strictly after
+    for n, record in enumerate(events.to_dict("records")):
+        start = int(first_open[n])
+        if start >= len(days):
+            drop("public after the last session's open")
+            continue
+        if start + horizons[-1] - 1 >= len(days):
+            drop("the last exit is after the last session")
+            continue
+        symbol = record["symbol"]
+        if symbol not in books:
+            frame = candles.get(symbol)
+            books[symbol] = _prices(frame) if frame is not None and len(frame) else ({}, np.array([]), np.array([]))
+        at, opens, closes = books[symbol]
+        entry_day = days[start]
+        if entry_day not in at or not _good(opens[at[entry_day]]) or not _good(market_open[market_at[entry_day]]):
+            drop("no candle on the entry session")
+            continue
+        exit_days = [days[start + h - 1] for h in horizons]
+        if any(d not in at or not _good(closes[at[d]]) or not _good(market_close[market_at[d]]) for d in exit_days):
+            drop("no candle on an exit session")
+            continue
+        side = SIDES[record["side"]]
+        entry, market_entry = opens[at[entry_day]], market_open[market_at[entry_day]]
+        cost = round_trip_cost(entry, settings)
+        row: Dict[str, Any] = {"symbol": symbol, "known_at": known[n], "side": side, "tag": record["tag"],
+                               "entry_day": entry_day, "week": week_of(entry_day), "entry": float(entry),
+                               "cost": cost, **{c: record[c] for c in extra}}
+        for h, day in zip(horizons, exit_days):
+            raw = side * (closes[at[day]] / entry - 1.0)
+            with_market = side * (market_close[market_at[day]] / market_entry - 1.0)
+            row.update({f"exit_day_{h}": day, f"raw_{h}": raw, f"market_{h}": with_market,
+                        f"net_{h}": raw - cost, f"edge_{h}": raw - with_market - cost})
+        rows.append(row)
+    return pd.DataFrame(rows), dropped
+
+
+# ---- averages, with ranges from whole weeks -------------------------------- #
+def _resampled(groups: Sequence[pd.DataFrame], column: str, settings: Settings) -> np.ndarray:
+    """The average of ``column`` in each group, over ``settings.draws`` resamples of whole weeks -
+    the same weeks drawn for every group, so the groups can be compared draw by draw. A draw that
+    leaves a group without an event has no average for it (nan)."""
+    weeks = sorted(set().union(*(set(g["week"]) for g in groups)))
+    code = {w: i for i, w in enumerate(weeks)}
+    picks = np.random.default_rng(settings.seed).integers(0, len(weeks), size=(settings.draws, len(weeks)))
+    out = np.empty((settings.draws, len(groups)))
+    for k, group in enumerate(groups):
+        at = group["week"].map(code).to_numpy()
+        total, count = np.zeros(len(weeks)), np.zeros(len(weeks))
+        np.add.at(total, at, group[column].to_numpy(float))
+        np.add.at(count, at, 1.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[:, k] = total[picks].sum(axis=1) / count[picks].sum(axis=1)
+    return out
+
+
+def _chance(draws: np.ndarray) -> float:
+    """The share of resamples that were not above zero - how often luck alone would leave nothing."""
+    draws = draws[np.isfinite(draws)]
+    return round(float((np.sum(draws <= 0) + 1) / (len(draws) + 1)), 4)
+
+
+def _range(draws: np.ndarray) -> List[float]:
+    return [float(v) for v in np.nanpercentile(draws, [2.5, 97.5])]
+
+
+def describe(table: pd.DataFrame, column: str, settings: Settings = Settings()) -> Dict[str, Any]:
+    """One group's average of ``column``, the range the true average is likely in (95%, whole weeks
+    resampled) and the chance a true average of zero or less would look like this."""
+    if not len(table):
+        return {"events": 0}
+    values = table[column].to_numpy(float)
+    draws = _resampled([table], column, settings)[:, 0]
+    return {"events": int(len(table)), "stocks": int(table["symbol"].nunique()),
+            "weeks": int(table["week"].nunique()), "average": float(values.mean()), "range": _range(draws),
+            "chance_of_luck": _chance(draws), "share_above_zero": float((values > 0).mean())}
+
+
+def compare(group: pd.DataFrame, control: pd.DataFrame, column: str,
+            settings: Settings = Settings()) -> Dict[str, Any]:
+    """How far ``group``'s average of ``column`` is above ``control``'s, with its range and the
+    chance that luck alone would put it there."""
+    if not len(group) or not len(control):
+        return {}
+    draws = _resampled([group, control], column, settings)
+    gap = draws[:, 0] - draws[:, 1]
+    return {"gap": float(group[column].mean() - control[column].mean()), "range": _range(gap),
+            "chance_of_luck": _chance(gap)}
+
+
+def without_the_best(group: pd.DataFrame, column: str) -> Dict[str, Any]:
+    """The group's average once its best stock and its best week - the ones whose events add up to
+    the most - are both taken out. An edge that lives in one name or one week is not an edge."""
+    if not len(group):
+        return {"events": 0}
+    best_stock = group.groupby("symbol")[column].sum().idxmax()
+    best_week = group.groupby("week")[column].sum().idxmax()
+    rest = group[(group["symbol"] != best_stock) & (group["week"] != best_week)][column]
+    return {"events": int(len(rest)), "average": float(rest.mean()) if len(rest) else None,
+            "best_stock": best_stock, "best_week": best_week}
+
+
+def shuffled_gaps(group: pd.DataFrame, control: pd.DataFrame, column: str, strata: Sequence[str] = (),
+                  settings: Settings = Settings()) -> np.ndarray:
+    """The gap between the two groups when the tags are dealt out again at random among the events
+    of the same week (and the same value of every ``strata`` column), ``settings.shuffles`` times.
+    If the tag only stands in for the week or for a stratum - bigger moves, say - the shuffled
+    gaps come out as large as the real one."""
+    both = pd.concat([group, control], ignore_index=True)
+    if strata and both[list(strata)].isna().any().any():
+        raise ValueError(f"an event has no value in {list(strata)}: it cannot be matched to its like")
+    tagged = np.arange(len(both)) < len(group)
+    values = both[column].to_numpy(float)
+    cell = both.groupby(["week", *strata], sort=False).ngroup().to_numpy()
+    by_cell = np.argsort(cell, kind="stable")
+    starts = np.r_[0, np.flatnonzero(np.diff(cell[by_cell])) + 1]
+    sizes = np.diff(np.r_[starts, len(both)])
+    rank = np.arange(len(both)) - np.repeat(starts, sizes)             # each event's place within its cell
+    take = rank < np.repeat(np.add.reduceat(tagged[by_cell].astype(int), starts), sizes)
+    rng = np.random.default_rng(settings.seed + 1)
+    out = np.empty(settings.shuffles)
+    for k in range(settings.shuffles):
+        order = np.lexsort((rng.random(len(both)), cell))             # cell by cell, each in a random order
+        dealt = np.zeros(len(both), dtype=bool)
+        dealt[order] = take
+        out[k] = values[dealt].mean() - values[~dealt].mean()
+    return out
+
+
+def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings(), tests: int = 1) -> Dict[str, Any]:
+    """The marks a test passes or fails, on ``edge`` at the exit that decides.
+
+    1. **More than luck**: the group beats its control (or zero, without one), and the chance of
+       luck is no more than ``alpha`` divided by ``tests`` - every test already made on the same
+       sessions lowers the bar, because the more rules are tried the luckier the best one looks.
+    2. **Makes money**: the group's own average is above zero after costs.
+    3. **Not something else** (with a control): the gap beats 95% of reshuffles of the tags within
+       the same week and strata.
+    4. **Not one stock or week**: still above zero without its best stock and its best week.
+
+    Too few events in a group is "cannot say", which is not a pass."""
+    column = f"edge_{decides.horizon}"
+    if column not in table.columns:
+        raise ValueError(f"no exit after {decides.horizon} sessions in these outcomes")
+    group = table[table["tag"] == decides.tag]
+    control = table[table["tag"] == decides.control] if decides.control is not None else None
+    bar = settings.alpha / max(1, int(tests))
+    own = describe(group, column, settings)
+    out: Dict[str, Any] = {"decided_on": column, "tag": decides.tag, "control": decides.control, "group": own,
+                           "tests_on_these_sessions": int(tests), "bar": bar}
+    sizes = [len(group)] + ([len(control)] if control is not None else [])
+    if min(sizes) == 0:
+        return {**out, "note": "a group is empty", "enough_events": False, "verdict": CANNOT_SAY}
+    marks: Dict[str, bool] = {}
+    if control is not None:
+        gap = compare(group, control, column, settings)
+        shuffled = shuffled_gaps(group, control, column, decides.strata, settings)
+        beat = float(np.percentile(shuffled, 95))
+        out.update(control_group=describe(control, column, settings), gap=gap, chance_of_luck=gap["chance_of_luck"],
+                   shuffled={"95th": beat, "average": float(shuffled.mean()),
+                             "share_at_or_above_the_gap": float((shuffled >= gap["gap"]).mean())})
+        marks["1 more than luck"] = bool(gap["gap"] > 0 and gap["chance_of_luck"] <= bar)
+        marks["2 makes money after costs"] = bool(own["average"] > 0)
+        marks["3 not something else"] = bool(gap["gap"] > beat)
+    else:
+        out["chance_of_luck"] = own["chance_of_luck"]
+        marks["1 more than luck"] = bool(own["average"] > 0 and own["chance_of_luck"] <= bar)
+        marks["2 makes money after costs"] = bool(own["average"] > 0)
+    rest = without_the_best(group, column)
+    marks["4 not one stock or week"] = bool(rest["events"] > 0 and rest["average"] > 0)
+    enough = bool(min(sizes) >= decides.min_events)
+    out.update(without_the_best=rest, marks=marks, enough_events=enough,
+               verdict=CANNOT_SAY if not enough else (PASS if all(marks.values()) else FAIL))
+    return out
+
+
+def every_exit(table: pd.DataFrame, settings: Settings = Settings()) -> Dict[str, Any]:
+    """Each tag at each exit: the edge with its range, and beside it the same trades with the
+    market left in and before costs. Reported with a result; decides nothing."""
+    out: Dict[str, Any] = {}
+    for tag, group in table.groupby("tag", sort=True):
+        out[str(tag)] = {}
+        for h in sorted(settings.horizons):
+            out[str(tag)][f"{h} sessions"] = {
+                **describe(group, f"edge_{h}", settings), "market_left_in": float(group[f"net_{h}"].mean()),
+                "before_costs": float((group[f"edge_{h}"] + group["cost"]).mean())}
+    return out
+
+
+# ---- the one door a real test goes through --------------------------------- #
+def register(test: EventTest, ledger: Ledger, files: Optional[Mapping[str, str]] = None,
+             note: str = "") -> Dict[str, Any]:
+    """Write a test's rule to the ledger. Nothing is computed."""
+    return ledger.write_rule(question=test.question, rule=test.rule(), code=code_hashes(test.code()),
+                             settings=test.fixed(), first_session=test.first_session,
+                             last_session=test.last_session, stocks=test.stocks, files=files, note=note)
+
+
+def run(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame],
+        market: pd.DataFrame, side_lines: Optional[Callable[[pd.DataFrame], Mapping[str, Any]]] = None,
+        ) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """Run a test once and write its result to the ledger; returns the result line and the
+    outcomes it was worked out from. Refuses a rule the ledger has not seen - one whose code,
+    settings, sessions or stocks differ in any way from what was written down - and a rule that
+    has its result. No price after the test's last session is read. ``side_lines``: given the
+    outcomes, returns whatever else is reported with the result and decides nothing; it belongs
+    to the rule's code."""
+    rule = test.rule()
+    written = ledger.rule(rule)
+    if written is None:
+        raise NotRegistered(f"this rule ({rule[:16]}) was not written to the ledger first - or its code, settings, "
+                            "sessions or stocks have changed since it was")
+    if ledger.result(rule) is not None:
+        raise AlreadyRun(f"rule {rule[:16]} has its result: a rule runs once")
+    strangers = sorted(set(events["symbol"]) - set(test.stocks))
+    if strangers:
+        raise LedgerError(f"{len(strangers)} stocks among the events are not in the test: {strangers[:5]}")
+    last = pd.Timestamp(test.last_session)
+    upto = lambda frame: frame[frame.index.tz_localize(None).normalize() <= last]     # noqa: E731
+    table, dropped = outcomes(events, {s: upto(f) for s, f in candles.items()}, upto(market), test.settings)
+    if len(table) and min(table["entry_day"]) < test.first_session:
+        raise LedgerError("an event is entered before the test's first session: nothing was written")
+    tests = written["tests_on_these_sessions"]
+    result = verdict(table, test.decides, test.settings, tests=tests) if len(table) else {}
+    if not result or result.get("note") == "a group is empty":
+        raise LedgerError("a group has no events, which only broken inputs cause: nothing was written, "
+                          "and the test has not been run")
+    result.update(events_given=int(len(events)), events_traded=int(len(table)), left_out=dropped,
+                  every_exit=every_exit(table, test.settings))
+    if side_lines is not None:
+        result["reported, deciding nothing"] = dict(side_lines(table))
+    return ledger.write_result(rule, result), table
