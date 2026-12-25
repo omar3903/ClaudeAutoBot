@@ -67,7 +67,7 @@ from ..data.symbols import SymbolMaster
 from ..execution.autopilot import AutoPilot
 from ..execution.executor import Executor
 from ..execution.exit_manager import ExitManager, scale_out_plan, swing_time_stop_at
-from ..execution.order_builder import plan_order
+from ..execution.order_builder import crossing_limit, plan_order
 from ..execution.protective_stops import TAG as STOP_TAG, TARGET_TAG, stop_exit_reason
 from ..indicators import ta
 from ..persistence.db import init_db
@@ -2801,6 +2801,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
           judged again at that price (_repriced_check): its reward:risk to the first target, and its
           size, which then replaces the play's. A pullback under the entry is not a chase.
 
+          On live quotes the price that counts is the one the entry pays: the ask for a buy, the bid
+          for a short (the touch), whenever the quote has both sides - the last trade can sit anywhere
+          inside the spread, and a limit priced off it often rests there, fills in part and leaves the
+          shares it bought waiting for their stop. So the run is measured at the touch, and the limit
+          goes ``limit_offset_bps`` beyond the touch (order_builder.crossing_limit) - never beyond the
+          entry plus max_chase_r of the risk. A quote with one side missing, or a crossed one, is
+          priced off its last trade, as before - and so is every quote on delayed data, whose bid and
+          ask are as old as its last trade and no better a guide.
+
         With no price source attached there is nothing to check (and no plays to take). With one
         attached, an entry whose price can't be read is refused - an order is never sent blind.
 
@@ -2845,13 +2854,22 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         max_r = float(getattr(cfg, "max_chase_r", 0.0) or 0.0)
         if max_r <= 0:
             return None
-        run = (px - float(p.entry)) * sign / risk
+        # what a crossing entry pays: the ask for a buy, the bid for a short - with a two-sided live quote
+        touch = (ask if p.side is Side.LONG else bid) if spread and live else 0.0
+        at, what = (touch, "ask" if p.side is Side.LONG else "bid") if touch else (px, "price")
+        run = (at - float(p.entry)) * sign / risk
         if run > max_r:
-            return (f"the price ({px:.2f}) has run {run:.2f}R past the entry {p.entry:.2f} - not chasing "
+            return (f"the {what} ({at:.2f}) has run {run:.2f}R past the entry {p.entry:.2f} - not chasing "
                     f"(execution.max_chase_r {max_r:g})")
         if run > 0 and plan.get("order_type") == "LIMIT" and plan.get("limit_price"):
-            offset = float(getattr(cfg, "limit_offset_bps", 5.0)) / 1e4
-            limit = round(px * (1 + sign * offset), 2)
+            offset_bps = float(getattr(cfg, "limit_offset_bps", 5.0))
+            if touch:
+                limit = crossing_limit(touch, p.side, offset_bps, cap=float(p.entry) + sign * max_r * risk)
+                if limit is None:              # (the run check above passed it: a touch off the tick, at the cap)
+                    return (f"the {what} ({at:.2f}) can't be crossed within {max_r:g}R of the entry {p.entry:.2f} - "
+                            f"not chasing (execution.max_chase_r {max_r:g})")
+            else:
+                limit = round(px * (1 + sign * offset_bps / 1e4), 2)
             refused = self._repriced_check(p, limit, operator, sized)
             if refused:
                 return refused
