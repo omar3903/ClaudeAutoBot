@@ -75,6 +75,7 @@ def test_scan_watchlist_approve_close(client):
     assert plays and all("explanation" not in p and "spark" not in p["evidence"] for p in plays)
     whole = client.get(f"/api/plays/{plays[0]['id']}").json()
     assert whole["id"] == plays[0]["id"] and whole["explanation"] and "autopilot" in whole and "record" in whole
+    assert "all_trades" in whole["record"] and "expected_r" in whole["evidence"]      # the line's record; the ranking's figure
     gone = client.get("/api/plays/missing")
     assert gone.status_code == 404 and "expired" in gone.json()["detail"]
     assert "content-encoding" not in gone.headers                        # a small answer isn't worth compressing
@@ -107,6 +108,24 @@ def test_scan_watchlist_approve_close(client):
     assert client.get("/api/pnl").json()["n_closed"] >= 1
     closed = [t for t in client.get("/api/trades?limit=50").json()["trades"] if t["status"] == "CLOSED"]
     assert closed and closed[0]["realized_pl"] is not None
+
+    # the Results page: the simulator's trades by themselves, session by session, with the running total
+    here = next(v for v in client.get("/api/results").json()["venues"] if v["venue"] == "paper")
+    assert here["current"] and here["simulator"] and here["total"]["trades"] >= 1
+    assert here["rows"][-1]["running"] == pytest.approx(here["total"]["net"], abs=0.01)
+    assert here["total"]["fees_est"] == 0 and here["setups"]                    # the simulator's fees are never estimated
+    # the record's own switch: left out of statistics, and counted again
+    marked = client.post(f"/api/trades/{trade_id}/statistics", json={"left_out": True, "note": "a test"}).json()
+    assert marked["ok"] and marked["excluded"] is True
+    record = client.get(f"/api/trades/{trade_id}/record").json()["trade"]
+    assert record["excluded"] is True and record["excluded_note"] == "a test"
+    assert client.get("/api/pnl").json()["left_out"]["trades"] >= 1
+    left = next(v for v in client.get("/api/results").json()["venues"] if v["venue"] == "paper")["total"]
+    assert (left["trades"], left["left_out"]) == (here["total"]["trades"] - 1, 1)
+    counted = next(v for v in client.get("/api/results?left_out=1").json()["venues"] if v["venue"] == "paper")["total"]
+    assert (counted["trades"], counted["left_out"]) == (here["total"]["trades"], 0)
+    assert client.post(f"/api/trades/{trade_id}/statistics", json={"left_out": False}).json()["excluded"] is False
+    assert client.post("/api/trades/trd_missing/statistics", json={"left_out": True}).status_code == 400
 
 
 def test_settings_round_trip_and_the_dashboard_loads(client):
