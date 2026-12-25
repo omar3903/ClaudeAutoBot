@@ -3169,7 +3169,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                   "reward_risk", "confidence", "score", "rationale", "suggested_qty", "dollar_risk",
                   "extended_hours_ok", "status", "trade_id", "noise", "confirmations", "created_at", "expires_at",
                   "last_price", "last_at", "autopilot", "record")
-    #: the evidence the table reads: the signals' nudge to the score and why, and the expected R
+    #: the evidence the table reads: the signals' nudge to the score and why, and the expected R (the detail
+    #: panel says what it assumes; the play's line states the setup's measured record instead, row["record"])
     ROW_EVIDENCE = ("signal_nudge", "signal_reasons", "expected_r")
 
     @classmethod
@@ -3183,16 +3184,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The setup's replayed record over the trades Autopilot would take, for the play's chip: its
         average and trades, the held-out sessions', what its wins average - set beside the play's expected
         R, which counts a win at the full target - and whether it is proven, in proof_missing's words.
+        With it, the setup's measured record over every replayed trade of it (``all_trades``, ``all_r``):
+        what the play's own line states, where it used to state the expected R. Shown only - the ranking
+        and the low-expected-value flag still read the expected R (scanner/filters.py).
         Read once per setup into ``records``, which a whole board of plays shares."""
         if strategy not in records:
             rec = self.strategy_record(strategy) or {}
             held = rec.get("out_of_sample") or {}
             why = self.autopilot.proof_missing(strategy, rec)
+            whole = self.replay.all_records().get(strategy) or {}
             records[strategy] = {
                 "trades": int(rec.get("trades", 0)), "expectancy_r": rec.get("expectancy_r"),
                 "win_rate": rec.get("win_rate"), "avg_win_r": rec.get("avg_win_r"),
                 "held_out_trades": int(held.get("trades", 0)), "held_out_r": held.get("expectancy_r"),
                 "proven": why is None, "why": why,
+                "all_trades": int(whole.get("trades", 0)), "all_r": whole.get("expectancy_r"),
             }
         return records[strategy]
 

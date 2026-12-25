@@ -327,6 +327,11 @@ class ReplayRunner:
                             "autopilot": self.records(skip_noise, min_confirmations, min_reward_risk,
                                                       confidence_floors)}}
 
+    def all_records(self) -> Dict[str, Dict[str, Any]]:
+        """Each setup's record over every replayed trade of it, entered on sight - whatever Autopilot's own
+        checks would have made of the play. The largest sample the replay has of a setup."""
+        return self._records_of_all()
+
     def _records_of_all(self) -> Dict[str, Dict[str, Any]]:
         """Every replayed trade's records - judged for luck with a few thousand resamples, so made
         once per replay rather than on every look at the panel."""
