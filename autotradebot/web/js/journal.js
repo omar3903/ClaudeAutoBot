@@ -79,7 +79,9 @@ function tradesHTML(rows) {
     <tr><th>Stock</th><th>Strategy</th><th>In → out</th><th class="num">R</th><th class="num">Best</th><th class="num">P/L</th><th>Exit</th><th>Taken on</th></tr>
     ${rows.map(t => {
       const taken = takenOn(t);
-      return `<tr><td>${escapeHtml(t.symbol)} <span class="muted">${escapeHtml(t.side)}</span></td><td>${stratLabel(t.strategy)}</td>
+      // a record marked as left out of statistics is listed, and counted in none of the session's figures
+      return `<tr><td>${escapeHtml(t.symbol)} <span class="muted">${escapeHtml(t.side)}</span>${t.excluded
+        ? ` <span class="badge warn" data-term="left_out">left out</span>` : ""}</td><td>${stratLabel(t.strategy)}</td>
         <td>${escapeHtml(fmtClock(t.entry_time))} → ${escapeHtml(fmtClock(t.exit_time))}</td><td class="num ${tone(t.r)}">${inR(t.r)}</td><td class="num">${inR(t.mfe_r)}</td>
         <td class="num ${tone(t.pl)}">${usd(t.pl)}</td><td>${escapeHtml(t.exit_reason || "")}</td><td class="muted">${taken}</td></tr>`;
     }).join("")}</table>`;
@@ -119,9 +121,15 @@ function shadowsHTML(sh) {
 
 function strategiesHTML(rows) {
   if (!rows.length) return "";
+  // beside a setup's average R: what the same trades made per dollar they risked, and in dollars a session
+  // (a review written before these were kept shows a dash)
   return `<h4>Strategies: real trades (last 20 sessions) against the replay</h4><table class="ev-table">
-    <tr><th>Strategy</th><th class="num">Real trades</th><th class="num">Real a trade</th><th class="num">Replayed</th><th class="num">Replay a trade</th><th class="num">Held-out</th><th class="num">Weight</th><th></th></tr>
+    <tr><th>Strategy</th><th class="num">Real trades</th><th class="num">Real a trade</th>
+      <th class="num" data-term="r_per_dollar">R per $ risked</th><th class="num" data-term="pl_a_session">$ a session</th>
+      <th class="num">Replayed</th><th class="num">Replay a trade</th><th class="num">Held-out</th><th class="num">Weight</th><th></th></tr>
     ${rows.map(s => `<tr><td>${stratLabel(s.strategy)}</td><td class="num">${s.live_trades}</td><td class="num ${tone(s.live_r)}">${inR(s.live_r)}</td>
+      <td class="num ${tone(s.live_r_per_dollar)}">${inR(s.live_r_per_dollar)}</td>
+      <td class="num ${tone(s.live_pl_a_session)}"${s.live_sessions ? ` title="${escapeHtml(`${usd(s.live_pl)} over the ${plural(s.live_sessions, "session")} with one of its trades closing, as booked`)}"` : ""}>${usd(s.live_pl_a_session)}</td>
       <td class="num">${s.replay_trades}</td><td class="num ${tone(s.replay_r)}">${inR(s.replay_r)}</td><td class="num ${tone(s.held_out_r)}">${inR(s.held_out_r)}</td>
       <td class="num">×${num(s.evidence_weight, 2)}</td><td>${s.drifting ? `<span class="badge warn">worse than its replay</span>` : ""}</td></tr>`).join("")}</table>`;
 }

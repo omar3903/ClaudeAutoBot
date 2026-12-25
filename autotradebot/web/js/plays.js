@@ -1,5 +1,5 @@
 /* The plays table, and the detail panel: why, the numbers, and the order. */
-import { $, $$, api, escapeHtml, fmtClock, isNewer, num, pct, pretty, post, sectorTag, sideBadge, tfLabel, usd } from "./util.js";
+import { $, $$, api, count, escapeHtml, fmtClock, isNewer, num, pct, pretty, post, sectorTag, sideBadge, tfLabel, usd } from "./util.js";
 import { S, on } from "./state.js";
 import { openModal, toast } from "./ui.js";
 import { hideTip, showTipAt } from "./tooltips.js";
@@ -142,6 +142,15 @@ const recordSentence = rec => "replayed the way Autopilot takes it, " + (rec.tra
   ? `averaged ${signedR(rec.expectancy_r)} a trade over ${rec.trades} trades${rec.held_out_trades ? `, ${signedR(rec.held_out_r)} over the ${rec.held_out_trades} in the held-out sessions` : ""}`
   : "has no trades yet");
 
+/* What the play's own line states about its setup: the measured record - its average over every replayed trade
+   of the setup (row.record.all_r, all_trades). The line used to state the play's "expected R", which counts every
+   win at the full target and says nothing about how the setup has done; the ranking still uses it (the block
+   below says what it assumes). */
+const measuredText = rec => rec && rec.all_trades
+  ? `this setup has averaged ${signedR(rec.all_r)} over ${count(rec.all_trades)} replayed trade${rec.all_trades === 1 ? "" : "s"}`
+  : "this setup has no replayed trades yet";
+const measuredHTML = rec => `<span class="${rec && rec.all_trades ? (rec.all_r > 0 ? "pl-pos" : rec.all_r < 0 ? "pl-neg" : "") : "muted"}" data-term="measured">${measuredText(rec)}</span>`;
+
 function recordChip(rec) {
   if (!rec) return "";
   const why = `This setup, ${recordSentence(rec)}. ${rec.proven ? "Proven" : `Not proven: ${rec.why || "no record"}`}`;
@@ -156,7 +165,7 @@ function recordBlock(p) {
   if (!rec) return "";
   const exp = (p.evidence || {}).expected_r;
   const wins = !rec.trades || exp == null ? ""
-    : `<div class="muted small">This play expects ${signedR(exp)}, counting a win at the full target (${signedR(Math.min(p.reward_risk || 0, 4))}); ${rec.win_rate ? `the replayed wins average ${signedR(rec.avg_win_r)}` : "none of the replayed trades won"}.</div>`;
+    : `<div class="muted small">The ranking counts this play as ${signedR(exp)}: that is what it would make if every win reached the full target (${signedR(Math.min(p.reward_risk || 0, 4))}); ${rec.win_rate ? `the replayed wins average ${signedR(rec.avg_win_r)}` : "none of the replayed trades won"}.</div>`;
   const enabled = (S.strategies[p.strategy] || {}).enabled !== false;
   return `<div class="rec-box">
       <div>The setup, ${escapeHtml(recordSentence(rec))}. <span class="badge ${rec.proven ? "good" : "warn"}" data-term="record">${rec.proven ? "proven" : "not proven"}</span></div>
@@ -372,7 +381,7 @@ function detailHTML(a) {
        </div>`;
   return `
     <h3>${escapeHtml(p.symbol)} ${sectorTag(p.sector)} ${sideBadge(p.side)}${executed ? ' <span class="badge good" data-term="executed">executed</span>' : ""}</h3>
-    <div class="sub">${stratLabel(p.strategy)} · ${tfLabel(p.timeframe)} · conf ${num(p.confidence, 2)} · expected ${num((p.evidence || {}).expected_r, 2)}R · score ${num(p.score, 2)}${p.timeframe === "INTRADAY" ? ` · ${seenText(p)}` : ""} · session ${a.session}</div>
+    <div class="sub">${stratLabel(p.strategy)} · ${tfLabel(p.timeframe)} · conf ${num(p.confidence, 2)} · ${measuredHTML(p.record)} · score ${num(p.score, 2)}${p.timeframe === "INTRADAY" ? ` · ${seenText(p)}` : ""} · session ${a.session}</div>
     ${p.autopilot && !executed ? `<div class="muted" style="margin:6px 0" data-term="autopilot">🤖 ${escapeHtml(apLine(p.autopilot))}</div>` : ""}
     ${recordBlock(p)}
     ${(a.noise || []).length && !executed ? `<div class="warn-box" data-term="noise">⚠ Probably noise right now: ${a.noise.map(escapeHtml).join(" · ")}. Autopilot won't take it; you still can.</div>` : ""}

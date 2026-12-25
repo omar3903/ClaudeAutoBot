@@ -23,6 +23,10 @@ a strategy. After the close the review gathers, for one session:
   and the evidence weight that follows (research/weights.py);
 - **lessons** - plain sentences drawn from all of it.
 
+A record the owner has marked as left out of statistics (Trade.excluded) stays in the lists, marked, and is
+counted in none of the figures: the session's cards, each setup's real-trade record, the fills measured. A
+review is written once, so a mark set or lifted afterwards is applied when the review is read (without_left_out).
+
 Reviews are kept in the database (daily_reviews) and as JSON files under data/journal/.
 """
 
@@ -42,6 +46,7 @@ from ..scanner.noise import LABELS as NOISE_LABELS
 from ..util import clock
 from .features import play_features
 from .replay import ReplaySettings, shadow_trade
+from .results import dollars_at_risk, money_record, session_of
 from .significance import welch_t
 
 log = logging.getLogger(__name__)
@@ -90,13 +95,24 @@ def _stats(values: Iterable[Optional[float]]) -> Dict[str, Any]:
             "total_r": round(sum(rs), 2), "best_r": round(max(rs), 2), "worst_r": round(min(rs), 2)}
 
 
+def counted(trades: Iterable[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
+    """The records that count toward statistics: all but the ones the owner marked as left out of them."""
+    return [t for t in trades if not t.get("excluded")]
+
+
 def live_records(trades: Iterable[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    """Each strategy's closed real trades in R, with the R multiples themselves."""
+    """Each strategy's closed real trades in R, with the R multiples themselves. A record marked as left out of
+    statistics isn't one of them - so it is in no evidence weight, no stated odds and no half-Kelly size either,
+    which are all made from these."""
     by_strategy: Dict[str, List[float]] = {}
-    for t in trades:
+    money: Dict[str, List[Dict[str, Any]]] = {}
+    for t in counted(trades):
         if t.get("r_multiple") is not None:
             by_strategy.setdefault(t["strategy"], []).append(round(float(t["r_multiple"]), 4))
-    return {key: {**_stats(rs), "r": rs} for key, rs in by_strategy.items()}
+            # the money behind the R, as booked (a pair trade's row carries none): see results.money_record
+            money.setdefault(t["strategy"], []).append(
+                {"pl": t.get("realized_pl"), "risk": dollars_at_risk(t), "session": session_of(t)})
+    return {key: {**_stats(rs), "r": rs, **money_record(money[key])} for key, rs in by_strategy.items()}
 
 
 def _risk_per_share(t: Mapping[str, Any]) -> float:
@@ -136,8 +152,82 @@ def trade_rows(trades: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
             "exit_reason": _exit_reason(t), "mfe_r": _in_r(t, "mfe"), "mae_r": _in_r(t, "mae"),
             "rationale": play.get("rationale", ""),
             "evidence": {k: v for k, v in (play.get("evidence") or {}).items() if k != "spark"},
+            "excluded": bool(t.get("excluded")),        # listed, and counted in none of the session's figures
         })
     return rows
+
+
+#: the session's figures that closed_stats makes - the ones a mark set or lifted later changes
+CLOSED_STATS = ("trades", "win_rate", "expectancy_r", "total_r", "best_r", "worst_r", "realized_pl", "lost_over_1r",
+                "by_strategy", "left_out")
+
+
+def closed_stats(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The session's figures from its closed trades, as trade_rows lists them: the ones marked as left out of
+    statistics are counted apart (``left_out``) and are in none of the rest."""
+    kept = [r for r in rows if not r.get("excluded")]
+    rs = [r.get("r") for r in kept]
+    return {**_stats(rs), "realized_pl": round(sum(float(r.get("pl") or 0.0) for r in kept), 2),
+            # to the hundredth of an R, as the lessons show it: a loss that reads -1.00R didn't lose more than 1R
+            "lost_over_1r": sum(1 for r in rs if r is not None and round(float(r), 2) < -1.0),
+            "by_strategy": {k: _stats(r.get("r") for r in kept if r["strategy"] == k)
+                            for k in sorted({r["strategy"] for r in kept})},
+            "left_out": len(rows) - len(kept)}
+
+
+def without_left_out(review: Mapping[str, Any], left_out: Iterable[str],
+                     rolling: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """A stored review as it reads with the marks as they stand now. A review is written once, after its
+    session; a record marked as left out of statistics afterwards - or counted again - would otherwise keep
+    its old place in the session's cards and in each setup's real-trade record for good.
+
+    ``left_out``: the ids of the records marked now; ``rolling``: the closed trades of the review's rolling
+    sessions, each with its mark, for the per-setup table (None leaves that table as it was written). The
+    session's trades stay listed, each with its mark; the figures made from them are counted again, and a
+    sentence at the top of the lessons says so - the other sentences stand as written. A review no mark has
+    touched since it was written comes back as it is."""
+    marked = set(left_out)
+    rows = [dict(r) for r in review.get("trades") or []]
+    was = {r.get("id") for r in rows if r.get("excluded")}
+    now = {r.get("id") for r in rows if r.get("id") in marked}
+    wrote = int((review.get("left_out") or {}).get("window") or 0)
+    in_window = sum(1 for t in rolling if t.get("excluded")) if rolling is not None else wrote
+    table = None
+    if rolling is not None and (in_window or wrote):
+        live, table = live_records(rolling), []
+        for row in review.get("strategies") or []:
+            row = _drift({**row, **_real_columns(live.get(row["strategy"]) or {})})
+            if row["live_trades"] or row.get("replay_trades"):
+                table.append(row)
+        have = {row["strategy"] for row in table}
+        # a setup whose only trades were left out when the review was written, and count again now
+        table += [_drift({"strategy": key, "title": key, **_real_columns(live[key]), "replay_trades": 0,
+                          "replay_r": None, "held_out_r": None, "evidence_weight": 1.0})
+                  for key in sorted(set(live) - have)]
+        if table == list(review.get("strategies") or []):
+            table = None                                  # written with these very marks: nothing to count again
+    recount_table = table is not None
+    if was == now and not recount_table:
+        return dict(review)
+    out = dict(review)
+    for r in rows:
+        r["excluded"] = r.get("id") in now
+    out["trades"] = rows
+    out["day"] = {**{k: v for k, v in (review.get("day") or {}).items() if k not in CLOSED_STATS}, **closed_stats(rows)}
+    if recount_table:
+        out["strategies"] = table
+    out["left_out"] = {"day": len(now), "window": in_window, "recounted": True}
+    # the two sentences made from the closed trades are written again; the rest stand as they were written
+    old = review.get("day") or {}
+    first, gone = _closed_sentence(old), _left_out_sentence(old)
+    kept = [_closed_sentence(out["day"]) if line == first else line
+            for line in review.get("lessons") or [] if not (gone and line == gone)]
+    note = ((_left_out_sentence(out["day"]) + " " if now else "")
+            + "The marks on the records left out of statistics have changed since this report was written: the session's "
+            "figures" + (" and each setup's real-trade record" if recount_table else "")
+            + " were counted again to match, and the other sentences here stand as they were written.")
+    out["lessons"] = [note, *kept]
+    return out
 
 
 def opened_rows(trades: Sequence[Mapping[str, Any]], marks: Mapping[str, float]) -> List[Dict[str, Any]]:
@@ -442,28 +532,65 @@ def strategy_table(live: Mapping[str, Mapping[str, Any]], replay: Mapping[str, M
         real, replayed = live.get(key) or {}, replay.get(key) or {}
         if not real.get("trades") and not replayed.get("trades"):
             continue
-        row = {"strategy": key, "title": titles.get(key, key), "live_trades": real.get("trades", 0),
-               "live_r": real.get("expectancy_r"), "replay_trades": replayed.get("trades", 0),
-               "replay_r": replayed.get("expectancy_r"),
-               "held_out_r": (replayed.get("out_of_sample") or {}).get("expectancy_r"),
-               "evidence_weight": (evidence.get(key) or {}).get("multiplier", 1.0)}
-        row["drifting"] = bool(row["live_trades"] >= MIN_LIVE and row["replay_trades"]
-                               and row["live_r"] < row["replay_r"] - DRIFT_R)
-        rows.append(row)
+        rows.append(_drift({"strategy": key, "title": titles.get(key, key), **_real_columns(real),
+                            "replay_trades": replayed.get("trades", 0), "replay_r": replayed.get("expectancy_r"),
+                            "held_out_r": (replayed.get("out_of_sample") or {}).get("expectancy_r"),
+                            "evidence_weight": (evidence.get(key) or {}).get("multiplier", 1.0)}))
     return rows
 
 
+def _real_columns(real: Mapping[str, Any]) -> Dict[str, Any]:
+    """A setup's real-trade record (one of live_records) as the table's columns: how many, their average R,
+    and beside it the R per dollar risked and the dollars a session, over the sessions that had one."""
+    return {"live_trades": real.get("trades", 0), "live_r": real.get("expectancy_r"),
+            "live_r_per_dollar": real.get("r_per_dollar"), "live_pl_a_session": real.get("pl_a_session"),
+            "live_sessions": real.get("sessions", 0), "live_pl": real.get("pl")}
+
+
+def with_money(review: Mapping[str, Any], rolling: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """A review written before the per-setup table had its money columns, with them added from the same rolling
+    trades - only on the rows whose trade count still matches the records, so a figure is never set beside a
+    count it wasn't made from. Nothing else of the review changes."""
+    rows = review.get("strategies") or []
+    if not any(row.get("live_trades") and "live_pl_a_session" not in row for row in rows):
+        return dict(review)
+    live = live_records(rolling)
+    return {**review, "strategies": [
+        {**_real_columns(live[row["strategy"]]), **row}
+        if row.get("live_trades") and (live.get(row["strategy"]) or {}).get("trades") == row["live_trades"] else row
+        for row in rows]}
+
+
+def _drift(row: Dict[str, Any]) -> Dict[str, Any]:
+    """The table's row with whether its real trades are falling short of its replay."""
+    row["drifting"] = bool(row["live_trades"] >= MIN_LIVE and row["replay_trades"]
+                           and row["live_r"] < row["replay_r"] - DRIFT_R)
+    return row
+
+
 # ---------------------------------------------------------------- lessons
+def _closed_sentence(day: Mapping[str, Any]) -> str:
+    """The lessons' first sentence: the session's closed trades, in R."""
+    n = day.get("trades", 0)
+    if not n:
+        return "No trades closed this session."
+    return (f"{n} trade{'s' if n != 1 else ''} closed: {day['total_r']:+.2f}R in all, {day['expectancy_r']:+.2f}R "
+            f"a trade, {round(100 * day['win_rate'])}% winners.")
+
+
+def _left_out_sentence(day: Mapping[str, Any]) -> str:
+    """The lessons' sentence on the session's records left out of statistics - "" when there are none."""
+    left = day.get("left_out", 0)
+    if not left:
+        return ""
+    return (f"{left} closed trade{'s' if left != 1 else ''} of this session {'are' if left != 1 else 'is'} "
+            "marked as left out of statistics: listed below, and counted in none of these figures.")
+
+
 def lessons(day: Mapping[str, Any], mistakes: Sequence[Mapping[str, Any]], shadows: Mapping[str, Any],
             strategies: Sequence[Mapping[str, Any]], regime: Optional[Mapping[str, Any]], titles: Mapping[str, str],
             breakeven_at_r: float) -> List[str]:
-    out: List[str] = []
-    n = day.get("trades", 0)
-    if n:
-        out.append(f"{n} trade{'s' if n != 1 else ''} closed: {day['total_r']:+.2f}R in all, {day['expectancy_r']:+.2f}R "
-                   f"a trade, {round(100 * day['win_rate'])}% winners.")
-    else:
-        out.append("No trades closed this session.")
+    out: List[str] = [line for line in (_closed_sentence(day), _left_out_sentence(day)) if line]
     kinds: Dict[str, List[Mapping[str, Any]]] = {}
     for m in mistakes:
         kinds.setdefault(m["kind"], []).append(m)
@@ -678,14 +805,12 @@ def build_review(day: dt.date, *, trades: Sequence[Mapping[str, Any]], plays: Se
     session (skip_noise, the floors, min_confirmations) and where they were read (``source``). ``fees_since``:
     the first day a broker's fee is on record - the records from before it are before commissions (fees_note)."""
     skip_noise, min_confirmations = list(gates["skip_noise"]), int(gates["min_confirmations"])
-    rs = [t.get("r_multiple") for t in trades]
+    # the records marked as left out of statistics stay in the lists and are counted in no figure
+    in_window = sum(1 for t in rolling if t.get("excluded"))
+    rolling = counted(rolling)
     entered = opened_rows(opened, marks or {})
     standing = [row["open_r"] for row in entered if row["still_open"] and row["open_r"] is not None]
-    day_stats = {**_stats(rs), "realized_pl": round(sum(float(t.get("realized_pl") or 0.0) for t in trades), 2),
-                 # to the hundredth of an R, as the lessons show it: a loss that reads -1.00R didn't lose more than 1R
-                 "lost_over_1r": sum(1 for r in rs if r is not None and round(float(r), 2) < -1.0),
-                 "by_strategy": {k: _stats(t.get("r_multiple") for t in trades if t["strategy"] == k)
-                                 for k in sorted({t["strategy"] for t in trades})},
+    day_stats = {**closed_stats(trade_rows(trades)),
                  "opened": len(entered), "still_open": sum(1 for row in entered if row["still_open"]),
                  "open_r": round(sum(standing), 2),
                  "open_pl": round(sum(row["open_pl"] or 0.0 for row in entered if row["still_open"]), 2)}
@@ -726,6 +851,9 @@ def build_review(day: dt.date, *, trades: Sequence[Mapping[str, Any]], plays: Se
         "day": day_stats, "trades": trade_rows(trades), "opened": entered, "mistakes": mistakes, "shadows": shadows,
         "strategies": strategies, "plays_offered": len(plays), "setups_offered": setups_offered(plays),
         "execution": fills,
+        # how many records were left out of statistics when this was written: of the session's, and of the rolling
+        # sessions' behind each setup's real-trade record - so a mark lifted later is seen too (without_left_out)
+        "left_out": {"day": day_stats["left_out"], "window": in_window},
         "lessons": notes,
         "settings": {**gates, "skip_noise": skip_noise, "min_confirmations": min_confirmations,
                      "costs_bps": {"slippage": settings.slippage_bps, "commission": settings.commission_bps},

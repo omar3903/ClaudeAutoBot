@@ -164,6 +164,12 @@ class Trade(Base):
     session_date: Mapped[Optional[dt.date]] = mapped_column(sa.Date, nullable=True, index=True)
     #: the pair trade this is one leg of (see pairs/desk.py); its exits belong to the pair desk
     pair_id: Mapped[Optional[str]] = mapped_column(sa.String(32), nullable=True, index=True)
+    #: left out of statistics - the owner's own mark on a record that shouldn't count toward any record or
+    #: average (one made by a fault in the order handling, say, or a test). The Stats tab, the Results page, each
+    #: setup's real-trade record, the odds and the evidence weights all skip it; the record itself stays as it
+    #: is, with its fills and orders. Nothing in the app sets it: only the record's own switch does
+    excluded: Mapped[bool] = mapped_column(sa.Boolean, default=False)
+    excluded_note: Mapped[str] = mapped_column(sa.String(200), default="")     # why, in the owner's words
 
     notes: Mapped[str] = mapped_column(sa.Text, default="")
     created_at: Mapped[dt.datetime] = mapped_column(sa.DateTime, default=_utcnow)

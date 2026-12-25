@@ -224,9 +224,20 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     def set_managed(trade_id: str, body: dict):
         return _result(eng().set_trade_managed(trade_id, bool((body or {}).get("on", True))))
 
+    # the record's "left out of statistics" switch: the record stays, and counts toward no record or average
+    @app.post("/api/trades/{trade_id}/statistics")
+    def set_trade_statistics(trade_id: str, body: dict):
+        b = body or {}
+        return _result(eng().set_trade_excluded(trade_id, bool(b.get("left_out")), str(b.get("note") or "")))
+
     @app.get("/api/pnl")
     def pnl():
         return eng().pnl_summary()
+
+    # ---- results: each account's sessions, after commissions ------------------ #
+    @app.get("/api/results")
+    def results(left_out: bool = False):
+        return eng().results(include_left_out=left_out)
 
     # ---- account and routing -------------------------------------------- #
     @app.post("/api/account/refresh")

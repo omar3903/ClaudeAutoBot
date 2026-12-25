@@ -12,6 +12,7 @@ import { loadOrders } from "./orders.js";
 import { loadPairs } from "./pairs.js";
 import { watchPrice } from "./price.js";
 import { attachTradeChart, tradeChartHTML } from "./chart.js";
+import { openResults, resultsChanged } from "./results.js";
 
 const LOADERS = {
   open: loadOpen, orders: () => loadOrders(true), history: loadHistory, stats: loadStats, watchlist: loadWatchlist,
@@ -340,6 +341,11 @@ function wholeExit(t) {
     : num(avg);
 }
 
+/* A record the owner marked as left out of statistics (its switch is on the trade record): it stays in every
+   list, with this badge, and counts toward no record or average. */
+const leftOutBadge = t => t.excluded
+  ? ` <span class="badge warn" data-term="left_out" title="${escapeHtml(`Left out of statistics${t.excluded_note ? `: ${t.excluded_note}` : ""}`)}">left out</span>` : "";
+
 export async function loadHistory() {
   if (S.stopped) return;
   let trades;
@@ -354,7 +360,7 @@ export async function loadHistory() {
     <th class="num">R</th><th>DT</th><th>Reason</th></tr></thead><tbody>${
     closed.map(t => `<tr class="clickable-row" data-record="${escapeHtml(t.id)}">
       <td>${fmtTime(t.exit_time)}</td>
-      <td class="sym">${escapeHtml(t.symbol)}</td><td>${sideBadge(t.side)}</td>
+      <td class="sym">${escapeHtml(t.symbol)}${leftOutBadge(t)}</td><td>${sideBadge(t.side)}</td>
       <td>${stratLabel(t.strategy)}</td>
       <td class="num">${num(wholeShares(t), 0)}</td>
       <td class="num">${num(t.entry_price)}</td><td class="num">${wholeExit(t)}</td>
@@ -373,19 +379,46 @@ export async function loadStats() {
   loadedAt.stats = new Date();
   const stat = (label, value, cls) => `<div class="stat"><label>${label}</label><b class="${cls || ""}">${value}</b></div>`;
   const sign = v => v >= 0 ? "pl-pos" : "pl-neg";
+  // the account orders go to now: its own trades, never added to another account's
+  const here = hereVenue(), v = (s.by_venue || {})[here] || { n_closed: 0 };
   $("#tab-stats").innerHTML = `<div class="stat-grid">
     ${stat("Realized today", usd(s.realized_today), sign(s.realized_today))}
     ${stat("Realized week", usd(s.realized_week), sign(s.realized_week))}
-    ${stat("Realized total", usd(s.realized_total), sign(s.realized_total))}
-    ${stat("Closed trades", s.n_closed)}
-    ${stat("Win rate", num(s.win_rate, 1) + "%")}
-    ${stat("Avg win", usd(s.avg_win), "pl-pos")}
-    ${stat("Avg loss", usd(s.avg_loss), "pl-neg")}
-    ${stat("Profit factor", s.profit_factor ?? "–")}
-    ${stat("Expectancy / trade", usd(s.expectancy))}
-    ${stat("Best", usd(s.best), "pl-pos")}
-    ${stat("Worst", usd(s.worst), "pl-neg")}
-  </div>` + byTypeHTML(s.by_type);
+    ${stat("Realized total", usd(v.realized_total ?? 0), sign(v.realized_total ?? 0))}
+    ${stat("Closed trades", v.n_closed)}
+    ${stat("Win rate", num(v.win_rate ?? 0, 1) + "%")}
+    ${stat("Avg win", usd(v.avg_win ?? 0), "pl-pos")}
+    ${stat("Avg loss", usd(v.avg_loss ?? 0), "pl-neg")}
+    ${stat("Profit factor", v.profit_factor ?? "–")}
+    ${stat("Expectancy / trade", usd(v.expectancy ?? 0))}
+    ${stat("Best", usd(v.best ?? 0), "pl-pos")}
+    ${stat("Worst", usd(v.worst ?? 0), "pl-neg")}
+  </div>
+  <p class="muted small pad-x">These are the trades of <b>${escapeHtml(VENUE_SHORT[here] || here)}</b>, the account orders go to now, as booked:
+    after the commissions on record, before any that were never recorded.
+    <button class="ghost mini" id="stats-results">Results: session by session, after commissions</button></p>`
+    + leftOutNote(s.left_out) + byVenueHTML(s.by_venue, here) + byTypeHTML(s.by_type);
+  $("#stats-results").onclick = openResults;
+}
+
+/* Every account's closed trades, each by itself: the built-in simulator's and a broker's were never the same
+   money, so they aren't added up. */
+function byVenueHTML(bv, here) {
+  const rows = Object.entries(bv || {});
+  if (rows.length < 2) return "";
+  return `<table><thead><tr><th>Closed trades by account</th><th class="num">Closed</th><th class="num">Realized</th>
+    <th class="num">Win rate</th><th class="num">Expectancy / trade</th></tr></thead><tbody>${rows.map(([venue, r]) =>
+    `<tr><td>${escapeHtml(VENUE_SHORT[venue] || venue)}${venue === here ? ` <span class="muted">· orders go here now</span>` : ""}</td>
+      <td class="num">${r.n_closed}</td><td class="num ${r.realized_total >= 0 ? "pl-pos" : "pl-neg"}">${usd(r.realized_total)}</td>
+      <td class="num">${num(r.win_rate, 1)}%</td><td class="num">${usd(r.expectancy)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+/* The records marked as left out of statistics: said under the figures they aren't in. Today's and the week's
+   P/L are the account's money and count every record. */
+function leftOutNote(l) {
+  if (!l || !l.trades) return "";
+  return `<p class="muted small pad-x">${plural(l.trades, "record")} marked as left out of statistics (${usd(l.realized_pl)}${l.trades === 1 ? "" : " between them"})
+    ${l.trades === 1 ? "isn't" : "aren't"} in these figures, except today's and the week's P/L. The mark is set on a trade's own record (Trade history).</p>`;
 }
 
 /* Closed trades by type: how many exited with a profit and how many with a loss. A pair counts once, both legs
@@ -528,6 +561,9 @@ function renderRecord(rec) {
       ${open ? `<span>At the broker</span><span>${atBroker}</span><span>Market price</span><span data-price></span>`
       : `<span>P/L</span><span class="${t.realized_pl >= 0 ? "pl-pos" : "pl-neg"}">${usd(t.realized_pl)} (${pct(t.realized_pl_pct)}) · ${num(t.r_multiple, 2)}R</span>`}
       <span>Auto exit</span><span>${t.managed_exit ? "on" : "off"}</span>
+      <span data-term="left_out">Statistics</span><span>${t.excluded
+        ? `<span class="badge warn">left out</span>${t.excluded_note ? ` <span class="muted">${escapeHtml(t.excluded_note)}</span>` : ""}` : "counted"}
+        <button class="ghost mini lockable" id="rec-stats">${t.excluded ? "Count it again" : "Leave out"}</button></span>
       <span>Trade id</span><span><code>${escapeHtml(t.id)}</code></span>
     </div>
     ${p.explanation || p.rationale ? `<h4>Why it was taken</h4><div class="explain">${escapeHtml(p.explanation || p.rationale)}</div>` : ""}
@@ -546,7 +582,39 @@ function renderRecord(rec) {
       deleted once the broker confirms the position is gone.</p>` : ""}`;
   const exitBtn = $("#rec-exit");
   if (exitBtn) exitBtn.onclick = () => confirmExit(t, true);
+  $("#rec-stats").onclick = () => confirmStatistics(t);
   if (open) watchPrice($("#drawer-body [data-price]"), t.symbol);   // while this record stays open
+}
+
+/* The record's "left out of statistics" switch. Leaving a record out is the owner's call, one record at a time:
+   the record, its fills and its orders stay as they are, and it stops counting toward the P/L summary, the
+   Results page, its setup's real-trade record, the odds and the evidence weight made from that. */
+function confirmStatistics(t) {
+  const done = async r => {
+    toastResult(r);
+    if (drawerOpen("record") && S.recordId === t.id) openRecord(t.id);
+    statisticsChanged();
+  };
+  if (t.excluded) { post(`/api/trades/${encodeURIComponent(t.id)}/statistics`, { left_out: false }).then(done); return; }
+  openModal({
+    title: `Leave ${t.symbol} out of statistics?`,
+    bodyHTML: `<p>This record stays as it is, with its fills and orders, and stays in Trade history with a
+        <span class="badge warn">left out</span> badge.</p>
+      <p class="muted">It stops counting toward the P/L summary, the Results page, its setup's real-trade record, and the odds and
+        evidence weight made from that record. Use it for a record that doesn't show how the setup trades: one made by a fault
+        in the order handling, say, or a test. You can count it again at any time.</p>
+      <label class="field">Why (optional) <input type="text" id="stats-note" maxlength="200" placeholder="e.g. order-handling fault"></label>`,
+    okText: "Leave out", okClass: "",
+    onOk: async () => done(await post(`/api/trades/${encodeURIComponent(t.id)}/statistics`,
+      { left_out: true, note: ($("#stats-note") || {}).value || "" })),
+  });
+}
+
+/* A record's mark changed, here or in another tab: the tabs that show statistics draw again. */
+export function statisticsChanged() {
+  if (tabVisible("history")) loadHistory();
+  if (tabVisible("stats")) loadStats();
+  resultsChanged();
 }
 
 export function recordGone(ids) {

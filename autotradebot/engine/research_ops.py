@@ -18,6 +18,7 @@ from ..research.history import replay_symbols
 from ..research.in_play import in_play
 from ..research.replay import ReplaySettings
 from ..research.journal import live_records
+from ..research.results import yardsticks
 from ..research.weights import evidence_multiplier, pooled_odds
 from ..quant.sizing import MIN_TRADES as KELLY_MIN_TRADES, half_kelly_risk_pct
 from ..pairs.model import KEY as PAIRS_KEY
@@ -135,8 +136,43 @@ class ResearchOps:
         proof = {s.key: self.autopilot.proof_missing(s.key) or "" for s in self.scanner.strategies}
         proof.update(self._one_candle_proof(proof))
         return {**state, "evidence": self.evidence_state(), "proof": proof, "look_ahead_regime": self.regime.look_ahead,
+                "yardstick": self._replay_yardstick(state),
                 "defaults": {"sessions": cfg.sessions, "swing_sessions": cfg.swing_sessions,
                              "held_out_fraction": cfg.held_out_fraction}}
+
+    def yardstick(self, first: dt.date, last: dt.date, capital: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """The two yardsticks for a result over the sessions ``first`` .. ``last`` on ``capital``
+        (research/results.py yardsticks): holding the S&P 500 fund, and the fund bought at each open and
+        sold at each close. From the fund's daily candles on disk - the long research history carried
+        forward with the live store's - so it needs no connection. None when they don't cover the sessions."""
+        try:
+            return yardsticks(self.md.deep_frame(BENCHMARK), first, last, capital, symbol=BENCHMARK)
+        except Exception:  # noqa: BLE001 - a report without its yardstick is still a report
+            log.debug("could not work out the yardstick for %s .. %s", first, last, exc_info=True)
+            return None
+
+    def _replay_yardstick(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The yardsticks over the sessions the last replay covered - the day-trade setups' and the swing
+        setups', which reach further back - on what the account is worth now: the replay counts in R and
+        has no capital of its own. None before the first replay."""
+        last = state.get("last_session")
+        try:
+            if last:
+                last = dt.date.fromisoformat(str(last))
+            elif state.get("ran_at"):         # a replay saved before it kept the session: the one before it ran
+                last = clock.prev_trading_day(clock.session_date(dt.datetime.fromisoformat(str(state["ran_at"]))))
+        except ValueError:
+            last = None
+        if not last:
+            return None
+        capital = float(self._account.equity) if self._account is not None and self._account.equity > 0 else None
+        out = {}
+        for frame, n in (("INTRADAY", state.get("sessions")), ("SWING", state.get("swing_sessions"))):
+            days = clock.last_n_sessions(last, int(n)) if n else ()
+            found = self.yardstick(days[0], days[-1], capital) if days else None
+            if found:
+                out[frame] = found
+        return out or None
 
     def _one_candle_proof(self, proof: Dict[str, str]) -> Dict[str, str]:
         """A day setup that fires on one candle by its nature - its trigger bar moves into its own look-back

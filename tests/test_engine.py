@@ -2524,6 +2524,33 @@ def test_a_rebuilt_review_follows_the_plays_not_taken_on_the_gates_in_force_that
 
 
 # ---------------------------------------------------------------- market prices on the dashboard
+def test_a_plays_line_states_its_setups_measured_record_and_the_ranking_is_left_as_it_was(engine):
+    from autotradebot.research.replay import SimTrade
+
+    def sim(strategy, r, rule="first"):
+        return SimTrade(strategy=strategy, symbol="AAA", side="LONG", timeframe="INTRADAY",
+                        entered_at="2026-09-10T10:00:00-04:00", exited_at="2026-09-10T11:00:00-04:00",
+                        entry=50.0, exit=50.0 + r, r=r, exit_reason="stop", entry_rule=rule)
+
+    good, bad = _play("AAA", strategy="setup_a"), _play("BBB", strategy="setup_b")
+    for p, expected, score in ((good, 0.9, 1.2), (bad, 0.6, 0.8)):
+        p.evidence["expected_r"], p.score = expected, score
+    engine.board.replace([good, bad])
+    before = [(r["symbol"], r["score"], r["evidence"]["expected_r"]) for r in engine.current_plays()]
+    assert all(r["record"]["all_trades"] == 0 and r["record"]["all_r"] is None for r in engine.current_plays())
+
+    # every replayed trade of the setup counts, entered on sight - not the same setups again after two candles
+    engine.replay._trades = ([sim("setup_a", r) for r in (-1.0, -1.0, -1.0, 0.5, 0.5, -1.0)]
+                             + [sim("setup_a", 3.0, rule="second")] + [sim("setup_b", 1.0), sim("setup_b", 2.0)])
+    engine.replay._results = {"ran_at": "2026-09-10T20:00:00+00:00"}
+    rows = {r["symbol"]: r for r in engine.current_plays()}
+    assert (rows["AAA"]["record"]["all_trades"], rows["AAA"]["record"]["all_r"]) == (6, -0.5)
+    assert (rows["BBB"]["record"]["all_trades"], rows["BBB"]["record"]["all_r"]) == (2, 1.5)
+    # shown only: the expected R each play carries, its score and the board's order are what they were
+    assert [(r["symbol"], r["score"], r["evidence"]["expected_r"]) for r in engine.current_plays()] == before
+    assert [p.symbol for p in engine.board.ranked()] == ["AAA", "BBB"]
+
+
 def test_each_play_carries_the_latest_price_the_app_holds_and_when_its_from(engine):
     p = _play("AAPL")
     engine.md.attach(fakes.FakeGateway(["AAPL"], delayed=True))
@@ -2553,7 +2580,8 @@ def test_each_play_carries_its_setups_replay_record_read_once_for_the_board(engi
     rows = {r["symbol"]: r["record"] for r in sent[-1]}
     assert rows["AAA"] == rows["BBB"] == {
         "trades": 40, "expectancy_r": -0.09, "win_rate": 0.4, "avg_win_r": 0.45, "held_out_trades": 12,
-        "held_out_r": -0.1, "proven": False, "why": engine.autopilot.proof_missing("setup_a", losing)}
+        "held_out_r": -0.1, "proven": False, "why": engine.autopilot.proof_missing("setup_a", losing),
+        "all_trades": 0, "all_r": None}                   # nothing replayed here: no measured record to state
     assert rows["CCC"]["proven"] is True and rows["CCC"]["why"] is None and rows["CCC"]["avg_win_r"] == 1.1
     none = rows["DDD"]                             # a setup the replay has no trades from
     assert (none["trades"], none["expectancy_r"], none["held_out_trades"], none["proven"]) == (0, None, 0, False)

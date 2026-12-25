@@ -17,11 +17,12 @@ import { loadOrders } from "./orders.js";
 import { initNotes } from "./notes.js";
 import { initSettings } from "./settings.js";
 import { initReports } from "./reports.js";
+import { initResults } from "./results.js";
 import { initSignals } from "./signals.js";
 import { connect, initTicks } from "./events.js";
 
 [initUi, initTooltips, initTicks, initTopbar, initQuit, initAutopilot, initFilters, initScan, initPlays,
-  initBlotter, initStrategies, initSettings, initNotes, initReports, initSignals].forEach(init => init());
+  initBlotter, initStrategies, initSettings, initNotes, initReports, initResults, initSignals].forEach(init => init());
 // the drawers' forms are saved by their buttons: Enter in a field mustn't reload the page and lose
 // what was typed. Here rather than inline onsubmit, which the Content-Security-Policy blocks
 document.addEventListener("submit", e => e.preventDefault());

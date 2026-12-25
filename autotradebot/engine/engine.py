@@ -79,6 +79,7 @@ from ..research.model import Scorer, risk_factor
 from ..research.history import IntradayHistory
 from ..research.runner import ReplayRunner
 from ..research.journal import Journal
+from ..research.results import FeeRate, build_results, session_open
 from ..signals.earnings import EarningsCalendar
 from ..pairs.desk import PairDesk
 from ..signals.book import BoostSettings, SignalBook
@@ -2970,6 +2971,24 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self.repo.update_trade_risk(trade_id, managed_exit=bool(on))
         return {"ok": True, "trade_id": trade_id, "managed_exit": bool(on)}
 
+    def set_trade_excluded(self, trade_id: str, on: bool, note: str = "") -> Dict[str, Any]:
+        """The trade record's "left out of statistics" switch - the owner's call, record by record; nothing in
+        the app sets it. A record left out counts toward no record and no average: the P/L summary, the Results
+        page, its setup's real-trade record and what is made from that - the evidence weight, the stated odds,
+        the half-Kelly size. Those are read again at once, so the plays on the board follow."""
+        locked = self._locked()
+        if locked:
+            return {"ok": False, "reason": locked}
+        t = self.repo.set_trade_excluded(trade_id, bool(on), str(note or ""))
+        if t is None:
+            return {"ok": False, "reason": "trade record not found (it may have been removed)"}
+        self._live_stats_at = float("-inf")                # each setup's real trades are read again
+        self._settings_changed()                           # ...and the sizes and verdicts made from them
+        self._publish("trade.statistics", trade_id=trade_id, excluded=bool(on))
+        return {"ok": True, "trade_id": trade_id, "excluded": bool(on),
+                "note": (f"{t['symbol']}: left out of statistics. The record itself is kept as it is." if on
+                         else f"{t['symbol']}: counted in statistics again.")}
+
     def trade_record(self, trade_id: str) -> Optional[Dict[str, Any]]:
         """The stored record of one trade, plus what the broker holds for it now."""
         rec = self.repo.trade_record(trade_id)
@@ -3150,7 +3169,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                   "reward_risk", "confidence", "score", "rationale", "suggested_qty", "dollar_risk",
                   "extended_hours_ok", "status", "trade_id", "noise", "confirmations", "created_at", "expires_at",
                   "last_price", "last_at", "autopilot", "record")
-    #: the evidence the table reads: the signals' nudge to the score and why, and the expected R
+    #: the evidence the table reads: the signals' nudge to the score and why, and the expected R (the detail
+    #: panel says what it assumes; the play's line states the setup's measured record instead, row["record"])
     ROW_EVIDENCE = ("signal_nudge", "signal_reasons", "expected_r")
 
     @classmethod
@@ -3164,16 +3184,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The setup's replayed record over the trades Autopilot would take, for the play's chip: its
         average and trades, the held-out sessions', what its wins average - set beside the play's expected
         R, which counts a win at the full target - and whether it is proven, in proof_missing's words.
+        With it, the setup's measured record over every replayed trade of it (``all_trades``, ``all_r``):
+        what the play's own line states, where it used to state the expected R. Shown only - the ranking
+        and the low-expected-value flag still read the expected R (scanner/filters.py).
         Read once per setup into ``records``, which a whole board of plays shares."""
         if strategy not in records:
             rec = self.strategy_record(strategy) or {}
             held = rec.get("out_of_sample") or {}
             why = self.autopilot.proof_missing(strategy, rec)
+            whole = self.replay.all_records().get(strategy) or {}
             records[strategy] = {
                 "trades": int(rec.get("trades", 0)), "expectancy_r": rec.get("expectancy_r"),
                 "win_rate": rec.get("win_rate"), "avg_win_r": rec.get("avg_win_r"),
                 "held_out_trades": int(held.get("trades", 0)), "held_out_r": held.get("expectancy_r"),
                 "proven": why is None, "why": why,
+                "all_trades": int(whole.get("trades", 0)), "all_r": whole.get("expectancy_r"),
             }
         return records[strategy]
 
@@ -3248,6 +3273,18 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return self.pnl_summary()
         except Exception:  # noqa: BLE001
             return {}
+
+    def results(self, include_left_out: bool = False) -> Dict[str, Any]:
+        """The Results page (research/results.py): each account's closed trades session by session - what they
+        made before commissions, the commissions (an estimate, marked, where a broker's were never recorded),
+        what was left, as a share of the account and in R, and the running total - with the two market yardsticks
+        over the same sessions and starting capital (ResearchOps.yardstick). The account orders go to now comes
+        first. ``include_left_out``: count the records marked as left out of statistics too."""
+        rate = FeeRate.from_config(self.settings.config.replay)
+        return build_results(
+            self.repo.closed_trades_with_fills(), rate, labels=venue_label, current=self._venue,
+            equity_at=lambda venue, day: self.repo.equity_at(venue, session_open(day)),
+            fees_since=self.repo.first_fee_day(), include_left_out=include_left_out, yardstick=self.yardstick)
 
     def snapshot(self) -> Dict[str, Any]:
         acc = self._account
