@@ -340,6 +340,11 @@ function wholeExit(t) {
     : num(avg);
 }
 
+/* A record the owner marked as left out of statistics (its switch is on the trade record): it stays in every
+   list, with this badge, and counts toward no record or average. */
+const leftOutBadge = t => t.excluded
+  ? ` <span class="badge warn" data-term="left_out" title="${escapeHtml(`Left out of statistics${t.excluded_note ? `: ${t.excluded_note}` : ""}`)}">left out</span>` : "";
+
 export async function loadHistory() {
   if (S.stopped) return;
   let trades;
@@ -354,7 +359,7 @@ export async function loadHistory() {
     <th class="num">R</th><th>DT</th><th>Reason</th></tr></thead><tbody>${
     closed.map(t => `<tr class="clickable-row" data-record="${escapeHtml(t.id)}">
       <td>${fmtTime(t.exit_time)}</td>
-      <td class="sym">${escapeHtml(t.symbol)}</td><td>${sideBadge(t.side)}</td>
+      <td class="sym">${escapeHtml(t.symbol)}${leftOutBadge(t)}</td><td>${sideBadge(t.side)}</td>
       <td>${stratLabel(t.strategy)}</td>
       <td class="num">${num(wholeShares(t), 0)}</td>
       <td class="num">${num(t.entry_price)}</td><td class="num">${wholeExit(t)}</td>
@@ -385,7 +390,15 @@ export async function loadStats() {
     ${stat("Expectancy / trade", usd(s.expectancy))}
     ${stat("Best", usd(s.best), "pl-pos")}
     ${stat("Worst", usd(s.worst), "pl-neg")}
-  </div>` + byTypeHTML(s.by_type);
+  </div>` + leftOutNote(s.left_out) + byTypeHTML(s.by_type);
+}
+
+/* The records marked as left out of statistics: said under the figures they aren't in. Today's and the week's
+   P/L are the account's money and count every record. */
+function leftOutNote(l) {
+  if (!l || !l.trades) return "";
+  return `<p class="muted small pad-x">${plural(l.trades, "record")} marked as left out of statistics (${usd(l.realized_pl)} between them)
+    ${l.trades === 1 ? "isn't" : "aren't"} in these figures, except today's and the week's P/L. The mark is set on a trade's own record (Trade history).</p>`;
 }
 
 /* Closed trades by type: how many exited with a profit and how many with a loss. A pair counts once, both legs
@@ -528,6 +541,9 @@ function renderRecord(rec) {
       ${open ? `<span>At the broker</span><span>${atBroker}</span><span>Market price</span><span data-price></span>`
       : `<span>P/L</span><span class="${t.realized_pl >= 0 ? "pl-pos" : "pl-neg"}">${usd(t.realized_pl)} (${pct(t.realized_pl_pct)}) · ${num(t.r_multiple, 2)}R</span>`}
       <span>Auto exit</span><span>${t.managed_exit ? "on" : "off"}</span>
+      <span data-term="left_out">Statistics</span><span>${t.excluded
+        ? `<span class="badge warn">left out</span>${t.excluded_note ? ` <span class="muted">${escapeHtml(t.excluded_note)}</span>` : ""}` : "counted"}
+        <button class="ghost mini lockable" id="rec-stats">${t.excluded ? "Count it again" : "Leave out"}</button></span>
       <span>Trade id</span><span><code>${escapeHtml(t.id)}</code></span>
     </div>
     ${p.explanation || p.rationale ? `<h4>Why it was taken</h4><div class="explain">${escapeHtml(p.explanation || p.rationale)}</div>` : ""}
@@ -546,7 +562,38 @@ function renderRecord(rec) {
       deleted once the broker confirms the position is gone.</p>` : ""}`;
   const exitBtn = $("#rec-exit");
   if (exitBtn) exitBtn.onclick = () => confirmExit(t, true);
+  $("#rec-stats").onclick = () => confirmStatistics(t);
   if (open) watchPrice($("#drawer-body [data-price]"), t.symbol);   // while this record stays open
+}
+
+/* The record's "left out of statistics" switch. Leaving a record out is the owner's call, one record at a time:
+   the record, its fills and its orders stay as they are, and it stops counting toward the P/L summary, the
+   Results page, its setup's real-trade record, the odds and the evidence weight made from that. */
+function confirmStatistics(t) {
+  const done = async r => {
+    toastResult(r);
+    if (drawerOpen("record") && S.recordId === t.id) openRecord(t.id);
+    statisticsChanged();
+  };
+  if (t.excluded) { post(`/api/trades/${encodeURIComponent(t.id)}/statistics`, { left_out: false }).then(done); return; }
+  openModal({
+    title: `Leave ${t.symbol} out of statistics?`,
+    bodyHTML: `<p>This record stays as it is, with its fills and orders, and stays in Trade history with a
+        <span class="badge warn">left out</span> badge.</p>
+      <p class="muted">It stops counting toward the P/L summary, the Results page, its setup's real-trade record, and the odds and
+        evidence weight made from that record. Use it for a record that doesn't show how the setup trades: one made by a fault
+        in the order handling, say, or a test. You can count it again at any time.</p>
+      <label class="field">Why (optional) <input type="text" id="stats-note" maxlength="200" placeholder="e.g. order-handling fault"></label>`,
+    okText: "Leave out", okClass: "",
+    onOk: async () => done(await post(`/api/trades/${encodeURIComponent(t.id)}/statistics`,
+      { left_out: true, note: ($("#stats-note") || {}).value || "" })),
+  });
+}
+
+/* A record's mark changed, here or in another tab: the tabs that show statistics draw again. */
+export function statisticsChanged() {
+  if (tabVisible("history")) loadHistory();
+  if (tabVisible("stats")) loadStats();
 }
 
 export function recordGone(ids) {

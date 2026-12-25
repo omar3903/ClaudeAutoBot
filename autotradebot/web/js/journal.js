@@ -79,7 +79,9 @@ function tradesHTML(rows) {
     <tr><th>Stock</th><th>Strategy</th><th>In → out</th><th class="num">R</th><th class="num">Best</th><th class="num">P/L</th><th>Exit</th><th>Taken on</th></tr>
     ${rows.map(t => {
       const taken = takenOn(t);
-      return `<tr><td>${escapeHtml(t.symbol)} <span class="muted">${escapeHtml(t.side)}</span></td><td>${stratLabel(t.strategy)}</td>
+      // a record marked as left out of statistics is listed, and counted in none of the session's figures
+      return `<tr><td>${escapeHtml(t.symbol)} <span class="muted">${escapeHtml(t.side)}</span>${t.excluded
+        ? ` <span class="badge warn" data-term="left_out">left out</span>` : ""}</td><td>${stratLabel(t.strategy)}</td>
         <td>${escapeHtml(fmtClock(t.entry_time))} → ${escapeHtml(fmtClock(t.exit_time))}</td><td class="num ${tone(t.r)}">${inR(t.r)}</td><td class="num">${inR(t.mfe_r)}</td>
         <td class="num ${tone(t.pl)}">${usd(t.pl)}</td><td>${escapeHtml(t.exit_reason || "")}</td><td class="muted">${taken}</td></tr>`;
     }).join("")}</table>`;

@@ -149,6 +149,9 @@ def trade_to_dict(t: Trade) -> Dict[str, Any]:
         "is_day_trade": bool(t.is_day_trade),
         "session_date": t.session_date.isoformat() if t.session_date else None,
         "notes": t.notes, "pair_id": getattr(t, "pair_id", None),
+        # the owner's mark: left out of every record and average (a database from before the mark has none)
+        "excluded": bool(getattr(t, "excluded", False) or False),
+        "excluded_note": getattr(t, "excluded_note", "") or "",
         # the times the plan gave it stay on a closed trade too, so its review can hold it to them
         "expected_exit_at": t.expected_exit_at.isoformat() if getattr(t, "expected_exit_at", None) else None,
         "overwatch_at": t.overwatch_at.isoformat() if getattr(t, "overwatch_at", None) else None,
@@ -344,6 +347,27 @@ class Repository:
             t = s.get(Trade, trade_id)
             if t and not t.overdue_notified:
                 t.overdue_notified = True
+
+    def set_trade_excluded(self, trade_id: str, on: bool, note: str = "") -> Optional[Dict[str, Any]]:
+        """Mark a record as left out of statistics, or count it again - the owner's switch on the trade record.
+        Nothing else of the record changes: its fills, its P/L and its orders stay. ``note``: why, kept with the
+        mark and dropped with it. None when there is no such record."""
+        with session_scope() as s:
+            t = s.get(Trade, trade_id)
+            if t is None:
+                return None
+            t.excluded = bool(on)
+            t.excluded_note = str(note or "").strip()[:200] if on else ""
+            out = trade_to_dict(t)
+        log.info("trade record %s %s", trade_id, "left out of statistics" if on else "counted in statistics again")
+        return out
+
+    def excluded_trades(self) -> List[Dict[str, Any]]:
+        """The closed records marked as left out of statistics, oldest first - few, and usually none."""
+        with session_scope() as s:
+            rows = s.execute(select(Trade).where(Trade.excluded.is_(True), Trade.status == "CLOSED")
+                             .order_by(Trade.exit_time)).scalars().all()
+            return [trade_to_dict(t) for t in rows]
 
     @_retry_locked
     def close_trade(
@@ -794,7 +818,9 @@ class Repository:
     def pnl_summary(self, venue: Optional[str] = None) -> Dict[str, Any]:
         """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in
         the last five, by when they closed - a swing trade entered last week and closed today is today's - and with
-        ``venue`` only those booked there, the account orders go to now. The rest covers every closed trade."""
+        ``venue`` only those booked there, the account orders go to now: the account's money, so every record counts
+        there. The rest are statistics over every closed trade but the ones marked as left out of them
+        (Trade.excluded), which ``left_out`` counts apart."""
         today = clock.session_date()
         wk = clock.last_n_sessions(today, 5)[0]
         # a session runs to the next one's day: a close booked on a weekend or a holiday belongs to the session
@@ -802,9 +828,11 @@ class Repository:
         day_from, week_from = _ny_bounds(today)[0], _ny_bounds(wk)[0]
         until = _ny_bounds(clock.next_trading_day(today))[0]
         with session_scope() as s:
-            closed = s.execute(select(Trade).where(Trade.status == "CLOSED")).scalars().all()
+            every = s.execute(select(Trade).where(Trade.status == "CLOSED")).scalars().all()
             pairs_open = set(s.execute(select(Trade.pair_id).where(Trade.status != "CLOSED",
                                                                    Trade.pair_id.is_not(None))).scalars().all())
+        closed = [t for t in every if not t.excluded]
+        left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None]
         pls = [float(t.realized_pl) for t in closed if t.realized_pl is not None]
         # closed trades that made or lost money, by type: a pair is one trade - its legs' P/L together, once both
         # are closed
@@ -822,7 +850,7 @@ class Repository:
             _count_outcome(by_type["PAIRS"], pl)
         wins = [x for x in pls if x > 0]
         losses = [x for x in pls if x < 0]
-        here = [t for t in closed if t.exit_time and (not venue or (t.broker or SIMULATOR) == venue)]
+        here = [t for t in every if t.exit_time and (not venue or (t.broker or SIMULATOR) == venue)]
         day = sum(float(t.realized_pl or 0) for t in here if day_from <= t.exit_time < until)
         week = sum(float(t.realized_pl or 0) for t in here if week_from <= t.exit_time < until)
         gross_win = sum(wins)
@@ -841,6 +869,7 @@ class Repository:
             "best": round(max(pls), 2) if pls else 0.0,
             "worst": round(min(pls), 2) if pls else 0.0,
             "by_type": by_type,
+            "left_out": {"trades": len(left_out), "realized_pl": round(sum(left_out), 2)},
         }
 
     # -------------------------------------------------------------- #

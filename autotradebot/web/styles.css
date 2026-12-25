@@ -325,6 +325,9 @@ button.flash-bad{color:var(--short); border-color:var(--short); transition:color
 .rec-table th{background:transparent}
 tr.clickable-row{cursor:pointer}
 .pad{padding:10px}
+.pad-x{padding:0 10px}
+#modal-body label.field{display:block; margin-top:10px; font-size:12px}
+#modal-body label.field input{display:block; width:100%; margin-top:4px}
 
 /* ---- scan status ---- */
 .scan-meta{display:inline-flex; align-items:center; gap:6px; flex:1 1 260px; min-width:0}

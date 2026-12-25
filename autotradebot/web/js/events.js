@@ -7,7 +7,7 @@ import { openQuitDialog, renderLock, showShutdown } from "./quit.js";
 import { onDailyLoss, renderAutopilot } from "./autopilot.js";
 import { onScanEvent } from "./scan.js";
 import { mergePlay, renderPlays, selectPlay, tickPlays } from "./plays.js";
-import { loadHistory, loadOpen, loadStats, openRecord, recordGone, tabVisible, tickOpen } from "./blotter.js";
+import { loadHistory, loadOpen, loadStats, openRecord, recordGone, statisticsChanged, tabVisible, tickOpen } from "./blotter.js";
 import { renderWatchlist } from "./watchlist.js";
 import { indexStrategies, onReplayEvent } from "./strategies.js";
 import { loadOrders, ordersChanged } from "./orders.js";
@@ -283,6 +283,11 @@ function handle(topic, p) {
       loadOpen();
       break;
     }
+    case "trade.statistics":
+      // a record was marked as left out of statistics, or counted again - here or in another tab
+      statisticsChanged();
+      if (drawerOpen("record") && S.recordId === p.trade_id) openRecord(p.trade_id);
+      break;
     case "trade.overdue":
       toast("⏰ " + (p.msg || `${p.symbol} exit is overdue`), p.winning ? "good" : "bad");
       loadOpen();

@@ -13,7 +13,8 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..research.replay import ReplaySettings
-from ..research.journal import ROLLING_SESSIONS, build_review, first_sightings, review_day
+from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, first_sightings, review_day, trade_rows,
+                                without_left_out)
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
 from .chart import candles
@@ -24,6 +25,16 @@ from ..util import clock
 from .support import movers_built
 
 log = logging.getLogger(__name__)
+
+
+def _session_of(trade: Mapping[str, Any]) -> Optional[str]:
+    """The New York day a closed trade's exit was booked on - the session whose review lists it."""
+    stamp = trade.get("exit_time")
+    if not stamp:
+        return None
+    at = dt.datetime.fromisoformat(str(stamp))
+    at = at.replace(tzinfo=dt.timezone.utc) if at.tzinfo is None else at
+    return at.astimezone(clock.NY).date().isoformat()
 
 
 class JournalOps:
@@ -362,10 +373,53 @@ class JournalOps:
 
     def journal_state(self, limit: int = 60) -> Dict[str, Any]:
         cfg = self.settings.config.journal
-        return {"enabled": cfg.enabled, "review_at": cfg.review_at, "days": self.journal.days(limit)}
+        return {"enabled": cfg.enabled, "review_at": cfg.review_at, "days": self._days_as_marked(self.journal.days(limit))}
+
+    def _left_out(self) -> List[Dict[str, Any]]:
+        """The closed records the owner marked as left out of statistics - none, when they can't be read."""
+        try:
+            return self.repo.excluded_trades()
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the records left out of statistics", exc_info=True)
+            return []
+
+    def _days_as_marked(self, days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The Reports list with the records marked as left out of statistics taken out of each session's
+        closed trades, R and P/L. A review keeps the figures it was written with; a mark set afterwards is
+        applied here, from the trade records, to the sessions it touches - the rest stay as written."""
+        marked = {_session_of(t) for t in self._left_out() if not t.get("pair_id")}
+        if not marked:
+            return days
+        out = []
+        for row in days:
+            if row["session"] in marked:
+                try:
+                    day = dt.date.fromisoformat(row["session"])
+                    stats = closed_stats(trade_rows([t for t in self.repo.closed_trades_between(day, day)
+                                                     if not t.get("pair_id")]))
+                    row = {**row, "trades": stats["trades"], "total_r": stats.get("total_r", 0.0),
+                           "realized_pl": stats["realized_pl"], "left_out": stats["left_out"]}
+                except Exception:  # noqa: BLE001 - the row stays as it was written
+                    log.debug("could not recount %s for the Reports list", row["session"], exc_info=True)
+            out.append(row)
+        return out
+
+    def _as_marked(self, day: dt.date, review: Dict[str, Any]) -> Dict[str, Any]:
+        """A stored review with the marks as they stand now (research/journal.py without_left_out)."""
+        marked = self._left_out()
+        if not marked and not any((review.get("left_out") or {}).get(k) for k in ("day", "window")):
+            return review                                  # nothing is marked, and nothing was when it was written
+        try:
+            first = min(clock.last_n_sessions(day, ROLLING_SESSIONS))
+            return without_left_out(review, {t["id"] for t in marked}, self.repo.closed_trades_between(first, day))
+        except Exception:  # noqa: BLE001 - the review as written is better than none
+            log.debug("could not recount the review of %s", day, exc_info=True)
+            return review
 
     def journal_review(self, day: dt.date) -> Optional[Dict[str, Any]]:
         review = self.journal.get(day)
+        if review is not None:
+            review = self._as_marked(day, review)
         if movers_built(review):
             sessions = [d["session"] for d in self.journal.days(3 * ROLLING_SESSIONS) if d["session"] <= day.isoformat()]
             review["capture"] = rolling_capture(r for s in sessions if (r := self.journal.get(dt.date.fromisoformat(s))))

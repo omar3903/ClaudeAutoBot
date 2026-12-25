@@ -56,6 +56,7 @@ async function loadDays() {
         ${d.opened && !d.trades
           ? `<span class="${tone(d.open_r)}" title="Nothing closed this session; the positions opened stood here on the close">${d.opened} opened, still open · standing ${inR(d.open_r)}</span>`
           : `<span class="${tone(d.total_r)}">${d.opened ? `${d.opened} opened · ` : ""}${d.trades} closed · ${inR(d.total_r)} · ${usd(d.realized_pl)}</span>`}
+        ${d.left_out ? `<span class="badge warn" data-term="left_out">${d.left_out} left out of statistics</span>` : ""}
         ${d.mistakes ? `<span class="badge warn">${d.mistakes} to learn from</span>` : ""}
       </button>`).join("") : `<div class="empty">No reports yet. The first is written after the next close.</div>`}`;
   $$("#reports-side [data-day]").forEach(b => { b.onclick = () => { selected = b.dataset.day; loadDays(); }; });
