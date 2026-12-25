@@ -53,7 +53,7 @@ class FakeSec:
         page = self.pages[url]                          # a missing page fails like a 404
         return page if isinstance(page, bytes) else str(page).encode()
 
-    def text(self, url):
+    def text(self, url, timeout=None):
         return self.content(url).decode()
 
     def json(self, url):

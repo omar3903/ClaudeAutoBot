@@ -951,7 +951,8 @@ def build() -> str:
       '  research/                 replay, runner, history, weights, journal, movers\n'
       '  quant/                    stationarity, cointegration, volatility, regime, bands, sizing, market_model\n'
       '  pairs/                    model, finder, backtest, desk\n'
-      '  signals/                  service, store, book, form4, edgar, news, finnhub, sentiment, calendar\n'
+      '  signals/                  service, store, book, form4, edgar, news, accepted, earnings, finnhub,\n'
+      '                            sentiment, calendar\n'
       '  data/                     market_data, bars, listings, symbols, sec_edgar, fundamentals, fx, sectors\n'
       '  valuation/                enterprise_value, multiples, dcf, projections, football_field\n'
       '  analysis/                 levels (support/resistance), candles\n'
@@ -1248,6 +1249,10 @@ def build() -> str:
         ("research/benchmark_spy.pkl", "pickle", "SPY daily returns and the fitted regime model"),
         ("journal/&lt;date&gt;.json", "JSON", "the daily review with the movers report"),
         ("signals/state.json, earnings_calendar.json, earnings/", "JSON", "signal service state and earnings dates"),
+        ("signals/sec_accepted.json", "JSON", "when SEC accepted each recent 8-K, as the filing's own header "
+         "gave it - SEC's list of a company's filings can be hours off (signals/accepted.py; 30 days kept)"),
+        ("backups/sec-times-before-repair-&lt;date-time&gt;/", "JSON", "the 8-K times and earnings files "
+         "scripts/repair_sec_times.py --apply changed, as they were before"),
         ("pairs/watch.json", "JSON", "the cointegrated pairs being watched"),
     ]))
     A('<h3>Configuration precedence</h3>')

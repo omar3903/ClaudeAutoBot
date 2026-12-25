@@ -249,7 +249,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self.regime = MarketRegime(data_dir / "research" / "benchmark_spy.pkl")
         #: when companies reported earnings (SEC 8-K item 2.02), for the replay
         self.earnings = EarningsCalendar(data_dir / "signals" / "earnings", lambda url: self.signals.sec.json(url),
-                                         self.signals.company_ciks)
+                                         self.signals.company_ciks, times=self.signals.accepted)
         #: the daily review (research/journal.py)
         self.journal = Journal(data_dir / "journal", self.repo)
         self._journal_checked: Optional[dt.date] = None
