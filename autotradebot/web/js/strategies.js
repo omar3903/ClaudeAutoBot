@@ -2,6 +2,7 @@
 import { $, $$, api, escapeHtml, num, post, pretty, usd } from "./util.js";
 import { S, emit, on } from "./state.js";
 import { drawerOpen, openDrawer, toast, toastResult } from "./ui.js";
+import { YARDSTICK_NOTE, yardstickHTML, yardstickSpan } from "./yardstick.js";
 
 export const stratLabel = key =>
   `<span data-term="strategy" data-key="${escapeHtml(key)}">${escapeHtml((S.strategies[key] || {}).title || pretty(key))}</span>`;
@@ -72,7 +73,7 @@ function dollarsLine(rec, timeframe) {
   const rp = S.replay || {}, risk = (rp.costs || {}).nominal_risk_usd;
   const sessions = timeframe === "INTRADAY" ? rp.sessions : rp.swing_sessions;
   if (!rec || !rec.trades || rec.total_r == null || !risk || !sessions) return "";
-  return `<div class="record muted" data-term="pl_a_session">In dollars: <b class="${rec.total_r >= 0 ? "pl-pos" : "pl-neg"}">${usd(rec.total_r * risk / sessions)} a session</b>
+  return `<div class="record muted" data-term="pl_a_session">In dollars: <b class="${rec.total_r >= 0 ? "pl-pos" : "pl-neg"}">${usd(Math.round(rec.total_r * risk / sessions))} a session</b>
     over the ${sessions} sessions replayed, at ${usd(risk)} risked on every trade (${inR(rec.total_r)} in all). Every replayed trade risks the same,
     so its R per dollar risked is its average, ${inR(rec.expectancy_r)}.</div>`;
 }
@@ -131,9 +132,17 @@ function replayHTML() {
         <td class="num">${inR(n.removed_avg_r)}</td><td class="num">${inR(n.kept_avg_r)}</td><td${n.t != null ? ` title="The two averages are ${num(Math.abs(n.t), 1)} standard errors apart (Welch's t ${num(n.t, 2)}); Autopilot learns a skip from -2 or lower"` : ""}>${escapeHtml(n.verdict)}</td><td>${escapeHtml((n.held_out || {}).verdict || "–")}</td></tr>`).join("") +
       `</table>`
     : "";
+  // the two market yardsticks over the sessions the replay covered: what any replayed record is held against
+  const ys = rp.yardstick || {};
+  const market = [["INTRADAY", "the day-trade setups' sessions"], ["SWING", "the swing setups' sessions"]]
+    .filter(([key]) => ys[key])
+    .map(([key, name]) => `<div class="record muted">Over ${name}, ${escapeHtml(yardstickSpan(ys[key]))}: ${yardstickHTML(ys[key])}.</div>`).join("");
+  const yardstick = market ? `<div class="record" title="${escapeHtml(YARDSTICK_NOTE)}"><b>Against the market, over the same sessions</b>${
+    (ys.INTRADAY || ys.SWING).capital ? ` <span class="muted">(dollars on the account's ${usd((ys.INTRADAY || ys.SWING).capital)} today - the replay counts in R and has no capital of its own)</span>` : ""}</div>${market}` : "";
   return `<div class="replay-box">
     <div class="group-title">Replay</div>
     <p class="muted">${when} A noise check earns its place when the trades it removes did worse than the ones it keeps.</p>
+    ${yardstick}
     <div class="row-gap"><label title="Each session is replayed on the stocks that were in play that morning - the scan's hottest as of the session before, and the day's biggest gaps (replay.day_stocks, replay.day_gappers). The first run downloads their 5-minute candles, about a request a stock-day; after that only new sessions. The latest third is held out">Day-trade sessions <input type="number" id="replay-sessions" min="5" max="120" step="1" value="${rp.sessions || (rp.defaults || {}).sessions || 60}"></label>
       <label title="As far back as the long daily history goes - three years by default (replay.daily_years). The first replay downloads it for the stocks it runs on; after that it costs nothing">Swing sessions <input type="number" id="replay-swing" min="20" max="1250" step="10" value="${Math.max(rp.swing_sessions || 0, (rp.defaults || {}).swing_sessions || 250)}"></label>
       <button class="mini lockable" id="replay-run" ${rp.running ? "disabled" : ""}>${rp.running ? "Replaying…" : "Run replay"}</button> ${progress}</div>

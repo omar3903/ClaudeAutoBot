@@ -193,6 +193,7 @@ class ReplayRunner:
             trades = self._replay(jobs, header, resume)
             data = {
                 "ran_at": dt.datetime.now(dt.timezone.utc).isoformat(), "sessions": sessions,
+                "last_session": last.isoformat(),            # the latest session replayed: both windows end on it
                 "swing_sessions": swing_sessions, "swing_symbols": len(swing_symbols),
                 "intraday_symbols": sum(1 for s in intraday_symbols if s in bars),
                 # with the stocks chosen session by session: how many stock-days the day-trade setups ran on
@@ -374,6 +375,7 @@ class ReplayRunner:
         summary = {k: data[k] for k in ("ran_at", "sessions", "swing_sessions", "intraday_symbols", "swing_symbols",
                                          "held_out_from", "costs", "market_regime_days", "earnings_stocks")}
         summary["news_stocks"] = data.get("news_stocks", 0)
+        summary["last_session"] = data.get("last_session")
         summary["trade_count"] = len(trades)
         summary["records"] = strategy_records(trades, split=data["held_out_from"])
         summary["noise"] = {check: {"removes": row["removes"], "removed_avg_r": row["removed_avg_r"],

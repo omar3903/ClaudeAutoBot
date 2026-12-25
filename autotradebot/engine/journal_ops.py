@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..research.replay import ReplaySettings
 from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, first_sightings, review_day, trade_rows,
                                 with_money, without_left_out)
+from ..research.results import session_open
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
 from .chart import candles
@@ -422,10 +423,23 @@ class JournalOps:
             log.debug("could not recount the review of %s", day, exc_info=True)
             return review
 
+    def _session_yardstick(self, day: dt.date, review: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """The two market yardsticks for one session's report (ResearchOps.yardstick), on what the account its
+        trades were made at was worth when the session opened - the account orders go to now, for a session
+        without trades. Worked out as the report is read, so the reports written before it have it too."""
+        venues = [t.get("venue") or "paper" for t in (*(review.get("trades") or []), *(review.get("opened") or []))]
+        venue = max(sorted(set(venues)), key=venues.count) if venues else self._venue
+        try:
+            capital = self.repo.equity_at(venue, session_open(day))
+        except Exception:  # noqa: BLE001 - the percentages still stand without the account's value
+            capital = None
+        return self.yardstick(day, day, capital)
+
     def journal_review(self, day: dt.date) -> Optional[Dict[str, Any]]:
         review = self.journal.get(day)
         if review is not None:
             review = self._as_marked(day, review)
+            review["yardstick"] = self._session_yardstick(day, review)
         if movers_built(review):
             sessions = [d["session"] for d in self.journal.days(3 * ROLLING_SESSIONS) if d["session"] <= day.isoformat()]
             review["capture"] = rolling_capture(r for s in sessions if (r := self.journal.get(dt.date.fromisoformat(s))))

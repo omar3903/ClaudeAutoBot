@@ -274,3 +274,128 @@ def test_a_review_from_before_the_money_columns_gets_them_only_where_the_trades_
     assert "live_pl_a_session" not in b and "live_pl_a_session" not in c      # its trades aren't the ones on record now
     new = {"strategies": [{**a}]}
     assert with_money(new, []) == new                                          # already has them: left as it is
+
+
+# ---------------------------------------------------------------- the two market yardsticks
+def _fund(*candles, start="2026-09-10"):
+    """Daily candles of a made-up fund: (open, close) a session, from ``start``."""
+    import pandas as pd
+
+    days = pd.bdate_range(start, periods=len(candles), tz="America/New_York")
+    return pd.DataFrame({"open": [c[0] for c in candles], "close": [c[1] for c in candles]}, index=days)
+
+
+def test_the_yardsticks_are_holding_the_fund_and_the_fund_from_each_open_to_its_close():
+    from autotradebot.research.results import yardsticks
+
+    # Thu 10th closes at 100; Fri 11th gaps up to 102 and closes at 101; Mon 14th opens at 103 and closes at 105.06
+    fund = _fund((99.0, 100.0), (102.0, 101.0), (103.0, 105.06))
+    y = yardsticks(fund, dt.date(2026, 9, 11), MON, capital=200_000.0, symbol="FUND")
+    assert (y["symbol"], y["first"], y["last"], y["sessions"], y["from_close"]) == ("FUND", "2026-09-11", "2026-09-14", 2, True)
+    # holding: from the close before the first session (100) to the last close (105.06)
+    assert (y["held_pct"], y["held_pl"]) == (5.06, 10_120.0)
+    # each open to its close, the money carried over: 101/102 x 105.06/103 - the gaps up belong to the holder alone
+    assert y["day_pct"] == pytest.approx(100 * (101 / 102 * 105.06 / 103 - 1), abs=1e-3)
+    assert y["day_pl"] == pytest.approx(200_000 * (101 / 102 * 105.06 / 103 - 1), abs=0.01)
+    assert y["capital"] == 200_000.0
+
+    one = yardsticks(fund, MON, MON)                                           # one session, and no capital given
+    assert (one["sessions"], one["held_pct"], one["day_pct"]) == (1, round(100 * (105.06 / 101 - 1), 3), 2.0)
+    assert one["capital"] is None and one["held_pl"] is None and one["day_pl"] is None
+    # the candles start with the first session: holding counts from its open, and says so
+    first = yardsticks(fund, dt.date(2026, 9, 10), dt.date(2026, 9, 11))
+    assert (first["from_close"], first["held_pct"]) == (False, round(100 * (101 / 99 - 1), 3))
+    # the dates are the ones the candles cover; none of them covered is no yardstick
+    wide = yardsticks(fund, dt.date(2026, 9, 1), dt.date(2026, 9, 30))
+    assert (wide["first"], wide["last"], wide["sessions"]) == ("2026-09-10", "2026-09-14", 3)
+    assert yardsticks(fund, dt.date(2026, 10, 1), dt.date(2026, 10, 5)) is None
+    assert yardsticks(None, MON, MON) is None and yardsticks(fund, TUE, MON) is None
+    gap = _fund((99.0, 100.0), (float("nan"), float("nan")), (103.0, 105.06))   # a candle with no price is skipped
+    assert yardsticks(gap, dt.date(2026, 9, 11), MON)["sessions"] == 1
+
+
+def test_each_account_is_set_beside_the_yardsticks_over_its_own_sessions_and_starting_capital():
+    asked = []
+
+    def yardstick(first, last, capital):
+        asked.append((first, last, capital))
+        return {"held_pct": 1.0, "day_pct": -0.5}
+
+    trades = [_trade("b1", MON, -400.0), _trade("b2", TUE, 50.0), _trade("s1", TUE, 10.0, venue="paper")]
+    equity = {("ibkr-paper", MON): 200_000.0, ("ibkr-paper", TUE): 199_000.0, ("paper", TUE): 90_000.0}
+    out = build_results(trades, RATE, equity_at=lambda venue, day: equity[venue, day], yardstick=yardstick,
+                        current="ibkr-paper")
+    assert asked == [(MON, TUE, 200_000.0), (TUE, TUE, 90_000.0)]              # its sessions, and its first open's value
+    assert [v["yardstick"] for v in out["venues"]] == [{"held_pct": 1.0, "day_pct": -0.5}] * 2
+    assert build_results(trades, RATE)["venues"][0]["yardstick"] is None       # no yardstick asked for
+    only_left_out = build_results([_trade("x1", MON, 5.0, excluded=True)], RATE, yardstick=yardstick)
+    assert only_left_out["venues"][0]["yardstick"] is None and len(asked) == 2  # no session counted: nothing to compare
+
+
+@pytest.fixture
+def engine(tmp_path, own_db):
+    import fakes
+    from autotradebot.engine import TradingEngine
+    from autotradebot.scanner.scanner import BENCHMARK
+
+    (tmp_path / "runtime.json").write_text('{"paper_platform": "simulator"}', encoding="utf-8")
+    gateway = fakes.FakeGateway(fakes.SYMBOLS + [BENCHMARK])
+    e = TradingEngine(data_dir=tmp_path / "data", runtime_path=tmp_path / "runtime.json",
+                      broker_factory=fakes.broker_factory(gateway), port_check=lambda host, p: False,
+                      listings=fakes.FakeListings(fakes.SYMBOLS), fundamentals=fakes.NoFundamentals(),
+                      init_database=False)
+    e._bind()
+    yield e
+    e.stop()
+
+
+def test_the_results_the_session_report_and_the_replay_report_all_carry_the_yardsticks(engine, monkeypatch):
+    from test_journal import _review
+
+    day = clock.session_date()
+    before = clock.prev_trading_day(day)
+    import pandas as pd
+    fund = pd.DataFrame({"open": [99.0, 102.0], "close": [100.0, 104.04]},
+                        index=pd.DatetimeIndex([pd.Timestamp(before), pd.Timestamp(day)]).tz_localize("America/New_York"))
+    asked = []
+    monkeypatch.setattr(engine.md, "deep_frame", lambda symbol: asked.append(symbol) or fund)
+
+    assert engine.yardstick(day, day, 50_000.0) == {
+        "symbol": "SPY", "first": day.isoformat(), "last": day.isoformat(), "sessions": 1, "from_close": True,
+        "capital": 50_000.0, "held_pct": 4.04, "held_pl": 2020.0, "day_pct": 2.0, "day_pl": 1000.0}
+    assert asked == ["SPY"]
+    monkeypatch.setattr(engine.md, "deep_frame", lambda symbol: 1 / 0)          # the candles can't be read
+    assert engine.yardstick(day, day) is None                                   # a report goes without, and stands
+    monkeypatch.setattr(engine.md, "deep_frame", lambda symbol: fund)
+
+    # the Results page: over the account's own sessions, on what it was worth when the first one opened
+    _closed(engine.repo, "AAA", 104.0, "paper")
+    from autotradebot.persistence.db import session_scope
+    from autotradebot.persistence.models_orm import AccountSnapshot
+    with session_scope() as s:                       # what the account was worth an hour before that session opened
+        s.add(AccountSnapshot(ts=session_open(day) - dt.timedelta(hours=1), broker="paper", equity=80_000.0))
+    [venue] = engine.results()["venues"]
+    assert (venue["yardstick"]["first"], venue["yardstick"]["sessions"], venue["yardstick"]["day_pct"]) == (
+        day.isoformat(), 1, 2.0)
+    assert venue["yardstick"]["capital"] == venue["total"]["start_equity"] == 80_000.0
+
+    # a session's report: worked out as it is read, so a report written before the yardstick has it too
+    review = _review(trades=engine.repo.closed_trades_between(day, day), plays=[], bars={}, rolling=[])
+    review["session"] = day.isoformat()
+    engine.journal.save(review)
+    assert "yardstick" not in engine.journal.get(day)
+    read = engine.journal_review(day)["yardstick"]
+    assert (read["held_pct"], read["day_pct"], read["capital"]) == (4.04, 2.0, 80_000.0)
+
+    # the replay's report: over the sessions it covered, each kind of setup's own window
+    assert engine.replay_state()["yardstick"] is None                           # no replay yet
+    engine.replay._results = {"ran_at": "2026-01-02T12:00:00+00:00", "last_session": day.isoformat(),
+                              "sessions": 1, "swing_sessions": 2}
+    market = engine.replay_state()["yardstick"]
+    assert (market["INTRADAY"]["sessions"], market["INTRADAY"]["day_pct"]) == (1, 2.0)
+    assert (market["SWING"]["sessions"], market["SWING"]["from_close"]) == (2, False)
+    assert market["SWING"]["held_pct"] == round(100 * (104.04 / 99.0 - 1), 3)
+    # a replay saved before it kept its last session: the session before the day it ran
+    engine.replay._results = {"ran_at": dt.datetime.combine(clock.next_trading_day(day), dt.time(12, 0),
+                                                            tzinfo=clock.NY).isoformat(), "sessions": 1}
+    assert engine.replay_state()["yardstick"]["INTRADAY"]["first"] == day.isoformat()

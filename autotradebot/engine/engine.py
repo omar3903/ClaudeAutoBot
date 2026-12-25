@@ -3277,13 +3277,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def results(self, include_left_out: bool = False) -> Dict[str, Any]:
         """The Results page (research/results.py): each account's closed trades session by session - what they
         made before commissions, the commissions (an estimate, marked, where a broker's were never recorded),
-        what was left, as a share of the account and in R, and the running total. The account orders go to now
-        comes first. ``include_left_out``: count the records marked as left out of statistics too."""
+        what was left, as a share of the account and in R, and the running total - with the two market yardsticks
+        over the same sessions and starting capital (ResearchOps.yardstick). The account orders go to now comes
+        first. ``include_left_out``: count the records marked as left out of statistics too."""
         rate = FeeRate.from_config(self.settings.config.replay)
         return build_results(
             self.repo.closed_trades_with_fills(), rate, labels=venue_label, current=self._venue,
             equity_at=lambda venue, day: self.repo.equity_at(venue, session_open(day)),
-            fees_since=self.repo.first_fee_day(), include_left_out=include_left_out)
+            fees_since=self.repo.first_fee_day(), include_left_out=include_left_out, yardstick=self.yardstick)
 
     def snapshot(self) -> Dict[str, Any]:
         acc = self._account

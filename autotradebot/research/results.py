@@ -15,6 +15,10 @@ the built-in simulator - and for each session a trade closed in:
 Under the sessions, each setup's trades at that account: their average R, and beside it what an
 average R leaves out - the R per dollar risked and the dollars a session (money_record).
 
+And two yardsticks to hold any result against, over the same sessions and on the same starting
+capital (yardsticks): holding the S&P 500 fund, and the fund bought at each open and sold at each
+close. They go on the Results page, on each session's report and on the replay's.
+
 A record the owner marked as left out of statistics is counted in none of it; each session says how
 many it leaves out and what they came to, and the page can count them again.
 
@@ -179,6 +183,41 @@ def totals(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "r_a_trade": round(total["r"] / total["r_trades"], 3) if total["r_trades"] else None}
 
 
+def yardsticks(daily: Any, first: dt.date, last: dt.date, capital: Optional[float] = None,
+               symbol: str = "SPY") -> Optional[Dict[str, Any]]:
+    """Two yardsticks for a result over the sessions ``first`` .. ``last``, on the same starting ``capital``:
+
+    * ``held`` - holding the S&P 500 fund: from the close before the first session to the last session's close
+      (from the first session's open, when the candles start there: ``from_close`` says which);
+    * ``day`` - the fund bought at each session's open and sold at its close, the money carried from one session
+      to the next. A bot that is flat by every close can only ever earn this part of the market's move.
+
+    ``daily``: the fund's daily candles (a frame with ``open`` and ``close``, indexed by time, oldest first).
+    Price only: no dividends, no commissions, no spread. The dates and the number of sessions are the ones the
+    candles really cover. None when they cover none of the sessions."""
+    if daily is None or not len(daily) or last < first:
+        return None
+    rows = [(day, float(o), float(c)) for day, o, c in zip(daily.index.date, daily["open"], daily["close"])]
+    rows = [row for row in rows if row[1] > 0 and row[2] > 0]            # a candle with no price (NaN) is no candle
+    inside = [row for row in rows if first <= row[0] <= last]
+    if not inside:
+        return None
+    before = [row for row in rows if row[0] < first]
+    held = inside[-1][2] / (before[-1][2] if before else inside[0][1]) - 1.0
+    day = 1.0
+    for _, opened, closed in inside:
+        day *= closed / opened
+    day -= 1.0
+
+    def money(share: float) -> Optional[float]:
+        return round(float(capital) * share, 2) if capital else None
+
+    return {"symbol": symbol, "first": inside[0][0].isoformat(), "last": inside[-1][0].isoformat(),
+            "sessions": len(inside), "from_close": bool(before), "capital": round(float(capital), 2) if capital else None,
+            "held_pct": round(100.0 * held, 3), "held_pl": money(held),
+            "day_pct": round(100.0 * day, 3), "day_pl": money(day)}
+
+
 def money_record(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """What an average R leaves out, for a group of closed trades given as ``{"pl", "risk", "session"}`` rows:
 
@@ -222,11 +261,15 @@ def setup_rows(trades: Sequence[Mapping[str, Any]], rate: FeeRate, include_left_
 def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate(), *,
                   equity_at: Optional[Callable[[str, dt.date], Optional[float]]] = None,
                   labels: Optional[Callable[[str], str]] = None, current: Optional[str] = None,
-                  fees_since: Optional[dt.date] = None, include_left_out: bool = False) -> Dict[str, Any]:
+                  fees_since: Optional[dt.date] = None, include_left_out: bool = False,
+                  yardstick: Optional[Callable[[dt.date, dt.date, Optional[float]], Optional[Dict[str, Any]]]] = None,
+                  ) -> Dict[str, Any]:
     """The Results page's data. ``trades``: every closed trade, each with its ``fills``; ``equity_at``: what an
     account (by venue) was worth when a session opened; ``labels``: a venue's name in words; ``current``: the
     venue orders go to now, listed first; ``fees_since``: the first day a broker's fee is on record
-    (Repository.first_fee_day) - trades at a broker from before it were booked before commissions."""
+    (Repository.first_fee_day) - trades at a broker from before it were booked before commissions;
+    ``yardstick``: the two market yardsticks (yardsticks) over given sessions on a given capital - each account
+    gets them over its own sessions, first to last, on what it was worth when the first one opened."""
     by_venue: Dict[str, List[Mapping[str, Any]]] = {}
     for t in trades:
         by_venue.setdefault(t.get("broker") or SIMULATOR, []).append(t)
@@ -234,8 +277,12 @@ def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate()
     for venue in sorted(by_venue, key=lambda v: (v != current, -len(by_venue[v]), v)):
         rows = session_rows(by_venue[venue], rate, include_left_out=include_left_out,
                             equity_at=(lambda day, v=venue: equity_at(v, day)) if equity_at is not None else None)
+        total = totals(rows)
+        market = (yardstick(dt.date.fromisoformat(total["first"]), dt.date.fromisoformat(total["last"]),
+                            total["start_equity"]) if yardstick is not None and total["first"] else None)
         venues.append({"venue": venue, "label": labels(venue) if labels is not None else venue,
                        "current": venue == current, "simulator": venue == SIMULATOR, "rows": rows,
-                       "total": totals(rows), "setups": setup_rows(by_venue[venue], rate, include_left_out)})
+                       "total": total, "setups": setup_rows(by_venue[venue], rate, include_left_out),
+                       "yardstick": market})
     return {"venues": venues, "rate": asdict(rate), "include_left_out": bool(include_left_out),
             "fees_since": fees_since.isoformat() if fees_since else None}

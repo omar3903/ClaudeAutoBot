@@ -6,6 +6,7 @@
 import { $, $$, api, count, escapeHtml, num, plural, store } from "./util.js";
 import { sheet, sheetOpen } from "./sheet.js";
 import { stratLabel } from "./strategies.js";
+import { YARDSTICK_NOTE, yardstickRows, yardstickSpan } from "./yardstick.js";
 
 const VENUE = "results.venue", LEFT_OUT = "results.left_out";
 let data = null, selected = store.get(VENUE);
@@ -116,7 +117,8 @@ function venueHTML(v) {
       ${card("Trades", `${count(t.trades)} <span class="muted">${t.winners} won</span>`)}
     </div>
     ${feesNote(v, t)}${leftOutNote(t)}
-    ${rows.length ? `<table class="ev-table results-table">
+    ${marketHTML(v)}
+    ${rows.length ? `<h4>Session by session</h4><table class="ev-table results-table">
       <tr><th>Session</th><th class="num">Trades</th><th class="num" title="What the trades made before any commission">Gross</th>
         <th class="num">Commissions</th><th class="num" title="Gross less the commissions">Net</th>
         <th class="num" title="Net, as a share of what the account was worth when the session opened">% of account</th>
@@ -129,6 +131,24 @@ function venueHTML(v) {
         <td class="num ${tone(t.r)}">${approx(t)}${inR(t.r)}</td><td></td></tr>
     </table>` : `<div class="empty">No closed trades at this account${t.left_out ? " besides the ones left out of statistics" : ""}.</div>`}
     ${setupsHTML(v.setups || [])}`;
+}
+
+/* The account's result set beside the two market yardsticks, over the same sessions and on the same starting
+   capital (yardstick.js): what the same money would have made just holding the S&P 500 fund, and in the fund
+   from each open to its close. */
+function marketHTML(v) {
+  const y = v.yardstick, t = v.total;
+  if (!t.sessions) return "";
+  if (!y) return `<p class="muted">No market yardstick here yet: the app holds no daily candles of the S&P 500 fund (SPY) for these sessions.</p>`;
+  const line = (label, share, pl, mark = "") => `<tr><td>${label}</td>
+    <td class="num ${tone(pl ?? share)}">${pl == null ? "–" : mark + usd(pl)}</td><td class="num ${tone(share)}">${share == null ? "–" : mark + inPct(share)}</td></tr>`;
+  return `<h4>Against the market: same sessions, same starting capital</h4>
+    <table class="ev-table results-table">
+      <tr><th>${escapeHtml(yardstickSpan(y))}${y.capital ? ` · starting with ${usd(y.capital)}` : ""}</th><th class="num">Result</th><th class="num">Of the capital</th></tr>
+      ${line("This account's closed trades, after commissions", t.pct, t.net, approx(t))}
+      ${yardstickRows(y).map(([label, share, pl]) => line(label, share, pl)).join("")}
+    </table>
+    <p class="muted small">${escapeHtml(y.symbol)} is the S&amp;P 500 fund. ${YARDSTICK_NOTE}${y.capital ? "" : " The account's value at the first session isn't on record, so only the percentages are shown."}</p>`;
 }
 
 /* The account's trades by setup. Beside the average R, the two figures it leaves out: what the trades made per
