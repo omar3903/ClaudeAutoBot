@@ -192,15 +192,8 @@ def without_left_out(review: Mapping[str, Any], left_out: Iterable[str],
     now = {r.get("id") for r in rows if r.get("id") in marked}
     wrote = int((review.get("left_out") or {}).get("window") or 0)
     in_window = sum(1 for t in rolling if t.get("excluded")) if rolling is not None else wrote
-    recount_table = rolling is not None and (in_window or wrote)
-    if was == now and not recount_table:
-        return dict(review)
-    out = dict(review)
-    for r in rows:
-        r["excluded"] = r.get("id") in now
-    out["trades"] = rows
-    out["day"] = {**{k: v for k, v in (review.get("day") or {}).items() if k not in CLOSED_STATS}, **closed_stats(rows)}
-    if recount_table:
+    table = None
+    if rolling is not None and (in_window or wrote):
         live, table = live_records(rolling), []
         for row in review.get("strategies") or []:
             row = _drift({**row, **_real_columns(live.get(row["strategy"]) or {})})
@@ -211,6 +204,17 @@ def without_left_out(review: Mapping[str, Any], left_out: Iterable[str],
         table += [_drift({"strategy": key, "title": key, **_real_columns(live[key]), "replay_trades": 0,
                           "replay_r": None, "held_out_r": None, "evidence_weight": 1.0})
                   for key in sorted(set(live) - have)]
+        if table == list(review.get("strategies") or []):
+            table = None                                  # written with these very marks: nothing to count again
+    recount_table = table is not None
+    if was == now and not recount_table:
+        return dict(review)
+    out = dict(review)
+    for r in rows:
+        r["excluded"] = r.get("id") in now
+    out["trades"] = rows
+    out["day"] = {**{k: v for k, v in (review.get("day") or {}).items() if k not in CLOSED_STATS}, **closed_stats(rows)}
+    if recount_table:
         out["strategies"] = table
     out["left_out"] = {"day": len(now), "window": in_window, "recounted": True}
     # the two sentences made from the closed trades are written again; the rest stand as they were written

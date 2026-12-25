@@ -146,8 +146,10 @@ def test_a_review_written_before_a_mark_reads_without_the_marked_record_and_with
     assert read["lessons"][2:] == written["lessons"][1:]
     assert written["day"]["trades"] == 4 and "excluded" in written["trades"][0]       # the stored review is untouched
 
-    # written with the mark, read after the mark was lifted: it counts again
+    # written with the mark, read with the same mark: as written, with no word of a recount
     built = _review(trades=marked, rolling=marked)
+    assert without_left_out(built, ["t3"], marked) == built
+    # ...and read after the mark was lifted: it counts again
     lifted = without_left_out(built, [], trades)
     assert (lifted["day"]["trades"], lifted["day"]["total_r"], lifted["day"]["left_out"]) == (4, -1.0, 0)
     assert lifted["strategies"][0]["live_trades"] == 4 and not any(t["excluded"] for t in lifted["trades"])
