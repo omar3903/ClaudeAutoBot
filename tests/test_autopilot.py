@@ -813,13 +813,9 @@ def test_a_daily_stop_holds_for_the_rest_of_the_day_when_the_pl_recovers(monkeyp
     assert st["daily_loss_stop"] and "past the daily limit" in st["daily_loss_reason"]
     assert "past the daily limit" in ap.verdict(p)
 
-    ap.configure(max_giveback_pct=40.0)                    # moving a limit judges the day afresh: the gain lifts it
-    assert not ap.status()["daily_loss_stop"]
-    assert len(_run(ap, mkplay(sym="DDD"))) == 1
-
-    eng.repo._closed = [_closed("AAA", -250.0)]
-    ap._realized = (float("-inf"), 0.0)
-    assert _run(ap, mkplay(sym="EEE")) == [] and ap.stopped_for_the_day
+    ap.configure(max_giveback_pct=40.0)                    # moving a limit lifts nothing the same day
+    assert ap.status()["daily_loss_stop"]
+    assert _run(ap, mkplay(sym="DDD")) == [] and eng.approved == []
     tomorrow = module.clock.session_date() + dt.timedelta(days=1)
     monkeypatch.setattr(module.clock, "session_date", lambda ts=None: tomorrow)
     eng.repo._closed = []                                  # a new session starts unstopped
@@ -852,7 +848,7 @@ def test_a_daily_stop_survives_a_restart_the_same_day_only():
     assert len(_run(fresh, mkplay(sym="DDD"))) == 1 and not fresh.status()["daily_loss_stop"]
 
 
-def test_a_daily_stop_is_lifted_by_moving_a_limit_not_by_the_on_switch_or_other_settings():
+def test_a_daily_stop_is_lifted_by_the_next_session_not_by_moving_a_limit_the_switch_or_other_settings(monkeypatch):
     eng = FakeEngine(equity=10_000.0)                      # 2% of equity = $200
     eng.repo._closed = [_closed("AAA", -250.0)]
     ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0, max_giveback_pct=30.0), bus=SILENT)
@@ -862,8 +858,15 @@ def test_a_daily_stop_is_lifted_by_moving_a_limit_not_by_the_on_switch_or_other_
     ap.configure(enabled=True)                             # the on/off switch in the header
     ap.configure(min_confidence=0.7, max_daily_loss_pct=2.0, max_giveback_pct=30.0)   # a save that keeps the limits
     assert ap.stopped_for_the_day and _run(ap, mkplay(sym="CCC")) == [] and eng.approved == []
-    ap.configure(max_daily_loss_pct=2.5)                   # moving one lifts it
-    assert not ap.stopped_for_the_day and len(_run(ap, mkplay(sym="DDD"))) == 1
+    ap.configure(max_daily_loss_pct=2.5)                   # nor does moving one: a click in a bad hour lifts no stop
+    assert ap.stopped_for_the_day and _run(ap, mkplay(sym="DDD")) == [] and eng.approved == []
+    from autotradebot.execution import autopilot as module
+
+    tomorrow = module.clock.next_trading_day(module.clock.session_date())
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: tomorrow)
+    eng.repo._closed = [_closed("AAA", -220.0)]            # the next session is judged by the limit as it is now:
+    ap._realized = (float("-inf"), 0.0)                    # 2.5% of equity is $250
+    assert len(_run(ap, mkplay(sym="EEE"))) == 1 and not ap.stopped_for_the_day
 
 
 def test_the_give_back_peak_counts_day_trades_only_and_the_loss_limit_counts_everything():
@@ -1207,15 +1210,22 @@ def test_a_play_refused_for_the_day_gets_another_look_when_a_setting_changes():
     assert eng.approved_ids() == [entered.id, refused.id]                      # ...judged again; what it entered isn't
 
 
-def test_a_daily_loss_limit_that_is_raised_stops_saying_stopped():
+def test_a_daily_loss_limit_raised_before_it_is_reached_holds_from_then_on():
     eng = FakeEngine()
     ap = AutoPilot(eng, _cfg(max_daily_loss_pct=1.0), bus=SILENT)
-    ap._realized_today = lambda: -2_000.0
+    ap._realized_today = lambda: -900.0                    # under 1% of 100,000
     _run(ap, mkplay())
-    assert ap.status()["daily_loss_stop"] and eng.approved == []
-    ap.configure(max_daily_loss_pct=5.0)
-    _run(ap, mkplay(sym="BBB"))
     assert not ap.status()["daily_loss_stop"] and len(eng.approved) == 1
+    ap.configure(max_daily_loss_pct=3.0)                   # no stop reached yet: the new limit is the day's
+    ap._realized_today = lambda: -2_000.0
+    _run(ap, mkplay(sym="BBB"))
+    assert not ap.status()["daily_loss_stop"] and len(eng.approved) == 2
+    ap._realized_today = lambda: -3_100.0
+    _run(ap, mkplay(sym="CCC"))
+    assert ap.status()["daily_loss_stop"] and len(eng.approved) == 2
+    ap.configure(max_daily_loss_pct=5.0)                   # reached: raising it now changes nothing today
+    _run(ap, mkplay(sym="DDD"))
+    assert ap.status()["daily_loss_stop"] and len(eng.approved) == 2
 
 
 # ---------------------------------------------------------------- the play's bar: would take it now, or waiting
@@ -1776,3 +1786,473 @@ def test_a_zero_per_cycle_cap_from_the_files_reads_as_one_and_the_strip_still_dr
     assert ap.max_new_per_cycle == 1 and ap.status()["headline"]["state"] == "taking"
     ap.load_runtime({"max_new_per_cycle": 0})                                # as runtime.json might say
     assert ap.max_new_per_cycle == 1 and ap.status()["headline"]["state"] == "taking"
+
+
+from autotradebot.util import clock  # noqa: E402  (the tests above import it where they use it)
+
+
+# --------------------------------------------------------------------------- #
+#  the loss stops count the losses still open
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def regular_hours(monkeypatch):
+    """The regular session is open: the open positions' marks count (outside it they are thin quotes)."""
+    from autotradebot.execution import autopilot as module
+
+    monkeypatch.setattr(module.clock, "is_market_open", lambda ts=None: True)
+    return module
+
+
+def test_the_daily_stop_counts_what_the_open_positions_are_losing(regular_hours):
+    eng = FakeEngine(equity=10_000.0)                      # 2% of equity = $200
+    eng.repo._closed = [_closed("AAA", -120.0)]
+    eng.open_losses_usd = lambda: 70.0
+    ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0), bus=SILENT)
+    assert len(_run(ap, mkplay(sym="BBB"))) == 1 and not ap.stopped_for_the_day    # 120 closed + 70 open: under 200
+    eng.open_losses_usd = lambda: 90.0                     # 210 with the open losses: past it, with nothing more closed
+    assert _run(ap, mkplay(sym="CCC")) == [] and ap.stopped_for_the_day
+    st = ap.status()
+    assert "closed trades have lost 120" in st["daily_loss_reason"]
+    assert "open positions are down 90" in st["daily_loss_reason"] and st["open_losses"] == 90.0
+    eng.open_losses_usd = lambda: 0.0                      # the positions recover: the day stays stopped
+    assert _run(ap, mkplay(sym="DDD")) == [] and ap.stopped_for_the_day
+
+
+def test_open_losses_alone_can_stop_the_day_and_the_setting_switches_them_off(regular_hours):
+    eng = FakeEngine(equity=10_000.0)
+    eng.open_losses_usd = lambda: 250.0                    # nothing closed yet: every trade of the day is still open
+    ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0), bus=SILENT)
+    assert _run(ap, mkplay(sym="BBB")) == [] and ap.stopped_for_the_day
+    assert "closed trades have made 0" in ap.status()["daily_loss_reason"]
+
+    closed_only = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0, daily_loss_counts_open=False), bus=SILENT)
+    assert len(_run(closed_only, mkplay(sym="CCC"))) == 1 and not closed_only.stopped_for_the_day
+    assert closed_only.status()["open_losses"] == 0.0
+    closed_only.configure(daily_loss_counts_open=True)     # the dashboard's box
+    assert _run(closed_only, mkplay(sym="DDD")) == [] and closed_only.stopped_for_the_day
+
+
+def test_open_losses_that_cannot_be_read_count_as_none_and_never_break_a_pass(regular_hours):
+    eng = FakeEngine(equity=10_000.0)
+
+    def unreadable():
+        raise RuntimeError("database is locked")
+
+    eng.open_losses_usd = unreadable
+    ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0), bus=SILENT)
+    assert len(_run(ap, mkplay())) == 1
+    eng.open_losses_usd = lambda: None                     # the engine couldn't read its open trades
+    assert ap.daily_loss_reason(10_000.0) is None
+
+
+def test_open_losses_count_only_in_the_regular_session(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng = FakeEngine(equity=10_000.0)
+    eng.open_losses_usd = lambda: 900.0                    # a thin quote before the open marks a position far down
+    ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0, trade_types=["INTRADAY", "SWING"]), bus=SILENT)
+    monkeypatch.setattr(module.clock, "is_market_open", lambda ts=None: False)
+    assert ap.daily_loss_reason(10_000.0) is None and ap.status()["open_losses"] == 0.0
+    assert len(_run(ap, mkplay(sym="BBB", tf=Timeframe.SWING))) == 1 and not ap.stopped_for_the_day
+    monkeypatch.setattr(module.clock, "is_market_open", lambda ts=None: True)
+    assert "open positions are down 900" in ap.daily_loss_reason(10_000.0)
+
+
+def test_a_position_that_has_just_closed_is_never_counted_as_closed_and_open_at_once(regular_hours):
+    eng = FakeEngine(equity=10_000.0)                      # 2% of equity = $200
+    book = {"open": 140.0}
+    eng.open_losses_usd = lambda: book["open"]
+    ap = AutoPilot(eng, _cfg(max_daily_loss_pct=2.0), bus=SILENT)
+    assert ap.status()["open_losses"] == 140.0             # the strip's reading, kept for a few seconds
+    eng.repo._closed, book["open"] = [_closed("AAA", -140.0)], 0.0             # ...and the position closes at that loss
+    ap._realized = (float("-inf"), 0.0)                    # the closed trades are read afresh on the next pass
+    assert len(_run(ap, mkplay(sym="BBB"))) == 1 and not ap.stopped_for_the_day   # 140 once, not 280
+
+
+# --------------------------------------------------------------------------- #
+#  the several-session loss stop: it holds until the owner re-arms Autopilot
+# --------------------------------------------------------------------------- #
+def _rolling(losses=(-90.0, -70.0), equity=10_000.0, **over):
+    """An Autopilot whose repository lists these closed trades over the last sessions. Returns the engine, the
+    pilot, the (first, last) sessions each read asked for, and the topics it published."""
+    eng, asked, heard = FakeEngine(equity=equity), [], []
+    eng.rolling = [_closed(f"R{i}", pl) for i, pl in enumerate(losses)]
+
+    def closed_trades_between(first, last):
+        asked.append((first, last))
+        return list(eng.rolling)
+
+    eng.repo.closed_trades_between = closed_trades_between
+    ap = AutoPilot(eng, _cfg(rolling_loss_pct=1.5, rolling_loss_sessions=5, max_daily_loss_pct=0.0, **over),
+                   bus=SimpleNamespace(publish=lambda topic, **kw: heard.append(topic)))
+    ap.ROLLING_CACHE_S = ap.OPEN_LOSS_CACHE_S = 0.0
+    return eng, ap, asked, heard
+
+
+def test_losses_over_several_sessions_stop_entries_until_autopilot_is_rearmed(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap, asked, heard = _rolling()                     # 160 lost over the sessions: past 1.5% of 10,000 (150)
+    p = mkplay()
+    assert _run(ap, p) == [] and eng.approved == [] and ap.rolling_stopped
+    today = clock.session_date()
+    assert asked[-1] == (clock.last_n_sessions(today, 5)[0], today)             # five sessions, today's included
+    st = ap.status()
+    assert st["rolling_stop"] and "the last 5 sessions have lost 160" in st["rolling_stop_reason"]
+    assert "re-arm" in st["rolling_stop_reason"] and st["rolling_stop_day"] == today.isoformat()
+    assert st["headline"]["state"] == "rolling-stop" and st["headline"]["text"].startswith("Stopped until you re-arm it")
+    assert "re-arm" in ap.verdict(p) and heard.count("autopilot.rolling_loss") == 1
+    assert ap.decorate_play({"id": p.id}, p)["autopilot"]["why_not"].startswith("stopped until you re-arm it")
+
+    # nothing but a re-arm lifts it: not the results, the switch, a limit moved, a new session or a restart
+    eng.rolling = []
+    ap.configure(enabled=False)
+    ap.configure(enabled=True, rolling_loss_pct=4.0, max_daily_loss_pct=3.0)
+    assert _run(ap, mkplay(sym="BBB")) == [] and ap.rolling_stopped
+    later = clock.next_trading_day(clock.next_trading_day(today))
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: later)
+    assert _run(ap, mkplay(sym="CCC")) == [] and ap.rolling_stopped
+    again = AutoPilot(eng, _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    again.load_runtime(ap.to_runtime())
+    assert again.rolling_stopped and _run(again, mkplay(sym="DDD")) == [] and eng.approved == []
+    assert heard.count("autopilot.rolling_loss") == 1                           # said once, not on every pass
+
+
+def test_rearming_on_a_later_day_resumes_at_once_and_counts_the_stop_afresh(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap, asked, _ = _rolling()
+    assert _run(ap, mkplay()) == [] and ap.rolling_stopped
+    stopped_on = clock.session_date()
+    later = clock.next_trading_day(stopped_on)
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: later)
+    out = ap.rearm()
+    assert out["ok"] and "Entries resume now" in out["note"] and not ap.rolling_stopped
+    assert ap.status()["rolling_from"] == later.isoformat()
+    eng.rolling = [_closed("NEW", -40.0)]                  # what closed since: the old losses aren't counted again
+    assert len(_run(ap, mkplay(sym="BBB"))) == 1
+    assert asked[-1] == (later, later)                     # the count starts with the session it was re-armed in
+    eng.rolling = [_closed("NEW", -40.0), _closed("NEWER", -115.0)]
+    assert _run(ap, mkplay(sym="CCC")) == [] and ap.rolling_stopped             # 155 since the re-arm: stopped again
+    restarted = AutoPilot(eng, _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    restarted.load_runtime(ap.to_runtime())
+    assert restarted.status()["rolling_from"] == later.isoformat()              # a restart keeps where it counts from
+
+
+def test_rearming_on_the_day_it_stopped_resumes_with_the_next_session(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap, asked, _ = _rolling()
+    assert _run(ap, mkplay()) == [] and ap.rolling_stopped
+    today = clock.session_date()
+    nxt = clock.next_trading_day(today)
+    out = ap.rearm()
+    assert out["ok"] and nxt.isoformat() in out["note"] and "next session" in out["note"]
+    p = mkplay(sym="BBB")
+    assert _run(ap, p) == [] and eng.approved == []        # not lifted the same day
+    assert not ap.rolling_stopped and "entries resume" in ap.status()["rearm_wait"]
+    assert ap.status()["headline"]["state"] == "stopped" and "entries resume" in ap.verdict(p)
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: nxt)
+    eng.rolling = []                                       # (the stand-in lists what it is given, whatever the dates)
+    assert len(_run(ap, mkplay(sym="CCC"))) == 1 and ap.status()["rearm_wait"] == ""
+    assert asked[-1] == (nxt, nxt)                         # the losses that stopped it are not counted again
+
+
+def test_there_is_nothing_to_rearm_when_the_several_session_stop_has_not_stopped_anything():
+    eng, ap, _, _ = _rolling(losses=(-10.0,))
+    out = ap.rearm()
+    assert not out["ok"] and "nothing to re-arm" in out["reason"]
+    assert len(_run(ap, mkplay())) == 1
+
+
+def test_the_several_session_stop_counts_this_venues_closed_trades_only_and_can_be_off(regular_hours):
+    eng, ap, _, _ = _rolling(losses=(-90.0,))
+    eng.rolling.append(_closed("OTHER", -500.0, broker="ibkr-paper"))          # another account's loss is not this one's
+    eng._venue = "paper"
+    assert ap.rolling_loss_reason(10_000.0) is None
+    eng.open_losses_usd = lambda: 400.0                    # a loss still open is the daily stop's to count
+    assert ap.rolling_loss_reason(10_000.0) is None
+    eng.rolling.append(_closed("R9", -70.0))               # 160 closed on this account: past 150
+    assert "have lost 160 - past the limit of 1.5% of equity (150)" in ap.rolling_loss_reason(10_000.0)
+    off = _rolling(losses=(-900.0,))[1]
+    off.rolling_loss_pct = 0.0
+    assert off.rolling_loss_reason(10_000.0) is None and len(_run(off, mkplay())) == 1
+
+
+def test_a_rearm_is_not_undone_by_the_positions_still_open_from_before_it(regular_hours, monkeypatch):
+    eng, ap, _, _ = _rolling()                             # 160 closed: stopped
+    eng.open_losses_usd = lambda: 120.0                    # and positions from those sessions are still open, down 120
+    assert _run(ap, mkplay()) == [] and ap.rolling_stopped
+    later = clock.next_trading_day(clock.session_date())
+    monkeypatch.setattr(regular_hours.clock, "session_date", lambda ts=None: later)
+    assert ap.rearm()["ok"]
+    eng.rolling = []                                       # nothing has closed since the re-arm
+    assert len(_run(ap, mkplay(sym="BBB"))) == 1 and not ap.rolling_stopped    # the open losses don't stop it again
+
+
+def test_a_saved_stop_whose_dates_are_not_dates_can_still_be_rearmed_and_never_blocks_for_good():
+    ap = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    ap.load_runtime({"rolling_from": "soon", "rolling_stop_day": "", "rolling_stop_reason": "left over"})
+    assert ap.status()["rolling_from"] == "" and ap._rearm_wait() == "" and not ap.rolling_stopped
+    assert ap._rolling_stop_reason == "" and len(_run(ap, mkplay())) == 1
+    odd = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    odd.load_runtime({"rolling_from": 20270104, "rolling_stop_day": "last week"})
+    assert odd.rolling_stopped and odd._rolling_stop_day == clock.session_date().isoformat()
+    assert odd.status()["rolling_from"] == "" and odd.rearm()["ok"] and not odd.rolling_stopped
+
+
+def test_whatever_else_enters_for_autopilot_can_ask_whether_a_loss_stop_holds(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap, _, _ = _rolling(losses=(-10.0,))
+    assert ap.entries_stopped() == ""
+    ap._loss_stop_day, ap._loss_stop_reason = ap._day, "today's closed trades have lost 250"
+    assert ap.entries_stopped() == "today's closed trades have lost 250"       # the stop for the day
+    ap._loss_stop_day = ""
+    ap._rolling_stop_day, ap._rolling_stop_reason = ap._day, "the trades closed over the last 5 sessions have lost 160"
+    assert "last 5 sessions" in ap.entries_stopped()                            # the several-session stop
+    ap.rearm()                                                                  # re-armed the day it stopped
+    assert "entries resume" in ap.entries_stopped()
+    nxt = clock.next_trading_day(clock.session_date())
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: nxt)
+    assert ap.entries_stopped() == ""
+
+
+def test_a_failed_read_of_the_last_sessions_keeps_the_last_figure_and_no_read_at_all_stops_nothing():
+    eng, ap, _, _ = _rolling(losses=(-100.0,))
+    assert ap.rolling_loss_reason(10_000.0) is None        # 100 lost: under 150
+    assert ap._realized_rolling() == -100.0
+
+    def locked(first, last):
+        raise RuntimeError("database is locked")
+
+    eng.repo.closed_trades_between = locked
+    assert ap._realized_rolling() == -100.0                # the figure read last stands
+    never = AutoPilot(FakeEngine(equity=10_000.0), _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    never.engine.repo.closed_trades_between = locked
+    assert never.rolling_loss_reason(10_000.0) is None and len(_run(never, mkplay())) == 1
+    plain = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)     # a repository that can't list them
+    assert plain.rolling_loss_reason(100_000.0) is None
+
+
+# --------------------------------------------------------------------------- #
+#  the limits have ranges, and the ceilings come from the config file
+# --------------------------------------------------------------------------- #
+def test_a_limit_set_past_its_ceiling_is_brought_to_it_and_said():
+    ap = AutoPilot(FakeEngine(), _cfg(max_per_strategy=2, max_new_per_cycle=1), bus=SILENT)
+    st = ap.configure(max_auto_positions=40, max_auto_trades_per_day=400, max_per_strategy=99, max_new_per_cycle=50)
+    assert (st["max_auto_positions"], st["max_auto_trades_per_day"]) == (10, 20)
+    assert (st["max_per_strategy"], st["max_new_per_cycle"]) == (10, 10)
+    assert len(st["limit_notes"]) == 4 and "open positions of 40 is outside 0-10 - set to 10" in st["limit_notes"][0]
+    assert "config.yaml (autopilot.ceilings.max_auto_positions), not from the dashboard" in st["limit_notes"][0]
+    assert st["limit_ranges"]["max_auto_positions"] == {"min": 0, "max": 10}
+    assert st["limit_ranges"]["max_auto_trades_per_day"] == {"min": 0, "max": 20}
+    st = ap.configure(max_auto_positions=3, max_auto_trades_per_day=5)          # inside the range: taken, nothing to say
+    assert (st["max_auto_positions"], st["max_auto_trades_per_day"], st["limit_notes"]) == (3, 5, [])
+    st = ap.configure(max_auto_positions=-4, max_per_strategy=0, max_new_per_cycle=-1)
+    assert (st["max_auto_positions"], st["max_per_strategy"], st["max_new_per_cycle"]) == (0, 1, 1)
+
+
+def test_the_ceilings_are_the_config_files_and_its_own_value_is_always_allowed():
+    tight = SimpleNamespace(max_auto_positions=4, max_auto_trades_per_day=6, max_per_strategy=2, max_new_per_cycle=1,
+                            max_daily_loss_pct=1.0, rolling_loss_pct=2.0, rolling_loss_sessions=10)
+    ap = AutoPilot(FakeEngine(), _cfg(ceilings=tight, max_per_strategy=2, max_new_per_cycle=1, max_daily_loss_pct=2.0),
+                   bus=SILENT)
+    st = ap.configure(max_auto_positions=9, max_auto_trades_per_day=9, max_daily_loss_pct=4.0, rolling_loss_sessions=15)
+    assert (st["max_auto_positions"], st["max_auto_trades_per_day"]) == (4, 6)
+    # the file's own daily stop is 2%, above its ceiling of 1%: the file's word either way, so 2% is the most
+    assert st["max_daily_loss_pct"] == 2.0 and st["rolling_loss_sessions"] == 10
+    # a limit the file itself sets above the ceiling stays allowed - the dashboard can come back to it, not pass it
+    wide = AutoPilot(FakeEngine(), _cfg(max_auto_positions=30), bus=SILENT)
+    assert wide.max_auto_positions == 30 and wide.limit_ranges()["max_auto_positions"]["max"] == 30
+    assert wide.configure(max_auto_positions=45)["max_auto_positions"] == 30
+    assert wide.configure(max_auto_positions=12)["max_auto_positions"] == 12
+
+
+def test_what_is_not_a_whole_number_is_left_out_of_a_limit():
+    ap = AutoPilot(FakeEngine(), _cfg(), bus=SILENT)
+    st = ap.configure(max_auto_positions=True, max_auto_trades_per_day="7", max_per_strategy=2.5,
+                      max_new_per_cycle=float("nan"), max_daily_loss_pct="3")
+    assert (st["max_auto_positions"], st["max_auto_trades_per_day"]) == (2, 3)  # as they were
+    assert (st["max_per_strategy"], st["max_new_per_cycle"], st["max_daily_loss_pct"]) == (99, 99, 2.0)
+    assert len(st["limit_notes"]) == 5 and "isn't a whole number - it stays 2" in st["limit_notes"][0]
+    assert ap.configure(max_auto_positions=4.0)["max_auto_positions"] == 4      # 4.0 is the whole number 4
+    assert ap.configure(max_auto_positions=None)["limit_notes"] == []          # not sent: nothing to say
+
+
+def test_a_loss_stop_is_held_to_its_ceiling_and_is_not_switched_off_from_the_dashboard():
+    ap = AutoPilot(FakeEngine(), _cfg(max_daily_loss_pct=2.0, rolling_loss_pct=1.5), bus=SILENT)
+    st = ap.configure(max_daily_loss_pct=50.0, rolling_loss_pct=9.0)
+    assert (st["max_daily_loss_pct"], st["rolling_loss_pct"]) == (5.0, 5.0)
+    assert "the daily loss stop of 50% is outside 0.05-5% - set to 5%" in st["limit_notes"][0]
+    st = ap.configure(max_daily_loss_pct=0, rolling_loss_pct=0.0)               # "off" is looser than any ceiling
+    assert (st["max_daily_loss_pct"], st["rolling_loss_pct"]) == (5.0, 5.0)
+    assert "can't be switched off from the dashboard" in st["limit_notes"][0]
+    assert ap.configure(max_daily_loss_pct=0.5)["max_daily_loss_pct"] == 0.5    # tighter is always allowed
+    assert st["limit_ranges"]["max_daily_loss_pct"] == {"min": 0.05, "max": 5.0}
+
+
+def test_with_no_ceiling_in_the_file_a_loss_stop_keeps_its_old_range_and_can_be_off():
+    none = SimpleNamespace(max_daily_loss_pct=0.0, rolling_loss_pct=0.0)
+    ap = AutoPilot(FakeEngine(), _cfg(ceilings=none, max_daily_loss_pct=2.0, rolling_loss_pct=1.5), bus=SILENT)
+    st = ap.configure(max_daily_loss_pct=80.0, rolling_loss_pct=0.0)
+    assert (st["max_daily_loss_pct"], st["rolling_loss_pct"], st["limit_notes"]) == (50.0, 0.0, [])
+    assert ap.configure(max_daily_loss_pct=0.0)["max_daily_loss_pct"] == 0.0
+    assert st["limit_ranges"]["max_daily_loss_pct"] == {"min": 0.0, "max": 50.0}
+    # a stop the file itself switches off has no ceiling either: the file is the owner's word
+    off_in_file = AutoPilot(FakeEngine(), _cfg(max_daily_loss_pct=0.0), bus=SILENT)
+    assert off_in_file.configure(max_daily_loss_pct=0.0)["max_daily_loss_pct"] == 0.0
+    assert off_in_file.configure(max_daily_loss_pct=12.0)["max_daily_loss_pct"] == 12.0
+
+
+def test_saved_limits_past_their_ceilings_are_brought_down_at_the_start_and_said(caplog):
+    ap = AutoPilot(FakeEngine(), _cfg(max_per_strategy=2, max_new_per_cycle=1, max_daily_loss_pct=2.0), bus=SILENT)
+    with caplog.at_level("WARNING"):
+        ap.load_runtime({"max_auto_positions": 40, "max_auto_trades_per_day": 40, "max_per_strategy": 3,
+                         "max_new_per_cycle": 2, "max_daily_loss_pct": 0.0, "min_confirmations": 99,
+                         "min_confidence": 7.0, "min_reward_risk": 0.2})
+    assert (ap.max_auto_positions, ap.max_auto_trades_per_day, ap.max_per_strategy, ap.max_new_per_cycle) == (10, 20, 3, 2)
+    assert ap.max_daily_loss_pct == 5.0                                         # a saved "off" is not trusted either
+    assert (ap.min_confirmations, ap.min_confidence, ap.min_reward_risk) == (10, 1.0, 1.0)
+    notes = ap.status()["limit_notes"]
+    assert len(notes) == 3 and notes[0].startswith("The saved open positions of 40 is outside 0-10 - set to 10")
+    assert sum("autopilot: The saved" in r.message or "autopilot: The daily" in r.message for r in caplog.records) == 3
+
+
+# --------------------------------------------------------------------------- #
+#  every play keeps the first refusal it met in the session
+# --------------------------------------------------------------------------- #
+class _NotedRepo(FakeRepo):
+    """A repository that keeps the first refusals it is handed - and can lack some rows, as the play log does for
+    a play no scan has logged yet."""
+
+    def __init__(self):
+        super().__init__()
+        self.notes, self.writes, self.unlogged = {}, [], set()
+
+    def note_first_refusals(self, notes):
+        self.writes.append(sorted(notes))
+        settled = [pid for pid in notes if pid not in self.unlogged]
+        for pid in settled:
+            self.notes.setdefault(pid, notes[pid])
+        return settled
+
+
+def _noting(**over):
+    eng = FakeEngine()
+    eng.repo = _NotedRepo()
+    return eng, AutoPilot(eng, _cfg(**over), bus=SILENT)
+
+
+def test_the_first_refusal_of_each_play_is_saved_once_with_its_gate():
+    eng, ap = _noting(max_auto_positions=1)
+    weak, thin, good, second = (mkplay(sym="WKA", conf=0.4), mkplay(sym="THN", target=101.0), mkplay(sym="GDA"),
+                                mkplay(sym="GDB"))
+    acts = _run(ap, weak, thin, good, second)
+    assert [a["symbol"] for a in acts] == ["GDA"]
+    notes = eng.repo.notes
+    assert {pid: n["gate"] for pid, n in notes.items()} == {weak.id: "confidence", thin.id: "reward_risk",
+                                                            second.id: "positions_full"}
+    note = notes[weak.id]
+    assert note["reason"] == "confidence 0.40 < 0.60" and note["session"] == clock.session_date().isoformat()
+    assert (note["confidence"], note["reward_risk"], note["confirmations"], note["noise"]) == (0.4, 3.0, 1, [])
+    assert good.id not in notes and len(eng.repo.writes) == 1                   # one write for the pass
+    _run(ap, weak, thin, second)                                                # refused again: nothing new to save
+    assert len(eng.repo.writes) == 1 and notes[second.id]["gate"] == "positions_full"
+
+
+def test_a_play_that_meets_a_pause_is_noted_for_the_check_of_its_own_it_fails():
+    eng, ap = _noting(max_daily_loss_pct=1.0)
+    ap._realized_today = lambda: -2_000.0                  # stopped for the day before any play is looked at
+    weak, good = mkplay(sym="WKA", conf=0.4), mkplay(sym="GDA")
+    assert _run(ap, weak, good) == []
+    assert eng.repo.notes[weak.id]["gate"] == "confidence"                      # it would have failed anyway
+    assert eng.repo.notes[good.id]["gate"] == "daily_stop" and "past the daily limit" in eng.repo.notes[good.id]["reason"]
+    assert ap._last_reason[weak.id] == ap._last_reason[good.id]                 # the dashboard still says the stop
+
+    eng, ap = _noting(max_new_per_cycle=1)
+    first, paced, weak = mkplay(sym="GDA"), mkplay(sym="GDB"), mkplay(sym="WKA", conf=0.4)
+    assert [a["symbol"] for a in _run(ap, first, paced, weak)] == ["GDA"]
+    assert {eng.repo.notes[p.id]["gate"] for p in (paced, weak)} == {"pacing", "confidence"}
+
+
+def test_the_caps_and_the_engines_refusals_are_noted_under_their_own_gates():
+    eng, ap = _noting(max_auto_trades_per_day=1, max_auto_positions=5)
+    a, b = mkplay(sym="GDA"), mkplay(sym="GDB")
+    _run(ap, a, b)
+    assert eng.repo.notes[b.id]["gate"] == "day_cap"
+
+    eng, ap = _noting()
+    eng.can_execute = False
+    p = mkplay(sym="GDC")
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "assessment"
+    assert eng.repo.notes[p.id]["reason"] == "not executable in this session"
+
+    eng, ap = _noting()
+    eng.approve_play = lambda pid, operator="operator": {"ok": False, "reason": "the spread is too dear to cross"}
+    p = mkplay(sym="GDD")
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "last_look"
+
+    eng, ap = _noting(cooldown_after_loss=True)
+    eng.repo._closed = [_closed("GDE", -50.0)]
+    held, cooling = mkplay(sym="HLD"), mkplay(sym="GDE")
+    eng.repo.held.add("HLD")
+    _run(ap, held, cooling)
+    assert (eng.repo.notes[held.id]["gate"], eng.repo.notes[cooling.id]["gate"]) == ("already_held", "cooloff")
+
+
+def test_a_note_for_a_play_not_in_the_log_yet_is_tried_again_and_then_dropped():
+    eng, ap = _noting()
+    ap.FIRST_SAVE_S = 0.0
+    p = mkplay(sym="WKA", conf=0.4)
+    eng.repo.unlogged.add(p.id)
+    _run(ap, p)
+    assert eng.repo.writes == [[p.id]] and eng.repo.notes == {}
+    eng.repo.unlogged.clear()                              # a scan logs it: the next save lands
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "confidence" and len(eng.repo.writes) == 2
+    _run(ap, p)
+    assert len(eng.repo.writes) == 2                       # saved: not written again
+
+    eng, ap = _noting()
+    ap.FIRST_SAVE_S = 0.0
+    never = mkplay(sym="WKB", conf=0.4)
+    eng.repo.unlogged.add(never.id)
+    for _ in range(ap.FIRST_TRIES + 3):
+        _run(ap, never)
+    assert len(eng.repo.writes) == ap.FIRST_TRIES and ap._first_pending == {}  # given up, not asked for ever
+
+
+def test_a_new_session_notes_each_plays_first_refusal_afresh_and_a_failed_save_costs_nothing(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap = _noting()
+    p = mkplay(sym="WKA", conf=0.4)
+    _run(ap, p)
+    tomorrow = module.clock.next_trading_day(module.clock.session_date())
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: tomorrow)
+    _run(ap, p)
+    assert len(eng.repo.writes) == 2 and ap._first_pending == {}
+
+    def locked(notes):
+        raise RuntimeError("database is locked")
+
+    eng, ap = _noting()
+    eng.repo.note_first_refusals = locked
+    good = mkplay(sym="GDA")
+    assert len(_run(ap, mkplay(sym="WKB", conf=0.4), good)) == 1                # the pass goes on
+
+
+# --------------------------------------------------------------------------- #
+#  practice size, in the strip's words
+# --------------------------------------------------------------------------- #
+def test_the_strip_says_what_practice_size_comes_to_in_the_engines_words(session_open):
+    eng = FakeEngine()
+    eng.practice_note = lambda: "0.25% of the account at risk a trade, 3% of it at most in one position"
+    ap = AutoPilot(eng, _cfg(require_proven=False), bus=SILENT)
+    text = _headline(ap)["text"]
+    assert "unproven setups at practice size (0.25% of the account at risk a trade, 3% of it at most in one position)" in text
+    assert ap.status()["practice_note"].startswith("0.25% of the account")
+    assert AutoPilot(FakeEngine(), _cfg(), bus=SILENT).status()["practice_note"] == "a quarter of the usual risk"

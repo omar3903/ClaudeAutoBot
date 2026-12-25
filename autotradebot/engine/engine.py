@@ -73,7 +73,7 @@ from ..indicators import ta
 from ..persistence.db import init_db
 from ..persistence.repository import Repository
 from ..risk.pdt_guard import PdtGuard
-from ..risk.position_sizing import SizingResult, liquidity_cap, size_play
+from ..risk.position_sizing import PRACTICE_POSITION_LABEL, SizingResult, liquidity_cap, size_play
 from ..research.features import play_features
 from ..research.model import Scorer, risk_factor
 from ..research.history import IntradayHistory
@@ -666,6 +666,36 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             if entry and stop:
                 total += abs(entry - stop) * abs(float(t.get("quantity") or 0.0))
         return total + working
+
+    def open_losses_usd(self) -> Optional[float]:
+        """What the open trades on the account orders go to are losing right now, in US dollars, as a positive
+        number - what Autopilot's daily loss stop counts beside the trades already closed
+        (AutoPilot.daily_loss_reason). Each record is measured from its own entry to the broker's mark for its
+        stock - the account's own figure, not the app's last-seen price, which may be a thin print nothing may act
+        on. A record that is ahead counts as nothing - an open gain can still be given back, so it offsets no loss
+        - except within a pair, whose two legs are one position and are netted; a pair with a leg the account
+        shows no mark for is left out whole, as is any record without one. None when the open trades can't be
+        read."""
+        try:
+            opens = self.repo.open_trades()
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the open trades for the open losses", exc_info=True)
+            return None
+        marks = {pos.symbol: float(pos.market_price or 0.0) for pos in (self._account.positions if self._account else [])}
+        by_position: Dict[str, float] = {}
+        unmarked: set = set()
+        for t in opens:
+            if (t.get("broker") or "paper") != self._venue:
+                continue
+            entry, mark = float(t.get("entry_price") or 0.0), marks.get(t.get("symbol"), 0.0)
+            qty = abs(float(t.get("quantity") or 0.0))
+            key = f"pair:{t['pair_id']}" if t.get("pair_id") else str(t.get("id"))
+            if entry <= 0 or mark <= 0 or qty <= 0:
+                unmarked.add(key)                         # half a pair is no reading of the pair
+                continue
+            sign = -1.0 if t.get("side") == "SHORT" else 1.0
+            by_position[key] = by_position.get(key, 0.0) + (mark - entry) * qty * sign
+        return -sum(pl for key, pl in by_position.items() if pl < 0 and key not in unmarked)
 
     def _risk_used(self, open_risk: Optional[float], sized_on: Account) -> float:
         """open_risk_usd() as sizing takes it: when the open trades couldn't be read (None), the whole open-risk
@@ -2595,6 +2625,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                            "allowed in one stock" if "max exposure per stock" in sizing.caps_hit
                            else self._too_thin_reason(p, cfg.risk) if liquidity_cap(p, cfg.risk) == 0
                            else self._no_room_reason(p) if "trading capital" in sizing.caps_hit
+                           else self._practice_cap_reason(p, sizing) if PRACTICE_POSITION_LABEL in sizing.caps_hit
                            else full or "position size rounds to zero for this risk budget")
             waits = full if reasons[-1] == full else ""
         if p.reward_risk < cfg.risk.min_reward_risk and p.kind.value != "FUNDAMENTAL":
@@ -2632,7 +2663,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return size_play(p, sized_on, self.settings.config.risk, open_risk_used=open_risk,
                          symbol_notional=self.exposure_by_symbol().get(p.symbol, 0.0),
                          risk_pct=self._play_risk_pct(p), risk_why=self.strategy_risk_why(p.strategy),
-                         size_factor=self.size_factor)
+                         size_factor=self.size_factor, practice_position=self.practice_position(p.strategy))
 
     def _sizing_record(self, sizing: SizingResult) -> Dict[str, Any]:
         """How an entry was sized, for the entry context its trade keeps (_entry_context): the shares, their risk
@@ -2720,6 +2751,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self.repo.record_play(p)                      # a setup the next scans don't find again keeps it too
         except Exception:  # noqa: BLE001
             log.debug("could not keep the last look at %s", p.id, exc_info=True)
+
+    @staticmethod
+    def _practice_cap_reason(p: Play, sizing: SizingResult) -> str:
+        """Why a play sized to nothing under the smaller position cap of a setup at practice size: one share costs
+        more than it allows."""
+        cap = sizing.limits.get("per_position") or {}
+        return (f"one {p.symbol} share costs more than the ${float(cap.get('usd') or 0.0):,.0f} a position of an "
+                f"unproven setup may hold - practice size is {float(cap.get('pct') or 0.0):g}% of the trading capital "
+                "at most (risk.practice_position_pct)")
 
     @staticmethod
     def _too_thin_reason(p: Play, risk) -> str:
@@ -3006,7 +3046,20 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     f">= {st['min_confidence']:.2f} confidence. Exits stay automatic.")
         elif want_on is False:
             note = "Autopilot OFF - back to click-to-enter. Open trades keep their automatic exits."
+        if st.get("limit_notes"):
+            # a limit asked for outside its range: said, with what it was set to instead
+            note = (note + " " if note else "") + " ".join(st["limit_notes"])
         return {"ok": True, "autopilot": st, "note": note}
+
+    def rearm_autopilot(self) -> Dict[str, Any]:
+        """The owner re-arms Autopilot after its several-session loss stop (AutoPilot.rearm)."""
+        locked = self._locked()
+        if locked:
+            return {"ok": False, "reason": locked}
+        out = self.autopilot.rearm()
+        if out.get("ok"):
+            self._settings_changed()
+        return {**out, "autopilot": self.autopilot.status()}
 
     def reset_paper(self, cash: Optional[float] = None) -> Dict[str, Any]:
         locked = self._locked()

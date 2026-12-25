@@ -94,7 +94,7 @@ body.offline :is(.lockable, #btn-refresh, #btn-quit, #quit-cancel, #btn-exit-all
   background:var(--bg2); border-bottom:1px solid var(--line); border-left:4px solid var(--muted)}
 .ap-strip[data-state="taking"]{border-left-color:var(--long)}
 .ap-strip:is([data-state="pacing"],[data-state="closed"],[data-state="kind-full"],[data-state="late"],[data-state="full"],[data-state="done"]){border-left-color:var(--warn)}
-.ap-strip:is([data-state="blind"],[data-state="stopped"],[data-state="ceiling"],[data-state="blocked"]){border-left-color:var(--short)}
+.ap-strip:is([data-state="blind"],[data-state="stopped"],[data-state="rolling-stop"],[data-state="ceiling"],[data-state="blocked"]){border-left-color:var(--short)}
 .ap-today{display:inline-flex; gap:6px; flex-wrap:wrap; margin-left:auto}
 .ap-today .chip.good{color:var(--ok); border-color:var(--good-line)}
 .ap-today .chip.bad{color:var(--short); border-color:var(--bad-line)}

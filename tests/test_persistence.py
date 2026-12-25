@@ -69,6 +69,37 @@ def test_a_refusal_noted_on_a_play_row_outlasts_the_scans_and_the_approval_that_
     assert repo.get_play(unlogged.id)["evidence"]["autopilot_refused"] == note
 
 
+def test_the_first_refusal_of_a_session_is_kept_on_the_play_row_and_the_first_stands(repo):
+    import dataclasses
+
+    from autotradebot.scanner.scanner import ScanResult
+
+    p, unlogged = _play(symbol="RFC"), _play(symbol="RFD")
+    repo.record_play(p)
+    first = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "confidence",
+             "reason": "confidence 0.55 < 0.60", "confidence": 0.55, "reward_risk": 2.0, "confirmations": 1, "noise": []}
+    assert repo.note_first_refusals({p.id: first, unlogged.id: first}) == [p.id]    # only a row a scan has logged
+    assert repo.get_play(unlogged.id) is None                                   # nothing is added to the log for it
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    later = {**first, "at": "2026-03-02T10:15:00-05:00", "gate": "day_cap", "reason": "daily auto-trade cap (3) reached"}
+    assert repo.note_first_refusals({p.id: later}) == [p.id]                    # settled: the session's first stands
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    again = dataclasses.replace(p, confirmations=2, evidence={})                # the next scan writes the row again
+    repo.record_scan(ScanResult(kind="cycle", plays=[again]), plays=[again])
+    row = repo.get_play(p.id)
+    assert row["evidence"]["autopilot_first_refusal"] == first and row["confirmations"] == 2
+    repo.note_refusal(p, {"stage": "last look", "reason": "the spread is too dear to cross"})
+    row = repo.get_play(p.id)["evidence"]                                       # the two notes sit side by side
+    assert row["autopilot_first_refusal"] == first and row["autopilot_refused"]["stage"] == "last look"
+
+    next_session = {**first, "session": "2026-03-03", "gate": "unproven"}       # a play still on offer the next session
+    assert repo.note_first_refusals({p.id: next_session}) == [p.id]
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]["gate"] == "unproven"
+    assert repo.note_first_refusals({}) == []
+
+
 def test_closed_trades_are_counted_by_type_as_a_profit_a_loss_or_even(repo):
     before = repo.pnl_summary()["by_type"]          # other tests share this database: count what this one adds
 

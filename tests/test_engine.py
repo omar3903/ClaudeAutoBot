@@ -49,10 +49,15 @@ def _new_engine(tmp_path, gateway, port) -> TradingEngine:
 
 
 @pytest.fixture
-def engine(tmp_path, gateway, port):
+def engine(tmp_path, gateway, port, monkeypatch):
     """An engine whose paper orders go to the built-in simulator, with IB Gateway down until a test connects it
-    (_connect: prices only). A test of orders going to the IBKR paper account switches to it (_on_ibkr)."""
+    (_connect: prices only). A test of orders going to the IBKR paper account switches to it (_on_ibkr). No
+    strategy is proven here, and the sizing tests below are about the usual limits: the smaller position cap of a
+    setup at practice size is switched off (100) - the tests of that cap switch it on themselves."""
+    from autotradebot.config import get_settings
     from autotradebot.persistence.db import DB
+
+    monkeypatch.setattr(get_settings().config.risk, "practice_position_pct", 100.0)
 
     # a database of its own, so open trades left by other tests can't leak in
     DB.init(url=f"sqlite:///{(tmp_path / 'engine.sqlite').as_posix()}")
@@ -745,6 +750,181 @@ def test_a_strategy_the_replay_hasnt_proven_trades_at_a_quarter_of_the_risk(engi
     engine._risk_pct_for = None
     assert engine.strategy_risk_pct("vwap_reclaim") == cap                      # ...its record sizes it
     assert engine.strategy_risk_why("vwap_reclaim") is None
+
+
+def test_an_unproven_setups_position_holds_a_share_of_the_position_cap_until_it_is_proven(engine, monkeypatch):
+    from autotradebot.risk.position_sizing import PRACTICE_POSITION_LABEL
+
+    risk = engine.settings.config.risk
+    monkeypatch.setattr(risk, "max_position_pct_of_equity", 12.0)
+    monkeypatch.setattr(risk, "practice_position_pct", 25.0)
+    assert engine.autopilot.proof_missing("vwap_reclaim") and engine.practice_position("vwap_reclaim") == 0.25
+    engine._refresh_account()
+    engine.board.replace([_play("T04")], None)                                  # entry 100, stop 95
+    [p] = engine.board.plays.values()
+    equity = engine._account.equity
+    preview = engine.assess_play(p.id)["order_preview"]
+    cap = preview["sizing"]["limits"]["per_position"]
+    assert (cap["pct"], cap["practice"], cap["usual_pct"]) == (3.0, True, 12.0)  # a quarter of the 12% cap
+    # a quarter of the 1% risk would buy 5% of the account at this stop: the smaller cap is what sizes it
+    assert preview["sizing"]["decided_by"] == "per_position" and PRACTICE_POSITION_LABEL in preview["caps"]
+    assert preview["est_cost"] <= equity * 0.03 < preview["est_cost"] + 100.0
+    engine._size_plays([p])                                                     # the board's own sizes say the same
+    assert p.notional == preview["est_cost"]
+    assert "3% of it at most in one position" in engine.practice_note()
+    assert "0.25% of the account at risk a trade" in engine.autopilot.status()["practice_note"]
+
+    monkeypatch.setattr(risk, "practice_position_pct", 100.0)                   # the setting off: the usual cap
+    assert engine.practice_position("vwap_reclaim") is None
+    off = engine.assess_play(p.id)["order_preview"]["sizing"]
+    assert off["limits"]["per_position"]["pct"] == 12.0 and off["decided_by"] == "risk_budget"
+    assert engine.practice_note() == "0.25% of the account at risk a trade"
+
+    monkeypatch.setattr(risk, "practice_position_pct", 25.0)
+    monkeypatch.setattr(engine.autopilot, "proof_missing", lambda key, record=None: None)   # once it is proven: the usual cap
+    engine._risk_pct_for = None
+    assert engine.practice_position("vwap_reclaim") is None
+    assert "practice" not in engine.assess_play(p.id)["order_preview"]["sizing"]["limits"]["per_position"]
+
+
+def test_a_play_the_practice_cap_sizes_to_nothing_says_so(engine, monkeypatch):
+    risk = engine.settings.config.risk
+    monkeypatch.setattr(risk, "max_position_pct_of_equity", 12.0)
+    monkeypatch.setattr(risk, "practice_position_pct", 25.0)
+    dear = Play(symbol="T06", side=Side.LONG, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                timeframe=Timeframe.SWING, entry=4000.0, stop=3990.0, targets=[4040.0])
+    engine._refresh_account()                                                   # the $100,000 simulator account
+    engine.board.replace([dear], None)
+    [p] = engine.board.plays.values()
+    reasons = engine.assess_play(p.id)["reasons"]
+    assert any("one T06 share costs more than the $3,000 a position of an unproven setup may hold" in r
+               and "risk.practice_position_pct" in r for r in reasons)
+
+
+def test_the_practice_position_share_is_held_to_its_range():
+    from autotradebot.config import RiskCfg
+
+    assert RiskCfg().practice_position_pct == 25.0
+    assert RiskCfg(practice_position_pct=0).practice_position_pct == 1.0
+    assert RiskCfg(practice_position_pct=400).practice_position_pct == 100.0
+
+
+def test_the_max_position_note_names_the_caps_that_still_hold_it_down(engine, port, monkeypatch):
+    _on_ibkr(engine)
+    _connect(engine, port)
+    risk = engine.settings.config.risk
+    monkeypatch.setattr(risk, "max_position_pct_of_equity", risk.max_position_pct_of_equity)  # put back afterwards
+    monkeypatch.setattr(risk, "max_symbol_pct_of_equity", 15.0)
+    monkeypatch.setattr(risk, "practice_position_pct", 25.0)
+    note = engine.set_max_position_pct(40)["note"]
+    assert "up to 40% of the account's value" in note
+    assert "never more than the 15% allowed in one stock (risk.max_symbol_pct_of_equity in config.yaml)" in note
+    assert "a setup the replay hasn't proven holds 10% at most" in note
+    monkeypatch.setattr(risk, "practice_position_pct", 100.0)
+    note = engine.set_max_position_pct(10)["note"]
+    assert "allowed in one stock" not in note and "hasn't proven" not in note
+
+
+def test_the_open_losses_are_each_records_own_at_the_brokers_mark_with_a_pairs_legs_together(engine, monkeypatch):
+    from autotradebot.core.models import Account, Position
+
+    def trade(tid, symbol, side, entry, qty, pair=None, venue="paper"):
+        return {"id": tid, "symbol": symbol, "side": side, "entry_price": entry, "quantity": qty, "pair_id": pair,
+                "broker": venue}
+
+    opens = [trade("t1", "AAA", "LONG", 100.0, 10),                             # marked 97: down 30
+             trade("t2", "BBB", "LONG", 50.0, 20),                              # marked 53: up 60 - offsets nothing
+             trade("t3", "CCC", "SHORT", 40.0, 5),                              # marked 42: a short, down 10
+             trade("t4", "DDD", "LONG", 20.0, 10, pair="p1"),                   # a pair: down 25 on one leg...
+             trade("t5", "EEE", "SHORT", 30.0, 10, pair="p1"),                  # ...up 15 on the other: down 10 together
+             trade("t6", "FFF", "LONG", 10.0, 100),                             # no mark at the broker: left out
+             trade("t7", "AAA", "LONG", 99.0, 4, venue="ibkr-paper")]           # another account's record
+    monkeypatch.setattr(engine.repo, "open_trades", lambda: opens)
+    marks = {"AAA": 97.0, "BBB": 53.0, "CCC": 42.0, "DDD": 17.5, "EEE": 28.5}
+    engine._account = Account(account_id="SIM", equity=100_000.0, positions=[
+        Position(symbol=sym, quantity=1, avg_price=1.0, market_price=mark) for sym, mark in marks.items()])
+    assert engine.open_losses_usd() == pytest.approx(50.0)                     # 30 + 10 + the pair's 10
+    # the broker's mark is what counts - not the app's last-seen price, which may be a thin print before the open
+    monkeypatch.setattr(engine, "_marks", lambda: {"AAA": (60.0, "2026-03-02T08:00:00-05:00")})
+    assert engine.open_losses_usd() == pytest.approx(50.0)
+    # half a pair is no reading of the pair: with one leg's mark missing the pair is left out whole
+    engine._account.positions = [p for p in engine._account.positions if p.symbol != "EEE"]
+    assert engine.open_losses_usd() == pytest.approx(40.0)
+
+    def locked():
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(engine.repo, "open_trades", locked)
+    assert engine.open_losses_usd() is None
+
+
+def test_autopilots_limits_are_range_checked_through_the_engine_and_the_api(engine, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from autotradebot.server import security
+    from autotradebot.server.app import create_app
+
+    monkeypatch.setattr(security, "ALLOWED_CLIENTS", security.ALLOWED_CLIENTS | {"testclient"})
+    monkeypatch.setattr(security, "ALLOWED_HOSTS", security.ALLOWED_HOSTS | {"testserver"})
+    app = create_app(lambda settings: None)
+    app.state.engine = engine
+    client = TestClient(app, headers={"X-ATB-Request": "1"})
+    ceilings = engine.settings.config.autopilot.ceilings
+    out = client.post("/api/autopilot", json={"max_auto_positions": 4000, "max_auto_trades_per_day": -3,
+                                              "max_daily_loss_pct": 0}).json()
+    st = out["autopilot"]
+    most = max(ceilings.max_auto_positions, engine.settings.config.autopilot.max_auto_positions)
+    assert out["ok"] and st["max_auto_positions"] == most and st["max_auto_trades_per_day"] == 0
+    assert st["max_daily_loss_pct"] > 0                                         # not switched off from the dashboard
+    assert "open positions of 4000 is outside" in out["note"] and "can't be switched off" in out["note"]
+    saved = engine.runtime.read()["autopilot"]                                  # what is saved is what is in force
+    assert saved["max_auto_positions"] == most and saved["max_daily_loss_pct"] == st["max_daily_loss_pct"]
+
+    out = client.post("/api/autopilot/rearm").json()                            # nothing stopped: nothing to re-arm
+    assert not out["ok"] and "nothing to re-arm" in out["reason"]
+    engine.autopilot.enabled = True
+    engine.autopilot._rolling_stop_day = engine.autopilot._day = clock.session_date().isoformat()
+    engine.autopilot._rolling_stop_reason = "the trades closed over the last 5 sessions have lost 1,600"
+    assert engine.snapshot()["autopilot"]["headline"]["state"] == "rolling-stop"
+    out = client.post("/api/autopilot/rearm").json()
+    assert out["ok"] and "next session" in out["note"] and not out["autopilot"]["rolling_stop"]
+    assert out["autopilot"]["rearm_wait"] and engine.runtime.read()["autopilot"]["rolling_from"] > clock.session_date().isoformat()
+
+
+def test_a_loss_stop_holds_autopilots_pair_entries_back_too(engine, monkeypatch):
+    ap = engine.autopilot
+    ap.enabled, ap.trade_types, ap.require_proven = True, ["INTRADAY", "PAIRS"], False
+    engine._refresh_account()
+    row = {"id": "P1", "signal": True, "live": True, "z": 2.4, "entry_z": 2.0, "side": "LONG"}
+    monkeypatch.setattr(engine.pairs, "watch", lambda frame, prices: [row])
+    entered = []
+    monkeypatch.setattr(engine, "enter_pair", lambda pid, operator="operator": entered.append(pid) or {"ok": True})
+    engine._autopilot_pairs({})
+    assert entered == ["P1"]                                                    # nothing stops it: the pair is entered
+    ap._roll_day()
+    ap._loss_stop_day, ap._loss_stop_reason = ap._day, "today's closed trades have lost 2,500"
+    engine._autopilot_pairs({})
+    assert entered == ["P1"]                                                    # stopped for the day: no pair entry
+    ap._loss_stop_day = ""
+    ap._rolling_stop_day = ap._day                                              # stopped until re-armed: none either
+    engine._autopilot_pairs({})
+    assert entered == ["P1"]
+    assert ap.rearm()["ok"]                                                     # re-armed today: from the next session
+    engine._autopilot_pairs({})
+    assert entered == ["P1"]
+
+
+def test_a_first_refusal_reaches_the_play_log_through_the_real_repository(engine):
+    engine.autopilot.configure(enabled=True, require_proven=True)               # nothing is proven: every play is refused
+    p = _play("T05")
+    engine.board.replace([p], None)
+    [held] = engine.board.plays.values()
+    engine.repo.record_play(held)                                               # a scan has logged it
+    engine._refresh_account()
+    assert engine.autopilot.consider(engine.board.plays) == []
+    note = engine.repo.get_play(held.id)["evidence"]["autopilot_first_refusal"]
+    assert note["gate"] in ("unproven", "trade_type_off") and note["session"] == clock.session_date().isoformat()
+    assert note["reason"] and engine.repo.get_play(held.id)["status"] == "PROPOSED"
 
 
 def test_a_trade_keeps_the_setups_skipped_as_losers_when_it_was_taken(engine, monkeypatch):

@@ -279,6 +279,24 @@ class ResearchOps:
         self.strategy_risk_pct(key)                            # sized now, or already
         return PRACTICE_LABEL if key in self._practice else None
 
+    def practice_position(self, key: str) -> Optional[float]:
+        """The share of the per-position cap a strategy's position may hold, for size_play: risk.practice_position_pct
+        of it while the strategy is at practice size (strategy_risk_pct - the replay hasn't proven it), None - the
+        usual cap - once it is proven, or with the setting at 100."""
+        self.strategy_risk_pct(key)                            # sized now, or already
+        share = float(getattr(self.settings.config.risk, "practice_position_pct", 100.0)) / 100.0
+        return share if key in self._practice and share < 1.0 else None
+
+    def practice_note(self) -> str:
+        """What practice size comes to, in a few words, for the status strip and the settings: the risk, and the
+        most one position may hold."""
+        risk = self.settings.config.risk
+        share = float(getattr(risk, "practice_position_pct", 100.0))
+        words = f"{PRACTICE_RISK * float(risk.max_risk_per_trade_pct):g}% of the account at risk a trade"
+        if share < 100.0:
+            words += f", {float(risk.max_position_pct_of_equity) * share / 100.0:g}% of it at most in one position"
+        return words
+
     def _entry_context(self, p: Play, operator: str, sizing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """What a play was taken on, kept in its evidence for the journal. ``sizing``: how the entry was sized
         (TradingEngine._sizing_record) - the risk, the size factor and which limit decided the share count."""
@@ -297,6 +315,12 @@ class ResearchOps:
                              "timeframes": list(self.filters.timeframes),
                              # the setups skipped as losers then, so a later review judges by these, not later replays
                              "replay_losers": [row["strategy"] for row in self.autopilot.replay_losers()],
+                             # the practice position cap in force (100 = off), and the loss stops
+                             "practice_position_pct": float(getattr(self.settings.config.risk,
+                                                                    "practice_position_pct", 100.0)),
+                             **{k: getattr(self.autopilot, k, None) for k in (
+                                 "max_daily_loss_pct", "daily_loss_counts_open", "rolling_loss_pct",
+                                 "rolling_loss_sessions", "max_per_strategy")},
                              **{k: getattr(self.autopilot, k) for k in (
                     "require_proven", "min_confidence", "min_swing_confidence", "min_reward_risk",
                     "min_confirmations", "confirm_on_new_candle", "model_mode", "max_auto_positions",
