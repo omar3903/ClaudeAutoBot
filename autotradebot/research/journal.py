@@ -213,12 +213,16 @@ def without_left_out(review: Mapping[str, Any], left_out: Iterable[str],
                   for key in sorted(set(live) - have)]
         out["strategies"] = table
     out["left_out"] = {"day": len(now), "window": in_window, "recounted": True}
-    n = len(now)
-    note = ((f"{n} of this session's closed trades {'is' if n == 1 else 'are'} marked as left out of statistics. "
-             if n else "The marks on the records left out of statistics have changed since this report was written. ")
-            + "The session's figures" + (" and each setup's real-trade record" if recount_table else "")
-            + " were counted again to match; the other sentences here stand as they were written.")
-    out["lessons"] = [note, *(review.get("lessons") or [])]
+    # the two sentences made from the closed trades are written again; the rest stand as they were written
+    old = review.get("day") or {}
+    first, gone = _closed_sentence(old), _left_out_sentence(old)
+    kept = [_closed_sentence(out["day"]) if line == first else line
+            for line in review.get("lessons") or [] if not (gone and line == gone)]
+    note = ((_left_out_sentence(out["day"]) + " " if now else "")
+            + "The marks on the records left out of statistics have changed since this report was written: the session's "
+            "figures" + (" and each setup's real-trade record" if recount_table else "")
+            + " were counted again to match, and the other sentences here stand as they were written.")
+    out["lessons"] = [note, *kept]
     return out
 
 
@@ -561,20 +565,28 @@ def _drift(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------- lessons
+def _closed_sentence(day: Mapping[str, Any]) -> str:
+    """The lessons' first sentence: the session's closed trades, in R."""
+    n = day.get("trades", 0)
+    if not n:
+        return "No trades closed this session."
+    return (f"{n} trade{'s' if n != 1 else ''} closed: {day['total_r']:+.2f}R in all, {day['expectancy_r']:+.2f}R "
+            f"a trade, {round(100 * day['win_rate'])}% winners.")
+
+
+def _left_out_sentence(day: Mapping[str, Any]) -> str:
+    """The lessons' sentence on the session's records left out of statistics - "" when there are none."""
+    left = day.get("left_out", 0)
+    if not left:
+        return ""
+    return (f"{left} closed trade{'s' if left != 1 else ''} of this session {'are' if left != 1 else 'is'} "
+            "marked as left out of statistics: listed below, and counted in none of these figures.")
+
+
 def lessons(day: Mapping[str, Any], mistakes: Sequence[Mapping[str, Any]], shadows: Mapping[str, Any],
             strategies: Sequence[Mapping[str, Any]], regime: Optional[Mapping[str, Any]], titles: Mapping[str, str],
             breakeven_at_r: float) -> List[str]:
-    out: List[str] = []
-    n = day.get("trades", 0)
-    if n:
-        out.append(f"{n} trade{'s' if n != 1 else ''} closed: {day['total_r']:+.2f}R in all, {day['expectancy_r']:+.2f}R "
-                   f"a trade, {round(100 * day['win_rate'])}% winners.")
-    else:
-        out.append("No trades closed this session.")
-    left = day.get("left_out", 0)
-    if left:
-        out.append(f"{left} closed trade{'s' if left != 1 else ''} of this session {'are' if left != 1 else 'is'} "
-                   "marked as left out of statistics: listed below, and counted in none of these figures.")
+    out: List[str] = [line for line in (_closed_sentence(day), _left_out_sentence(day)) if line]
     kinds: Dict[str, List[Mapping[str, Any]]] = {}
     for m in mistakes:
         kinds.setdefault(m["kind"], []).append(m)

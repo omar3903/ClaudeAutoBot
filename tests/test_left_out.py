@@ -140,7 +140,10 @@ def test_a_review_written_before_a_mark_reads_without_the_marked_record_and_with
     row = read["strategies"][0]
     assert (row["live_trades"], row["live_r"], row["replay_trades"], row["evidence_weight"]) == (3, -1.0, 40, 0.9)
     assert read["left_out"] == {"day": 1, "window": 1, "recounted": True}
-    assert "counted again" in read["lessons"][0] and read["lessons"][1:] == written["lessons"]
+    # the sentence made from the closed trades is written again; the others stand as they were written
+    assert "1 closed trade of this session is marked as left out" in read["lessons"][0] and "counted again" in read["lessons"][0]
+    assert read["lessons"][1].startswith("3 trades closed: -3.00R in all") and written["lessons"][0].startswith("4 trades closed")
+    assert read["lessons"][2:] == written["lessons"][1:]
     assert written["day"]["trades"] == 4 and "excluded" in written["trades"][0]       # the stored review is untouched
 
     # written with the mark, read after the mark was lifted: it counts again
@@ -148,6 +151,8 @@ def test_a_review_written_before_a_mark_reads_without_the_marked_record_and_with
     lifted = without_left_out(built, [], trades)
     assert (lifted["day"]["trades"], lifted["day"]["total_r"], lifted["day"]["left_out"]) == (4, -1.0, 0)
     assert lifted["strategies"][0]["live_trades"] == 4 and not any(t["excluded"] for t in lifted["trades"])
+    assert lifted["lessons"][1].startswith("4 trades closed: -1.00R in all")
+    assert sum("left out of statistics" in line for line in lifted["lessons"]) == 1     # only the note that they changed
 
 
 def test_a_mark_on_another_sessions_trade_recounts_only_the_setups_table():
