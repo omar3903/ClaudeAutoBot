@@ -1031,8 +1031,15 @@ checked against the play: once the price has run past the entry by more than
 `execution.max_chase_r` (0.25) of the distance to the stop, the reward:risk the
 play was judged on is gone and the entry is refused. Within that, a limit entry
 is priced off the quote so it fills now instead of waiting for the price to come
-back through the entry — which is the move failing — and is judged again at that
-price: it is re-sized there (the risk budget over the wider distance to the stop,
+back through the entry — which is the move failing. On live quotes the price
+that counts is the one the entry pays - **the ask for a buy, the bid for a
+short** - whenever the quote has both sides: the last trade can sit anywhere inside the spread, and a
+limit priced off it often rests there, fills in part and leaves the shares it
+bought waiting for their stop. So the run is measured at the ask (the bid), and
+the limit goes `limit_offset_bps` (5) beyond it, rounded to the cent away from
+it and never beyond the entry plus `max_chase_r` of the risk; a quote with one
+side missing, and any quote on delayed data, is priced off its last trade as
+before. The entry is judged again at that price: it is re-sized there (the risk budget over the wider distance to the stop,
 the per-position cap at the price paid), so the shares that go out can be fewer
 than the order card's - never more - and it is refused when that comes to nothing
 or when its reward:risk to the first target falls under the floor —
@@ -1143,7 +1150,11 @@ Two rules keep it safe:
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
 * **Never a stop without a position.** A stop is placed only while the account shows
-  the shares and the broker's orders could be read; a stop whose trade is no longer
+  the shares and the broker's orders could be read - the shares left once the orders
+  resting for the stock's other records are counted: with two records in one stock
+  and an account holding fewer shares than the two add up to, the stops together
+  never cover more than it holds (the record left without one is reported, and the
+  app's own exit manager still watches it); a stop whose trade is no longer
   open is cancelled; a stop an earlier run left is followed, never doubled. If it (or
   its target) filled while the app was off, what it filled is booked first, from
   IBKR's executions of that order and never more than the record holds beyond the

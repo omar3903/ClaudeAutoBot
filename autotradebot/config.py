@@ -236,7 +236,9 @@ class ExecutionCfg(_Model):
                                           # than this share of the distance to the stop - the reward:risk the play was
                                           # judged on is gone; within it a limit entry is priced off the live quote so
                                           # it fills now, re-sized at that price and refused when its reward:risk to
-                                          # the first target falls under the floor (0 = off)
+                                          # the first target falls under the floor (0 = off). On live quotes the
+                                          # price is the one the entry pays - the ask for a buy, the bid for a short
+                                          # - and its limit goes limit_offset_bps beyond that, never beyond this cap
     stream_lines: int = 80                # on proven real-time data, hold IBKR streams for this many stocks - the
                                           # positions and working entries first, then the best plays, then the watch
                                           # tier - and price them off a stream that ticked in the last 2 s instead of

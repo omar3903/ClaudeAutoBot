@@ -2105,7 +2105,8 @@ def test_an_entry_never_chases_the_price_past_the_play(engine, monkeypatch):
     monkeypatch.setattr(engine.md, "quote",
                         lambda s: Quote(symbol=s, bid=tape["px"] - 0.01, ask=tape["px"] + 0.01, last=tape["px"]))
     seen = {}
-    assert engine._chase_check(p, plan, seen) is None and plan["limit_price"] == 100.55   # 0.1R past: priced off the quote
+    # 0.1R past: priced off the quote - the ask (100.51), and 5 bps through it rounded up to the cent
+    assert engine._chase_check(p, plan, seen) is None and plan["limit_price"] == 100.57
     assert seen["mid"] == 100.5 and seen["live"] and abs(seen["spread_bps"] - 1.99) < 0.01  # kept for the shortfall
     wide = Quote(symbol="AAPL", bid=100.0, ask=100.8, last=100.4)             # a spread of 0.16R of the risk
     monkeypatch.setattr(engine.md, "quote", lambda s: wide)
@@ -2127,12 +2128,120 @@ def test_an_entry_never_chases_the_price_past_the_play(engine, monkeypatch):
                  timeframe=Timeframe.INTRADAY, entry=100.0, stop=105.0, targets=[90.0], suggested_qty=10)
     tape["px"] = 98.5                                                       # 0.3R below a short's entry
     assert "not chasing" in engine._chase_check(short, plan)
-    tape["px"] = 99.5
-    assert engine._chase_check(short, plan) is None and plan["limit_price"] == 99.45
+    tape["px"] = 99.5                                                       # a short crosses at the bid, 99.49
+    assert engine._chase_check(short, plan) is None and plan["limit_price"] == 99.44
+
+
+def _quoted(engine, monkeypatch, bid, ask, last):
+    """A live quote source that answers one quote."""
+    from types import SimpleNamespace
+
+    from autotradebot.core.models import Quote
+
+    engine.md.attach(SimpleNamespace(quotes_from_bars=False, name="fake"))
+    monkeypatch.setattr(engine.md, "quote", lambda s: Quote(symbol=s, bid=bid, ask=ask, last=last))
+
+
+def _limit_plan():
+    return {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
+
+
+def test_a_crossing_entry_is_priced_off_the_ask_not_the_last_trade(engine, monkeypatch):
+    engine._refresh_account()
+    p = _play("T07")                                                        # entry 100, stop 95: 1R is 5
+    p.suggested_qty = 10
+    # the last trade printed near the bid: a limit 5 bps over it (100.46) would rest inside the spread and wait
+    _quoted(engine, monkeypatch, bid=100.40, ask=100.60, last=100.41)
+    plan, seen = _limit_plan(), {}
+    assert engine._chase_check(p, plan, seen) is None
+    assert plan["limit_price"] == 100.66 and plan["limit_price"] >= 100.60    # through the ask: it fills now
+    assert seen["mid"] == 100.5                                             # the fill is still measured against the mid
+
+    # the last trade under the entry while the ask is over it: the play's own limit (100.05) would rest under the ask
+    _quoted(engine, monkeypatch, bid=99.98, ask=100.20, last=99.99)
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.26
+
+    # a pullback - the ask at or under the entry: the play's own limit already crosses, and stays
+    _quoted(engine, monkeypatch, bid=99.80, ask=99.90, last=99.85)
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.05
+
+
+def test_a_short_entry_is_priced_off_the_bid(engine, monkeypatch):
+    engine._refresh_account()
+    short = Play(symbol="T08", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                 timeframe=Timeframe.INTRADAY, entry=100.0, stop=105.0, targets=[90.0], suggested_qty=10)
+    # the last trade printed at the ask: a limit 5 bps under it (99.65) would rest above the bid
+    _quoted(engine, monkeypatch, bid=99.50, ask=99.70, last=99.70)
+    plan = {"executable": True, "order_type": "LIMIT", "limit_price": 99.95, "order_session": "REGULAR"}
+    assert engine._chase_check(short, plan) is None
+    assert plan["limit_price"] == 99.45 and plan["limit_price"] <= 99.50      # through the bid
+
+
+def test_the_chase_is_measured_where_the_entry_pays_and_the_limit_never_goes_beyond_it(engine, monkeypatch):
+    engine._refresh_account()
+    p = _play("T07")                                                        # entry 100, stop 95; the chase cap, 0.25R, is 101.25
+    p.suggested_qty, p.targets = 10, [115.0]                                # (a target far enough to be worth 101.25)
+    # the last trade is inside the cap, the ask is past it: crossing would pay 0.26R over the entry
+    _quoted(engine, monkeypatch, bid=100.95, ask=101.30, last=101.00)
+    plan = _limit_plan()
+    why = engine._chase_check(p, plan)
+    assert why == ("the ask (101.30) has run 0.26R past the entry 100.00 - not chasing (execution.max_chase_r 0.25)")
+    assert plan["limit_price"] == 100.05                                    # a refusal re-prices nothing
+    # the ask just inside the cap: 5 bps through it would be 101.30 - the limit stops at the cap, 101.25
+    _quoted(engine, monkeypatch, bid=101.20, ask=101.24, last=101.22)
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 101.25
+    short = Play(symbol="T08", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                 timeframe=Timeframe.INTRADAY, entry=100.0, stop=105.0, targets=[85.0], suggested_qty=10)
+    _quoted(engine, monkeypatch, bid=98.70, ask=99.00, last=98.95)          # a short: the bid is 0.26R under its entry
+    assert "the bid (98.70) has run 0.26R past the entry 100.00 - not chasing" in engine._chase_check(short, _limit_plan())
+    _quoted(engine, monkeypatch, bid=98.76, ask=98.80, last=98.78)          # just inside: 98.71 would pass the cap, 98.75
+    plan = _limit_plan()
+    assert engine._chase_check(short, plan) is None and plan["limit_price"] == 98.75
+
+
+def test_a_quote_with_one_side_missing_is_priced_off_its_last_trade_as_before(engine, monkeypatch):
+    engine._refresh_account()
+    p = _play("T07")
+    p.suggested_qty = 10
+    _quoted(engine, monkeypatch, bid=0.0, ask=0.0, last=100.5)              # no bid or ask on the quote
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.55
+    _quoted(engine, monkeypatch, bid=100.4, ask=0.0, last=102.0)            # ...and the run is the last trade's
+    assert "the price (102.00) has run 0.40R past the entry" in engine._chase_check(p, _limit_plan())
+
+
+def test_on_delayed_data_an_entry_is_priced_off_the_last_trade_as_before(engine, monkeypatch):
+    from types import SimpleNamespace
+
+    from autotradebot.core.models import Quote
+
+    engine._refresh_account()
+    p = _play("T07")
+    p.suggested_qty = 10
+    engine.md.attach(SimpleNamespace(quotes_from_bars=True, name="fake"))     # delayed: its bid and ask are as old
+    monkeypatch.setattr(engine.md, "quote", lambda s: Quote(symbol=s, bid=100.40, ask=101.60, last=100.50))
+    plan, seen = _limit_plan(), {}
+    assert engine._chase_check(p, plan, seen) is None and not seen["live"]
+    assert plan["limit_price"] == 100.55                                    # 5 bps over the last trade, not the ask
+
+
+def test_with_the_chase_check_off_nothing_is_re_priced(engine, monkeypatch):
+    engine._refresh_account()
+    p = _play("T07")
+    p.suggested_qty = 10
+    monkeypatch.setattr(engine.settings.config.execution, "max_chase_r", 0.0)
+    _quoted(engine, monkeypatch, bid=100.40, ask=100.60, last=100.41)
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.05   # no cap to price within
 
 
 def _live_tape(engine, monkeypatch, px):
-    """A live quote source whose price a test sets in ``tape["px"]``, a cent either side for the bid and ask."""
+    """A live quote source whose price a test sets in ``tape["px"]``, a cent either side for the bid and ask. A
+    re-priced limit comes off the side the entry crosses: a buy at 100.98 meets the ask at 100.99 and is limited
+    5 bps through it, rounded up to the cent - 101.05; a short at 99.01 meets the bid at 99.00 - 98.95."""
     from autotradebot.core.models import Quote
 
     engine.md.attach(SimpleNamespace(quotes_from_bars=False, name="fake"))
@@ -2172,7 +2281,7 @@ def test_a_re_priced_entry_is_sized_again_at_its_limit(engine, monkeypatch):
     engine.board.replace([p])
     assert engine.assess_play(p.id)["order_preview"]["qty"] == 120          # the 12% per-position cap at 100
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)                                  # 0.2R past the entry
+    _live_tape(engine, monkeypatch, 100.98)                                  # 0.2R past the entry
     assert engine._chase_check(p, plan) is None and plan["limit_price"] == 101.05
     # at 101.05 the stop is 6.05 away and the cap buys fewer shares: 118, risking 713.90 for 11,923.90
     assert (p.suggested_qty, p.dollar_risk, p.notional, p.risk_per_share) == (118, 713.9, 11923.9, 6.05)
@@ -2187,7 +2296,7 @@ def test_a_re_priced_entry_that_sizes_to_nothing_is_refused(engine, monkeypatch)
     engine.board.replace([p])
     assert engine.assess_play(p.id)["order_preview"]["qty"] == 1            # one share at 100
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)
+    _live_tape(engine, monkeypatch, 100.98)
     why = engine._chase_check(p, plan)
     assert "re-priced to 101.05, the position sizes to nothing" in why and "max position % of equity" in why
     assert p.suggested_qty == 1 and plan["limit_price"] == 100.05           # a refusal leaves the play and the plan
@@ -2201,7 +2310,7 @@ def test_a_re_priced_entry_is_held_to_the_reward_risk_floor_it_was_judged_by(eng
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)                                  # 101.05: (112 - 101.05) / 6.05 = 1.81
+    _live_tape(engine, monkeypatch, 100.98)                                  # 101.05: (112 - 101.05) / 6.05 = 1.81
     why = engine._chase_check(p, plan, operator="autopilot")
     assert why == ("re-priced to 101.05, the entry's reward:risk to the first target 112.00 is only 1.81 - below "
                    "Autopilot's minimum of 2 (autopilot.min_reward_risk)")
@@ -2228,7 +2337,7 @@ def test_an_approval_sends_the_size_re_priced_at_the_last_look_and_says_so(engin
         return {"ok": True, "status": "SUBMITTED"}
 
     monkeypatch.setattr(engine.executor, "execute_play", execute)
-    _live_tape(engine, monkeypatch, 101.0)
+    _live_tape(engine, monkeypatch, 100.98)
     out = engine.approve_play(p.id)
     assert out["ok"] and (out["qty"], out["est_risk"]) == (118, 713.9)
     assert sent == [("T07", 118, 101.05)]
@@ -2264,7 +2373,7 @@ def test_an_entry_keeps_how_it_was_sized_and_which_limit_decided_it(engine, monk
     assert sent["T07"]["sizing"] == sizing                                  # the trade's own record
     assert engine.repo.get_play(p.id)["evidence"]["at_entry"]["sizing"] == sizing
 
-    _live_tape(engine, monkeypatch, 101.0)                                  # re-priced to 101.05 and sized again there
+    _live_tape(engine, monkeypatch, 100.98)                                  # re-priced to 101.05 and sized again there
     assert engine.approve_play(repriced.id)["ok"]
     again = repriced.evidence["at_entry"]["sizing"]
     assert (again["qty"], again["est_risk"], again["repriced_to"], again["decided_by"]) == (118, 713.9, 101.05,
@@ -2291,7 +2400,7 @@ def test_a_re_priced_entry_never_sends_more_shares_than_the_preview_sized(engine
 
     monkeypatch.setattr(engine.executor, "execute_play", execute)
     assert assess(short.id)["order_preview"]["qty"] == 120                  # the 12% per-position cap at 100
-    _live_tape(engine, monkeypatch, 99.0)                                   # 0.2R in the short's favour: 98.95
+    _live_tape(engine, monkeypatch, 99.01)                                  # 0.2R in the short's favour: 98.95
     out = engine.approve_play(short.id)
     # at 98.95 the cap would buy 121; the preview's 120 go, each risking the 6.05 to the stop
     assert out["ok"] and (out["qty"], out["est_risk"]) == (120, 726.0)
@@ -2309,7 +2418,7 @@ def test_a_re_priced_autopilot_entry_is_held_to_the_engines_floor_when_its_own_i
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)                                  # 101.05: (110 - 101.05) / 6.05 = 1.48
+    _live_tape(engine, monkeypatch, 100.98)                                  # 101.05: (110 - 101.05) / 6.05 = 1.48
     assert engine._chase_check(p, plan, operator="autopilot") == (
         "re-priced to 101.05, the entry's reward:risk to the first target 110.00 is only 1.48 - below the minimum "
         "of 1.5 (risk.min_reward_risk)")                                    # the floor assess_play held it to too
@@ -2325,7 +2434,7 @@ def test_a_re_priced_entry_still_working_counts_its_risk_and_cost_at_its_limit(e
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)
+    _live_tape(engine, monkeypatch, 100.98)
     assert engine._chase_check(p, plan) is None and (p.suggested_qty, p.dollar_risk) == (118, 713.9)
     engine.executor._pending["o1"] = _Pending("o1", p, "entry", qty=p.suggested_qty)   # sent, and working
     working = engine.working_entries()[0]
@@ -2347,7 +2456,7 @@ def test_assessing_a_sent_play_again_leaves_the_size_it_went_out_at(engine, monk
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)
+    _live_tape(engine, monkeypatch, 100.98)
     assert engine._chase_check(p, plan) is None
     p.status = PlayStatus.SUBMITTED
     engine.executor._pending["o1"] = _Pending("o1", p, "entry", qty=p.suggested_qty)   # sent, and working
@@ -2379,7 +2488,7 @@ def test_open_trades_that_cant_be_read_size_nothing_rather_than_everything(engin
     assert p.suggested_qty == 0                                             # the board suggests nothing either
     p.suggested_qty = 120                                                   # as previewed before the reads failed
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 101.0)
+    _live_tape(engine, monkeypatch, 100.98)
     assert "can't be sized again: the open trades couldn't be read" in engine._chase_check(p, plan)
     assert p.suggested_qty == 120 and plan["limit_price"] == 100.05
 
@@ -2795,7 +2904,7 @@ def test_an_entry_is_priced_off_a_fresh_stream_else_a_snapshot_and_the_log_says_
     seen = {}
     with caplog.at_level(logging.INFO, logger="autotradebot.engine.engine"):
         assert engine._chase_check(p, plan, seen) is None
-    assert plan["limit_price"] == 100.55 and gateway.snapshots == 0         # priced off the stream: no round trip
+    assert plan["limit_price"] == 100.57 and gateway.snapshots == 0         # priced off the stream's ask: no round trip
     assert seen["quote_source"] == "stream" and seen["live"] and 500 <= seen["quote_age_ms"] < 2000
     assert "entry check for T01 on a stream quote" in caplog.text
 
@@ -2808,7 +2917,7 @@ def test_an_entry_is_priced_off_a_fresh_stream_else_a_snapshot_and_the_log_says_
                         lambda play, account, **kw: sent.update(kw) or {"ok": True, "status": "SUBMITTED"})
     gateway.tick("T01", 100.5)
     assert engine.approve_play(p.id)["ok"]
-    assert sent["plan"]["limit_price"] == 100.55 and sent["decision"]["quote_source"] == "stream"
+    assert sent["plan"]["limit_price"] == 100.57 and sent["decision"]["quote_source"] == "stream"
     assert gateway.snapshots == 0
 
     gateway.tick("T01", 100.5, age_s=2.5)                                   # quiet for over 2 s: never waited on

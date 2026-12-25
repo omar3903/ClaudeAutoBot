@@ -38,7 +38,9 @@ Resting orders bring two dangers, and the rules here exist for them:
   the exit manager sends an exit of its own.
 * **An order that outlives its position** would open a position the other way when it triggers.
   Orders are only placed while the broker shows the shares and its order list could be read for
-  certain; every pass cancels a tracked order whose trade record is no longer open; and a sweep
+  certain - the shares left once the orders resting for the stock's other records are counted, so
+  two records in one stock never rest stops for more shares than the account holds
+  (``_covered_for_others``); every pass cancels a tracked order whose trade record is no longer open; and a sweep
   cancels any ``stop:<trade id>`` / ``tgt:<trade id>`` order at the broker whose trade isn't open,
   or that duplicates another. Before placing, the broker's working orders are searched for orders
   an earlier run left - they are adopted, never doubled. One that filled while the app was off has
@@ -561,10 +563,15 @@ class ProtectiveStops:
         # shares other closing orders are selling this moment - the close of shares without a record, an exit of
         # another record or one sent by hand - are no cover: a stop beside them could sell the same shares twice
         selling = self._closing_quantity(symbol, exit_side, working) if held is not None else 0.0
-        if held is not None and ((held > 0) != long or abs(held) - selling < qty - 1e-9):
+        # ...nor are the shares the stock's other records' resting orders already cover: each record is checked
+        # against the whole account, so two records could otherwise rest stops for more shares than it holds
+        others = self._covered_for_others(tid, symbol, t["side"], exit_side, working) if held is not None else 0.0
+        if held is not None and ((held > 0) != long or abs(held) - selling - others < qty - 1e-9):
             # never rest an order the account can't cover - triggered, it would open a position the other way
             self._note_once(tid, f"{symbol}: no stop placed - the broker shows {held:,.0f} shares"
                                  + (f", {selling:,.0f} of them being sold by orders working there" if selling else "")
+                                 + (f", {others:,.0f} of them covered by the orders resting for the stock's other "
+                                    "record(s)" if others else "")
                                  + f", the record {qty:,.0f}")
             arriving = (held > 0) == long and abs(held) > 0            # a fill still landing in pieces: look again soon
             self._stop_retry[tid] = time.monotonic() + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
@@ -602,6 +609,60 @@ class ProtectiveStops:
         self.bus.publish("stop.placed", trade_id=tid, symbol=symbol, qty=qty, stop_price=price, order_id=res.order_id)
         if plan:
             self._place_target(tid, symbol, exit_side, min(plan[0], qty), plan[1], group)
+
+    def _covered_for_others(self, trade_id: str, symbol: str, side: str, exit_side: Side,
+                            working: Optional[List[OrderResult]] = None) -> float:
+        """Shares of ``symbol`` that the orders resting for the stock's *other* open records can still sell (or buy
+        back). A stop is placed, or grown, only for shares these leave: with two records in one stock and an
+        account holding fewer shares than the two add up to (some sold in the broker's own window, say), every
+        stop passed the check against the whole position, and both triggering would have left the account short.
+
+        Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
+        the target fills, so the stop is what the pair can still close. A target with no stop beside it counts
+        for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
+        earlier in this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders
+        of other records that this run doesn't follow - an earlier run's, not taken over yet. A record on the
+        other side of the stock is no claim on these shares; one whose side can't be read is counted, the
+        cautious way."""
+        stops: Dict[str, float] = {}
+        targets: Dict[str, float] = {}
+        for other, st in list(self._stops.items()):
+            if other != trade_id and st.symbol == symbol:
+                stops[other] = float(st.qty or 0.0)
+        for other, tg in list(self._targets.items()):
+            if other == trade_id or tg.symbol != symbol or other in stops:
+                continue
+            left = float(tg.qty or 0.0)
+            try:                                         # a target alone: what it has still to fill
+                left = max(0.0, left - float(self.broker.get_order(tg.order_id).filled_qty or 0.0))
+            except Exception:  # noqa: BLE001 - the broker can't say: all of it, the cautious way
+                pass
+            targets[other] = left
+        followed = {o.order_id for book in (self._stops, self._targets) for o in list(book.values())}
+        for o in working or []:
+            tag = o.tag or ""
+            is_stop = tag.startswith(TAG)
+            other = tag[len(TAG):] if is_stop else tag[len(TARGET_TAG):] if tag.startswith(TARGET_TAG) else ""
+            if (not other or other == trade_id or o.symbol != symbol or o.status in DONE_STATUSES
+                    or o.order_id in followed or other in self._stops
+                    or (o.side is not None and o.side is not exit_side)):
+                continue
+            left = max(0.0, float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
+            book = stops if is_stop else targets
+            book[other] = max(book.get(other, 0.0), left)
+        total = 0.0
+        for other in {*stops, *targets}:
+            shares = stops[other] if other in stops else targets[other]
+            if shares <= 0:
+                continue
+            try:
+                record = self.repo.get_trade(other)
+            except Exception:  # noqa: BLE001
+                record = None
+            if record and record.get("side") and record["side"] != side:
+                continue                                 # a record the other way: its orders close other shares
+            total += shares
+        return total
 
     def _follow_left(self, t: Dict[str, Any], working: List[OrderResult], qty: float, price: float,
                      target_alone: bool = False) -> str:
@@ -808,7 +869,8 @@ class ProtectiveStops:
 
         A stop is grown back past what the broker holds - one shrunk for a part exit that never went - only given
         the trade's ``side``, with no target resting (its group may have cut the stop further than the target's
-        fill read here shows) and while the account shows the shares: never an order the account can't cover."""
+        fill read here shows) and while the account shows the shares, less those the stock's other records'
+        resting orders already cover (_covered_for_others): never an order the account can't cover."""
         try:
             held = float(self.broker.get_order(st.order_id).submitted_qty or 0.0)
             tg = self._targets.get(st.trade_id)
@@ -820,8 +882,12 @@ class ProtectiveStops:
             st.qty = held
             if size > held + 1e-9:
                 account = self._held_quantity(st.symbol) if side and tg is None else None
-                if account is None or (account > 0) != (side == "LONG") or abs(account) < size - 1e-9:
+                if account is None or (account > 0) != (side == "LONG"):
                     size = held
+                else:
+                    exit_side = Side.SHORT if side == "LONG" else Side.LONG
+                    if abs(account) - self._covered_for_others(st.trade_id, st.symbol, side, exit_side) < size - 1e-9:
+                        size = held
         return size if size > 1e-9 else None
 
     def _drop_resting(self, trade_id: str, why: str = "its position closed") -> None:

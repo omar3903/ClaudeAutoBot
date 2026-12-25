@@ -133,7 +133,9 @@ valuation:
 
 execution:
   default_order_type: "LIMIT"          # LIMIT | MARKET | STOP_LIMIT  (regular hours)
-  limit_offset_bps: 5                  # cross the spread by this when marketable-limit
+  limit_offset_bps: 5                  # a limit entry goes this far through the price it crosses: the play's
+                                       # entry, or - once the ask (the bid for a short) has run past it - that
+                                       # ask or bid, never beyond max_chase_r (0.25) of the risk past the entry
   time_in_force: "DAY"
   bracket_orders: true                # attach stop + target as an OCO child (regular hours)
   stream_lines: 80                    # real-time streams for the positions, then the best plays, then the watch
