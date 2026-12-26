@@ -31,7 +31,7 @@ export function openQuitDialog(pv) {
   if (pv.unread) { toast("Couldn't read the open positions - try again", "bad"); return; }
   const n = pv.left || 0;
   const parked = (pv.parked || []).length
-    ? `<p class="muted">Not touched — held on another platform: ${pv.parked.map(t =>
+    ? `<p class="muted">Not touched — held on another platform or in another IBKR account: ${pv.parked.map(t =>
       `${escapeHtml(t.symbol)} (${VENUE_SHORT[t.venue] || escapeHtml(t.venue)})`).join(", ")}.</p>` : "";
   const entries = (pv.entries || []).length
     ? `<p>The entry order${pv.entries.length === 1 ? "" : "s"} still working (${pv.entries.map(escapeHtml).join(", ")})

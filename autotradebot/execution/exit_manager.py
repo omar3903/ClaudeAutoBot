@@ -178,11 +178,11 @@ class ExitManager:
             log.exception("exit manager: could not list open trades")
             return []
         self._forget_all_but({t["id"] for t in open_trades})
-        # only trades held on this venue - an exit can't be sent anywhere else -
-        # and not while one of their close orders is still working
+        # only trades held on this venue, in the account connected now - an exit can't be
+        # sent anywhere else - and not while one of their close orders is still working
         in_flight = self.executor.pending_exit_trade_ids()
         mine = [t for t in open_trades if t["id"] not in in_flight and not t.get("pair_id")   # the pair desk's
-                and not (self.venue and (t.get("broker") or self.venue) != self.venue)]
+                and not (self.venue and (t.get("broker") or self.venue) != self.venue) and not t.get("other_account")]
         if full:
             self.watched = frozenset(t["symbol"] for t in mine)
         else:

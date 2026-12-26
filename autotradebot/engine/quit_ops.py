@@ -32,25 +32,26 @@ class QuitOps:
             return None
 
     def _held_here(self, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """The ones of ``trades`` held on the venue orders go to now."""
-        return [t for t in trades if (t.get("broker") or "paper") == self._venue]
+        """The ones of ``trades`` held on the venue orders go to now, in the account connected there."""
+        return [t for t in trades if (t.get("broker") or "paper") == self._venue and not t.get("other_account")]
 
     def quit_preview(self) -> Dict[str, Any]:
         """What quitting now would do, for the dialog and for Ctrl+C. ``unread``: the open positions couldn't be read,
         so the lists here say nothing."""
         trades = self._trades_or_none()
-        keepable = self._keepable_ids(self._held_here(trades or []))
+        held = self._held_here(trades or [])
+        keepable, mine = self._keepable_ids(held), {t["id"] for t in held}
         brief = [{"id": t["id"], "symbol": t["symbol"], "side": t["side"], "quantity": t["quantity"],
                   "entry_price": t["entry_price"], "venue": t.get("broker") or "paper",
                   "timeframe": t.get("timeframe"), "keepable": t["id"] in keepable}
                  for t in trades or []]
-        here = [b for b in brief if b["venue"] == self._venue]
+        here = [b for b in brief if b["id"] in mine]
         return {
             "unread": trades is None,
             "keepable": [b for b in here if b["keepable"]],
             "mode": self.mode, "paper": self.mode == "paper",
             "venue": self._venue, "venue_label": venue_label(self._venue),
-            "positions": here, "left": len(here), "parked": [b for b in brief if b["venue"] != self._venue],
+            "positions": here, "left": len(here), "parked": [b for b in brief if b["id"] not in mine],
             "entries": sorted({w["symbol"] for w in self.working_entries()}),
             "resets_simulator": self._venue == "paper",
             "reset_cash": self.settings.config.account.paper_start_cash,

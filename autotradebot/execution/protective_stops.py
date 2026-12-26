@@ -412,6 +412,9 @@ class ProtectiveStops:
         trades = [t for t in self.repo.open_trades()
                   if (t.get("broker") or "paper") == self.venue and not t.get("pair_id")]
         open_ids = {t["id"] for t in trades}
+        # one opened in another account than the one connected now rests nothing here - and keeps what rests there:
+        # IBKR lists the orders of every account of the login, so its stop stays among the open trades' (open_ids)
+        trades = [t for t in trades if not t.get("other_account")]
         for book in (self._stops, self._targets):
             for tid in [k for k in book if k not in open_ids]:
                 # the record closed some other way (by hand in TWS, by the position check): nothing may outlive it

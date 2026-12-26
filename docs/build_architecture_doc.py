@@ -641,8 +641,8 @@ def fig_states() -> str:
                     "target; flatten day trades 10 min before the close;", 8)
     s.text(60, 304, "close swings after 10 days; once +1.3R move the stop to lock +0.3R; past +2R trail the stop at "
                     "half the gain. The stop never crosses the current price.", 8)
-    s.text(60, 318, "A record whose position disappears at the broker is settled from the broker's own fills "
-                    "(_settle_gone / _exit_fill), never deleted on a stale answer.", 8)
+    s.text(60, 318, "A record whose position disappears at the broker is settled from its fills there, else on a noted "
+                    "estimate (_settle_gone), never deleted on a stale answer.", 8)
     s.text(60, 332, "Positions with no record show as 'untracked' on the blotter and can be closed by hand.", 8)
     s.text(560, 320, "", 1)
     return s.render("Figure 5 - State machines: a play's status and a trade's life under the exit manager.")

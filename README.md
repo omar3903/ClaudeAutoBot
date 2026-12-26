@@ -74,7 +74,8 @@ more books of setups, **Grimes, *The Art and Science of Technical Analysis*** an
   stands, kept live while it's open; a crosshair reads the price under the
   mouse, and a drag across candles measures the move as this position's gain or
   loss. An open-trade record whose position no longer exists at the broker is
-  deleted automatically.
+  closed automatically at what its shares went for (or an estimate, which it says),
+  and deleted only when nothing shows it was ever a position there.
 - **Trading capital** — tell the bot to use only part of the account.
 - **A report on every session** — after the close: the market's biggest movers,
   why each one moved (earnings, filings, analyst actions, news, its sector) and
@@ -292,6 +293,17 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   refused while positions are open on the current venue — so an exit can never
   be sent to an account that doesn't hold the shares — or while an entry order
   still works there, which nothing would follow any more (wait for it, or cancel it).
+  Saving another `IBKR_ACCOUNT_ID`, host or port for the IBKR account orders go to
+  is refused the same way.
+- An IBKR trade also keeps **which account it was opened in** (the whole id stays
+  in the database on this computer; everywhere else only its last four characters
+  show). When another account turns out to be connected all the same - the Gateway
+  logged in to another paper user, then **Reconnect** or a restart - that says
+  nothing about the first one's positions, so nothing is booked, sold or deleted
+  for them and a quit doesn't wait for them: a banner names them and both accounts
+  until the first is connected again. A record from before the account was kept
+  gets it as soon as the connected account is seen to hold its shares; until then
+  it is taken for that account's, unless other open records are another account's.
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the
@@ -798,14 +810,25 @@ filled as the app stopped is `quit`, not a close outside the app). Fills the
 record has booked already — a part taken off earlier, known by its order id —
 are skipped, and only those
 fills' fees come off. Shares no fill accounts for are priced as the fills found
-were, and the record's notes say they are an estimate. When the broker reports no
-such fill (IBKR keeps only the current session's) the record is **deleted**
-instead, as after **Reset paper** — but only once the broker has answered: when
-its fills can't be read (the connection dropped, no answer in time) the record is
-kept and looked at again on a later check, never deleted for a fill the app
-couldn't see. A record with a part already booked off (an exit capped at the
-shares held, a target's part) is never deleted: it keeps that part, and the rest
-is closed at the price of its last exit booked, noted as an estimate. The check
+were, and the record's notes say they are an estimate.
+
+IBKR lists only the current day's fills, so a stop that filled on a day the app
+was off shows none. Such a record — entered on an earlier day, with an order the
+broker is known to have taken — is **closed on an estimate**, which its notes say,
+and counts in the results like any other trade: at the price its stop rested at
+once that order is no longer working at IBKR, or its target's when the candles
+since show the target was reached first; the exit time is the candle's that
+reached it. When neither can have closed it (sold by hand in TWS, say), it is
+closed at the price of its last exit booked — a part taken off earlier — or, with
+none, of its entry. An estimate leaves out the exit's fee, and what a gap through
+the stop cost.
+
+A record is **deleted** only where that can't have happened: one entered today
+whose fills show no exit, one with no sign that the broker ever had an order of
+it, and the simulator's, as after **Reset paper** — and never with a part already
+booked off. And only once the broker has answered: when its fills or orders can't
+be read (the connection dropped, no answer in time) the record is kept and looked
+at again on a later check, never settled for a fill the app couldn't see. The check
 decides and books under the order sync's lock, and leaves to the sync a trade
 whose exit is still working or whose stop or target fill it is about to book; a
 booking the database refuses is said on the dashboard and tried again on the next
