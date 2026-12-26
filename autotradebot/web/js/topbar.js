@@ -267,7 +267,7 @@ async function openCapital() {
         ${option("margin", "Whole account, with margin", "new positions may use the buying power IBKR allows.")}
         ${option("cash", "Cash only", "longs and shorts together never hold more than the account is worth: nothing is borrowed.")}
         ${option("amount", "A set amount", `only this much of the account's money, no margin:
-          <input type="number" id="cap-amt" min="1" max="${c.account_value}" step="1000" value="${Math.round(c.limit || c.account_value)}"> ${escapeHtml(ccy)}`)}
+          <input type="number" id="cap-amt" min="1" max="${c.account_value}" step="1000" value="${Math.floor(c.limit || c.account_value)}"> ${escapeHtml(ccy)}`)}
       </div>
       <p class="muted">Risk per trade and position-size limits are always measured against the account's value (or the set
         amount), never against margin: margin only lets more positions be open at once. Autopilot fills up to its

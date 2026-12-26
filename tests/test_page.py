@@ -147,3 +147,26 @@ def test_the_headers_unrealized_leaves_out_a_position_with_no_price_and_says_so(
     text, title = out["none"]
     assert text == "–" and title.endswith("2 of them have no price right now and aren't counted")
     assert out["all"][0] == "$10" and "no price" not in out["all"][1]
+
+
+# ---- trading capital ---------------------------------------------------------------------------- #
+def test_the_amount_the_capital_dialog_suggests_can_be_saved(page):
+    """The box is filled in with the account's value in whole dollars: rounded up, it was more than the account holds."""
+    out = page("""
+        const { initTopbar } = await load("topbar.js");
+        initTopbar();
+        const suggested = [];
+        for (const account_value of [1234567.89, 1234567.12]) {
+          answers["/api/capital"] = { ok: true, capital: { account_value, buying_power: 4e6, currency: "CAD", limit: null,
+            mode: "margin", effective: account_value, available: account_value, venue_label: "the account" } };
+          await el("#btn-capital").onclick();
+          const box = el("#modal-body").innerHTML.match(/id="cap-amt"[^>]*value="([^"]+)"/)[1];
+          el("input[name=cap-mode]:checked").value = "amount";
+          el("#cap-amt").value = box;
+          suggested.push(box);
+          await el("#modal-ok").onclick(); await settle();
+        }
+        return { suggested, sent: posted.filter(([url]) => url === "/api/capital").map(([, body]) => body.amount), toasts };
+    """)
+    assert out["suggested"] == ["1234567", "1234567"]
+    assert out["sent"] == [1234567, 1234567] and not any("more than the account" in t for t in out["toasts"])
