@@ -698,6 +698,59 @@ def test_pairs_are_held_to_the_swing_share_only_while_the_split_is_on(engine, po
     assert not out["ok"] and "share of it" in out["reason"] and len(sent) == 2
 
 
+def test_a_pair_follows_the_size_factor_the_open_risk_ceiling_and_practice_size(engine, port, monkeypatch):
+    _connect(engine, port)
+    risk, sent = engine.settings.config.risk, []
+    monkeypatch.setattr(engine.pairs, "model", lambda pid: SimpleNamespace(first="AAA", second="BBB"))
+    monkeypatch.setattr(engine.pairs, "enter", lambda pid, **k: sent.append(k) or {"ok": True})
+    monkeypatch.setattr(engine, "_quotes", lambda symbols: {s: 100.0 for s in symbols})
+    monkeypatch.setattr(engine, "open_risk_usd", lambda: at_work)
+    monkeypatch.setattr(engine.autopilot, "proof_missing", lambda key: missing)
+    at_work, missing = 0.0, None
+    engine._refresh_account()
+    equity = engine._account.equity
+
+    def entered():
+        out = engine.enter_pair("AAA/BBB")
+        return (sent[-1]["risk_dollars"], sent[-1]["max_leg_value"]) if out["ok"] else out["reason"]
+
+    usual, leg = entered()                                                       # proven, nothing at work yet
+    assert usual == pytest.approx(equity * risk.max_risk_per_trade_pct / 100.0)
+    assert leg == pytest.approx(equity * risk.max_position_pct_of_equity / 100.0)
+    engine.set_size_factor(2)
+    assert entered() == pytest.approx((2 * usual, leg))                          # the factor scales the risk, not the cap
+    at_work = equity * risk.max_open_risk_pct / 100.0 - 0.5 * usual
+    assert entered() == pytest.approx((0.5 * usual, leg))                        # only what the ceiling leaves
+    refused = len(sent)
+    at_work = equity * risk.max_open_risk_pct / 100.0
+    assert "the open-risk ceiling allows" in entered()
+    at_work = None
+    assert "couldn't be read" in entered()
+    at_work = 0.0
+    engine.set_size_factor(0)
+    assert "position size factor is 0" in entered() and len(sent) == refused     # no order goes out for any of the three
+
+    engine.set_size_factor(1)
+    engine._risk_pct_for, missing = None, "no replay yet"                        # unproven: practice size, on both counts
+    assert entered() == pytest.approx((0.25 * usual, leg * risk.practice_position_pct / 100.0))
+
+
+def test_autopilot_enters_no_pair_while_the_size_factor_is_0(engine, monkeypatch):
+    ap = engine.autopilot
+    ap.enabled, ap.trade_types, ap.require_proven = True, ["PAIRS"], False
+    engine._refresh_account()
+    monkeypatch.setattr(engine.pairs, "watch", lambda frame, prices: [{"id": "P1", "signal": True, "live": True, "z": 2.4,
+                                                                       "entry_z": 2.0, "side": "LONG"}])
+    entered = []
+    monkeypatch.setattr(engine, "enter_pair", lambda pid, operator="operator": entered.append(pid) or {"ok": True})
+    engine.set_size_factor(0)
+    engine._autopilot_pairs({})
+    assert entered == []
+    engine.set_size_factor(1)
+    engine._autopilot_pairs({})
+    assert entered == ["P1"]
+
+
 def test_every_change_made_while_it_runs_reaches_autopilot_at_once(engine, port, monkeypatch):
     _connect(engine, port)
     heard = []

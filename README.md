@@ -1887,9 +1887,11 @@ exits are decided in the last 30 minutes of the session, the way the replay read
 a pair that has lost twice its planned risk is closed at once, any time of day.
 
 **Size** - the first stock's dollars are the risk per trade (half-Kelly when the pairs' record
-calls for less) over the z distance to the stop times the spread's standard deviation; the
-second leg is the hedge ratio times that. Each leg stays within `max_position_pct_of_equity`,
-both together within the buying power and the trading capital.
+calls for less, practice size until it is proven, times the Position Size factor - 0 enters none)
+over the z distance to the stop times the spread's standard deviation; the second leg is the hedge
+ratio times that. The risk is never more than the open-risk ceiling leaves. Each leg stays within
+`max_position_pct_of_equity` (`risk.practice_position_pct` of it at practice size), both together
+within the buying power and the trading capital.
 
 **Safety** - both legs are market orders in the regular session. If the second can't be sent,
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
