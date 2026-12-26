@@ -3080,9 +3080,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     f">= {st['min_confidence']:.2f} confidence. Exits stay automatic.")
         elif want_on is False:
             note = "Autopilot OFF - back to click-to-enter. Open trades keep their automatic exits."
-        if st.get("limit_notes"):
-            # a limit asked for outside its range: said, with what it was set to instead
-            note = (note + " " if note else "") + " ".join(st["limit_notes"])
+        said = [n for n in st["limit_notes"] if n not in st["start_notes"]]
+        if said:
+            # a limit asked for outside its range: said, with what it was set to instead (not again what the saved
+            # ones were brought to at the start - the dashboard keeps those until they are saved)
+            note = (note + " " if note else "") + " ".join(said)
         return {"ok": True, "autopilot": st, "note": note}
 
     def rearm_autopilot(self) -> Dict[str, Any]:

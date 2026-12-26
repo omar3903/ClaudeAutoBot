@@ -2167,6 +2167,28 @@ def test_saved_limits_past_their_ceilings_are_brought_down_at_the_start_and_said
     assert sum("autopilot: The saved" in r.message or "autopilot: The daily" in r.message for r in caplog.records) == 3
 
 
+def test_the_note_that_saved_limits_were_lowered_stays_until_those_limits_are_saved_again():
+    ap = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    ap.load_runtime({"max_auto_positions": 40, "max_auto_trades_per_day": 40})
+    st = ap.configure(enabled=False)                       # a save that names no limit takes nothing back
+    assert len(st["limit_notes"]) == 2 and st["limit_notes"] == st["start_notes"]
+    assert "The saved open positions of 40 is outside 0-10 - set to 10" in st["limit_notes"][0]
+
+    again = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)    # that save wrote 10 and 20
+    again.load_runtime(ap.to_runtime())
+    assert (again.max_auto_positions, again.max_auto_trades_per_day) == (10, 20)
+    assert again.status()["start_notes"] == st["start_notes"]
+
+    st = again.configure(max_auto_positions=8)             # set by the owner now: settled
+    assert [n for n in st["start_notes"] if "open positions" in n] == [] and len(st["limit_notes"]) == 1
+    st = again.configure(max_auto_positions=30, max_auto_trades_per_day=15)
+    assert st["start_notes"] == [] and len(st["limit_notes"]) == 1            # this save's own note
+    assert again.configure(enabled=True)["limit_notes"] == []
+    last = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    last.load_runtime({**again.to_runtime(), "limit_notes": ["not", "a", "record"]})
+    assert last.status()["limit_notes"] == []
+
+
 # --------------------------------------------------------------------------- #
 #  every play keeps the first refusal it met in the session
 # --------------------------------------------------------------------------- #

@@ -212,8 +212,11 @@ class AutoPilot:
         #: what that reading couldn't measure as it should, in words (engine.open_losses_note), and the last one logged
         self._open_loss_note: str = ""
         self._open_loss_said: str = ""
-        #: what the limits were brought to at the last load or save, and why - for the dashboard (status)
+        #: what the last save's limits were brought to, and why - for its answer (engine.set_autopilot) and the
+        #: dashboard (status) - and what saved limits were brought to at the start, by limit: those numbers were the
+        #: owner's own, so each stays, through restarts too, until the owner saves that limit again
         self._limit_notes: List[str] = []
+        self._start_notes: Dict[str, str] = {}
         #: the first refusal of each play this session (gate key, reason, how the play stood), waiting to be saved
         #: on its play row, and the plays whose first refusal is saved or noted already (_note_first)
         self._first_pending: Dict[str, Dict[str, Any]] = {}
@@ -252,6 +255,7 @@ class AutoPilot:
             "daily_loss_counts_open": self.daily_loss_counts_open,
             "rolling_loss_pct": self.rolling_loss_pct,
             "rolling_loss_sessions": self.rolling_loss_sessions,
+            "limit_notes": dict(self._start_notes),
             "rolling_stop_day": self._rolling_stop_day,
             "rolling_stop_reason": self._rolling_stop_reason,
             "rolling_from": self._rolling_from,
@@ -305,9 +309,12 @@ class AutoPilot:
         self.min_confirmations = max(1, min(10, self.min_confirmations))
         self.min_minutes_to_close = max(0, min(120, self.min_minutes_to_close))
         # the limits, held to their ranges: a saved value past its ceiling is brought to it, and said - in the log
-        # here, and on the dashboard (status: limit_notes) - rather than trusted because a file holds it
-        self._limit_notes = self._set_limits(d, saved=True)
-        for note in self._limit_notes:
+        # here, and on the dashboard (status: limit_notes) - rather than trusted because a file holds it. The next
+        # save of anything writes the lowered value, so what an earlier start said comes back from the file with it
+        said, lowered = d.get("limit_notes"), self._set_limits(d, saved=True)
+        said = {k: str(v) for k, v in said.items() if k in LIMIT_NAMES} if isinstance(said, dict) else {}
+        self._start_notes = {**said, **lowered}
+        for note in lowered.values():
             log.warning("autopilot: %s", note)
         if "daily_loss_counts_open" in d:
             self.daily_loss_counts_open = bool(d["daily_loss_counts_open"])
@@ -375,7 +382,8 @@ class AutoPilot:
         if isinstance(kw.get("min_reward_risk"), (int, float)):
             self.min_reward_risk = max(1.0, float(kw["min_reward_risk"]))
         # the limits, held to their ranges - the ceilings are config.yaml's, never the dashboard's (_set_limits)
-        self._limit_notes = self._set_limits(kw)
+        self._limit_notes = list(self._set_limits(kw).values())
+        self._start_notes = {k: v for k, v in self._start_notes.items() if kw.get(k) is None}   # not saved again yet
         if "daily_loss_counts_open" in kw:
             self.daily_loss_counts_open = bool(kw["daily_loss_counts_open"])
         if "cooldown_after_loss" in kw:
@@ -433,12 +441,12 @@ class AutoPilot:
             out[name] = {"min": 0.05 if most > 0 else 0.0, "max": most or LOSS_PCT_MAX}
         return out
 
-    def _set_limits(self, given: Dict[str, Any], saved: bool = False) -> List[str]:
+    def _set_limits(self, given: Dict[str, Any], saved: bool = False) -> Dict[str, str]:
         """Take the limits named in ``given`` (a save from the dashboard, or - ``saved`` - the runtime file), each
-        held to its range. Returns what was changed on the way and why, in plain words: a value that isn't a number
-        is left out, one out of range is brought to the nearest the range allows - for a loss stop asked to be off
-        (0) under a ceiling, the ceiling: the loosest it may be."""
-        notes: List[str] = []
+        held to its range. Returns what was changed on the way and why, in plain words by limit: a value that isn't a
+        number is left out, one out of range is brought to the nearest the range allows - for a loss stop asked to be
+        off (0) under a ceiling, the ceiling: the loosest it may be."""
+        notes: Dict[str, str] = {}
         where = "config.yaml (autopilot.ceilings.{})"
         whose = "The saved" if saved else "The"
         for name, least in WHOLE_LIMITS.items():
@@ -446,34 +454,34 @@ class AutoPilot:
                 continue
             value, most = _whole(given[name]), int(self._ceiling(name))
             if value is None:
-                notes.append(f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a whole number - "
-                             f"it stays {getattr(self, name)}")
+                notes[name] = (f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a whole number - "
+                               f"it stays {getattr(self, name)}")
                 continue
             kept = max(least, min(most, value))
             if kept != value:
-                notes.append(f"{whose} {LIMIT_NAMES[name]} of {value} is outside {least}-{most} - set to {kept}. "
-                             f"The most comes from {where.format(name)}, not from the dashboard")
+                notes[name] = (f"{whose} {LIMIT_NAMES[name]} of {value} is outside {least}-{most} - set to {kept}. "
+                               f"The most comes from {where.format(name)}, not from the dashboard")
             setattr(self, name, kept)
         for name in LOSS_LIMITS:
             if name not in given or given[name] is None:
                 continue
             value, most = _number(given[name]), self._ceiling(name)
             if value is None:
-                notes.append(f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a number - "
-                             f"it stays {getattr(self, name):g}%")
+                notes[name] = (f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a number - "
+                               f"it stays {getattr(self, name):g}%")
                 continue
             if most <= 0:                       # no ceiling: as wide as LOSS_PCT_MAX, and 0 switches it off
                 kept = max(0.0, min(LOSS_PCT_MAX, value))
             elif value <= 0:
                 kept = most
-                notes.append(f"{LIMIT_NAMES[name][0].upper() + LIMIT_NAMES[name][1:]} can't be switched off from "
-                             f"the dashboard - set to {most:g}% of equity, the widest {where.format(name)} allows "
-                             "(0 there lifts the ceiling)")
+                notes[name] = (f"{LIMIT_NAMES[name][0].upper() + LIMIT_NAMES[name][1:]} can't be switched off from "
+                               f"the dashboard - set to {most:g}% of equity, the widest {where.format(name)} allows "
+                               "(0 there lifts the ceiling)")
             else:
                 kept = max(0.05, min(most, value))
                 if kept != value:
-                    notes.append(f"{whose} {LIMIT_NAMES[name]} of {value:g}% is outside 0.05-{most:g}% - set to "
-                                 f"{kept:g}%. The most comes from {where.format(name)}, not from the dashboard")
+                    notes[name] = (f"{whose} {LIMIT_NAMES[name]} of {value:g}% is outside 0.05-{most:g}% - set to "
+                                   f"{kept:g}%. The most comes from {where.format(name)}, not from the dashboard")
             setattr(self, name, kept)
         return notes
 
@@ -696,7 +704,8 @@ class AutoPilot:
             "rolling_from": self._rolling_from,
             "rearm_wait": self._rearm_wait(),
             "limit_ranges": self.limit_ranges(),
-            "limit_notes": list(self._limit_notes),
+            "limit_notes": [*self._start_notes.values(), *self._limit_notes],
+            "start_notes": list(self._start_notes.values()),
             "practice_note": self._practice_note(),
             "max_giveback_pct": round(self.max_giveback_pct, 1),
             "realized_today": round(self._realized_today(), 2),

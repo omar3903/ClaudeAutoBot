@@ -51,6 +51,17 @@ export function renderAutopilot() {
   $("#autopilot-ctl").classList.toggle("live-warn", enabled && !eff);
   renderStrip();
   renderLossBanner();
+  sayLoweredLimits(ap.start_notes || []);
+}
+
+/* Saved limits past their ceilings are brought down when the app starts. Those were the owner's own numbers, so
+   it is said once when the page opens as well as in the settings, until they are saved there again. */
+let loweredSaid = false;
+
+function sayLoweredLimits(notes) {
+  if (loweredSaid || !notes.length) return;
+  loweredSaid = true;
+  toast(`🤖 Autopilot started with changed limits: ${notes.join(". ")}. Save its settings to keep them and clear this note.`, "warn", 20000);
 }
 
 /* Stopped for the day by the daily loss limit or the give-back rule (autopilot.daily_loss): a red banner that

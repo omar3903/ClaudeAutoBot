@@ -1040,6 +1040,11 @@ def test_autopilots_limits_are_range_checked_through_the_engine_and_the_api(engi
     saved = engine.runtime.read()["autopilot"]                                  # what is saved is what is in force
     assert saved["max_auto_positions"] == most and saved["max_daily_loss_pct"] == st["max_daily_loss_pct"]
 
+    # limits brought down at the start stay on the dashboard, and aren't repeated as the answer to every other save
+    engine.autopilot.load_runtime({"max_auto_positions": 4000})
+    out = client.post("/api/autopilot", json={"enabled": False}).json()
+    assert "4000" not in out["note"] and any("4000" in n for n in out["autopilot"]["limit_notes"])
+
     out = client.post("/api/autopilot/rearm").json()                            # nothing stopped: nothing to re-arm
     assert not out["ok"] and "nothing to re-arm" in out["reason"]
     engine.autopilot.enabled = True
