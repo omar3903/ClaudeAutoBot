@@ -6,7 +6,9 @@ stock, the moment the information was public, a side and a tag - and treats ever
 * **entry** at the open of the first session that opens after the information was public. Never
   the session it came out in: a time that is hours off can then put an event on the wrong day,
   but it cannot let a test trade on something before the market knew it;
-* **exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st;
+* **exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
+  that is halted over an exit is left at its next close, and one that never trades again at its
+  last: what happens after the entry can't take a trade out of the count;
 * **the market taken out**: SPY's move over the same sessions is subtracted, so a long in a rising
   market earns nothing for being long (Aronson, *Evidence-Based Technical Analysis*, ch. 1);
 * **costs**: half a spread and the broker's commission, each way (Carver, *Systematic Trading*,
@@ -26,6 +28,7 @@ for made-up data and for recounting a result by another route.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import datetime as dt
 from dataclasses import dataclass
@@ -120,6 +123,15 @@ def _good(price: float) -> bool:
     return bool(np.isfinite(price) and price > 0)
 
 
+def _way_out(closing: Sequence[dt.date], due: dt.date) -> Tuple[dt.date, str]:
+    """The session a trade is left on that is ``due`` out on a certain one, from the days its stock has a close:
+    that session, or the next with a close, or the last one when there is none after it."""
+    at = bisect.bisect_left(closing, due)
+    if at == len(closing):
+        return closing[-1], "ended early"
+    return closing[at], "" if closing[at] == due else "left late"
+
+
 def round_trip_cost(entry_price: float, settings: Settings) -> float:
     """What getting in and out costs, as a fraction of the position: half a spread each way and the
     commission on the shares ``position_usd`` buys at ``entry_price``, charged twice."""
@@ -131,18 +143,23 @@ def round_trip_cost(entry_price: float, settings: Settings) -> float:
 
 
 def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: pd.DataFrame,
-             settings: Settings = Settings()) -> Tuple[pd.DataFrame, Dict[str, int]]:
+             settings: Settings = Settings()) -> Tuple[pd.DataFrame, Dict[str, Dict[str, int]]]:
     """What each event made. ``events``: ``symbol``, ``known_at`` (a time with its zone), ``side``
     (1 / -1 or "long" / "short"), ``tag``; any other column is carried through. ``candles``: daily
-    candles by symbol; ``market``: SPY's. Returns one row per event that could be traded, and a
-    count of those that could not, by reason. Per exit ``h``:
+    candles by symbol; ``market``: SPY's. Returns one row per event that could be entered, and a
+    count of those that could not, by tag and reason. Per exit ``h``:
 
     * ``raw_h``    the move from the entry open to that close, in the trade's direction;
     * ``market_h`` SPY's move over the same sessions, in the trade's direction;
     * ``net_h``    ``raw_h`` less costs;
     * ``edge_h``   ``raw_h`` less the market, less costs - the figure tests are judged on.
 
-    An event is traded at every exit or left out: all the exits then describe the same trades."""
+    An event that was entered has every exit, so all of them describe the same trades. When its
+    stock has no close on the session an exit is due, it is left at the next close there is, or at
+    the last one if it never trades again; ``exit_moved`` then says "left late" or "ended early".
+    To leave such a trade out would let what happened after the entry decide what is counted -
+    takeovers, halts and collapses - and those follow news. (Candles that were not brought up to
+    date look the same, so a result counts its moved exits by tag.)"""
     missing = [c for c in COLUMNS if c not in events.columns]
     if missing:
         raise ValueError(f"the events need these columns: {missing}")
@@ -162,12 +179,13 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     opens_ns = np.array([pd.Timestamp(dt.datetime.combine(d, clock.OPEN), tz=NY).value for d in days], dtype="int64")
     market_at, market_open, market_close = _prices(market)
     extra = [c for c in events.columns if c not in COLUMNS]
-    dropped: Dict[str, int] = {}
-    books: Dict[str, Tuple[Dict[dt.date, int], np.ndarray, np.ndarray]] = {}
+    dropped: Dict[str, Dict[str, int]] = {}
+    books: Dict[str, Tuple[Dict[dt.date, int], np.ndarray, np.ndarray, List[dt.date]]] = {}
     rows: List[Dict[str, Any]] = []
 
     def drop(reason: str) -> None:
-        dropped[reason] = dropped.get(reason, 0) + 1
+        reasons = dropped.setdefault(str(record["tag"]), {})
+        reasons[reason] = reasons.get(reason, 0) + 1
 
     first_open = np.searchsorted(opens_ns, known_ns, side="right")       # the first open strictly after
     for n, record in enumerate(events.to_dict("records")):
@@ -181,23 +199,26 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
         symbol = record["symbol"]
         if symbol not in books:
             frame = candles.get(symbol)
-            books[symbol] = _prices(frame) if frame is not None and len(frame) else ({}, np.array([]), np.array([]))
-        at, opens, closes = books[symbol]
+            at, opens, closes = _prices(frame) if frame is not None and len(frame) else ({}, np.array([]), np.array([]))
+            books[symbol] = at, opens, closes, sorted(
+                d for d, i in at.items() if _good(closes[i]) and d in market_at and _good(market_close[market_at[d]]))
+        at, opens, closes, closing = books[symbol]
         entry_day = days[start]
         if entry_day not in at or not _good(opens[at[entry_day]]) or not _good(market_open[market_at[entry_day]]):
             drop("no candle on the entry session")
             continue
-        exit_days = [days[start + h - 1] for h in horizons]
-        if any(d not in at or not _good(closes[at[d]]) or not _good(market_close[market_at[d]]) for d in exit_days):
-            drop("no candle on an exit session")
+        if not closing or closing[-1] < entry_day:
+            drop("no close after the entry")
             continue
+        ways_out = [_way_out(closing, days[start + h - 1]) for h in horizons]
         side = SIDES[record["side"]]
         entry, market_entry = opens[at[entry_day]], market_open[market_at[entry_day]]
         cost = round_trip_cost(entry, settings)
         row: Dict[str, Any] = {"symbol": symbol, "known_at": known[n], "side": side, "tag": record["tag"],
                                "entry_day": entry_day, "week": week_of(entry_day), "entry": float(entry),
-                               "cost": cost, **{c: record[c] for c in extra}}
-        for h, day in zip(horizons, exit_days):
+                               "cost": cost, "exit_moved": min((moved for _, moved in ways_out if moved), default=""),
+                               **{c: record[c] for c in extra}}
+        for h, (day, _) in zip(horizons, ways_out):
             raw = side * (closes[at[day]] / entry - 1.0)
             with_market = side * (market_close[market_at[day]] / market_entry - 1.0)
             row.update({f"exit_day_{h}": day, f"raw_{h}": raw, f"market_{h}": with_market,
@@ -445,7 +466,9 @@ def run(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[
     if not result or result.get("note") == "a group is empty":
         raise LedgerError("a group has no events, which only broken inputs cause: nothing was written, "
                           "and the test has not been run")
+    moved = table[table["exit_moved"] != ""]
     result.update(events_given=int(len(events)), events_traded=int(len(table)), left_out=dropped,
+                  moved_exits={str(tag): rows["exit_moved"].value_counts().to_dict() for tag, rows in moved.groupby("tag")},
                   every_exit=every_exit(table, test.settings))
     if side_lines is not None:
         result["reported, deciding nothing"] = dict(side_lines(table))

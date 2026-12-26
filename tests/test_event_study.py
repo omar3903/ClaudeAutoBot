@@ -105,20 +105,39 @@ def test_costs_are_half_a_spread_and_the_commission_each_way():
     assert row["edge_3"] == pytest.approx(row["raw_3"] - row["market_3"] - row["cost"])
 
 
-def test_an_event_that_cannot_be_traded_at_every_exit_is_left_out_and_counted():
+def test_an_event_that_cannot_be_entered_is_left_out_and_counted_by_group_and_reason():
     gappy = AAA.drop(AAA.index[[3]])                                     # no candle on session 3
-    halted = AAA.drop(AAA.index[[8]])                                    # nor on session 8
     events = _events(("AAA", _at(DAYS[1], "16:00"), 1, "fine"),
                      ("AAA", _at(DAYS[7], "16:00"), 1, "runs out"),      # its fifth close is past the last candle
                      ("AAA", _at(DAYS[11], "16:00"), 1, "too late"),     # public after the last open
                      ("BBB", _at(DAYS[2], "16:00"), 1, "no entry"),      # enters on session 3: no candle
-                     ("CCC", _at(DAYS[5], "16:00"), 1, "no exit"),       # enters on 6, third close on 8: no candle
-                     ("DDD", _at(DAYS[1], "16:00"), 1, "unknown stock"))
-    table, dropped = es.outcomes(events, {"AAA": AAA, "BBB": gappy, "CCC": halted}, FLAT, NO_COSTS)
-    assert list(table["tag"]) == ["fine"]
-    assert dropped == {"the last exit is after the last session": 1, "public after the last session's open": 1,
-                       "no candle on the entry session": 2, "no candle on an exit session": 1}
+                     ("DDD", _at(DAYS[1], "16:00"), 1, "no entry"),      # no candles at all
+                     ("DDD", _at(DAYS[1], "16:00"), 1, "fine"))
+    table, dropped = es.outcomes(events, {"AAA": AAA, "BBB": gappy}, FLAT, NO_COSTS)
+    assert list(table["tag"]) == ["fine"] and list(table["exit_moved"]) == [""]
+    assert dropped == {"runs out": {"the last exit is after the last session": 1},
+                       "too late": {"public after the last session's open": 1},
+                       "no entry": {"no candle on the entry session": 2}, "fine": {"no candle on the entry session": 1}}
     assert not table.filter(like="edge_").isna().any().any()
+
+
+def test_a_trade_that_was_entered_is_kept_whatever_happens_to_the_stock_afterwards():
+    rising = _candles(DAYS, np.linspace(400, 411, 12), np.linspace(401, 412, 12))
+    taken_over = AAA.iloc[:4]                                            # its candles end on session 3
+    halted = AAA.drop(AAA.index[[8]])                                    # no candle on session 8, and trading again on 9
+    events = _events(("BBB", _at(DAYS[1], "16:00"), 1, "taken over"),    # enters on 2: exits due on 2, 4 and 6
+                     ("CCC", _at(DAYS[5], "16:00"), 1, "halted"),        # enters on 6: exits due on 6, 8 and 10
+                     ("BBB", _at(DAYS[2], "16:00"), 1, "last day"))      # enters on 3, the last day it trades
+    table, dropped = es.outcomes(events, {"BBB": taken_over, "CCC": halted}, rising, NO_COSTS)
+    gone, back, last = (row for _, row in table.iterrows())
+    assert dropped == {} and list(table["exit_moved"]) == ["ended early", "left late", "ended early"]
+    assert gone["raw_1"] == pytest.approx(52.5 / 52.0 - 1)
+    assert gone["raw_3"] == gone["raw_5"] == pytest.approx(54.0 / 52.0 - 1)              # left at its last close
+    assert gone["exit_day_3"] == gone["exit_day_5"] == DAYS[3]
+    assert gone["market_5"] == pytest.approx(rising["close"].iloc[3] / rising["open"].iloc[2] - 1)  # SPY to that day
+    assert back["raw_3"] == pytest.approx(60.0 / 56.0 - 1) and back["exit_day_3"] == DAYS[9]    # the first chance to leave
+    assert back["raw_5"] == pytest.approx(61.0 / 56.0 - 1) and back["exit_day_5"] == DAYS[10]
+    assert last["raw_5"] == pytest.approx(54.0 / 53.0 - 1)
 
 
 def test_the_information_can_be_required_some_minutes_before_the_open():
@@ -422,7 +441,9 @@ def test_no_price_after_the_last_session_is_read_and_no_stock_outside_the_test(t
         frame.loc[frame.index > pd.Timestamp(cut, tz=NY), ["open", "close"]] = 1e9        # the future, made absurd
     line, table = es.run(test, ledger, events, spoiled, market)
     assert max(table["exit_day_5"]) <= cut and table["edge_5"].abs().max() < 1.0
-    assert line["result"]["left_out"]["the last exit is after the last session"] > 0
+    assert set(line["result"]["left_out"]) == {"news", "control"}                         # by group, then by reason
+    assert line["result"]["left_out"]["news"]["the last exit is after the last session"] > 0
+    assert line["result"]["moved_exits"] == {}
 
     other = lg.Ledger(tmp_path / "other.jsonl")
     es.register(test, other)

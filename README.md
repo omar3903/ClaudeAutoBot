@@ -1742,7 +1742,9 @@ of events (a stock, the moment the information was public, a side, a tag) and tr
 * **Entry** at the open of the first session that opens after the information was public - never
   the session it came out in, so a time that is hours off can put an event on the wrong day but
   cannot let a test trade before the market knew.
-* **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st.
+* **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
+  that is halted over an exit is left at its next close, and one that never trades again at its
+  last. The result counts these, and the events that could not be entered, for each group.
 * **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
 * **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings.
 * **Ranges from runs of whole weeks**: events bunch in earnings seasons and on days the whole
