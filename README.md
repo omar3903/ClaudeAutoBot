@@ -856,12 +856,14 @@ one row for every session a trade closed in:
   and a leading **≈** on every figure the estimate went into. It is an
   estimate, never what the account paid. The simulator's trades are never
   estimated: they paid what it charges.
-* **Against the market.** Over the same sessions and on the same starting
-  capital, two yardsticks: holding SPY (the S&P 500 fund), and SPY bought at
-  each open and sold at each close — the only part of the market's move a bot
-  that is flat by every close could have had. Price only, from the fund's daily
-  candles on disk. The same two lines are on each session's report and on the
-  replay's report in the Strategies panel.
+* **Against the market.** From the session of the first closed trade to the last
+  one's, on the same starting capital, two yardsticks: holding SPY (the S&P 500
+  fund), and SPY bought at each open and sold at each close — the only part of
+  the market's move a bot that is flat by every close could have had. They count
+  every session in between, also those the account closed no trade in; the page
+  says in how many it did. Price only, from the fund's daily candles on disk. The
+  same two lines are on each session's report and on the replay's report in the
+  Strategies panel.
 * **By setup.** Each setup's trades at the account: their average R, and beside
   it the **R per dollar risked** (the total made over the total put at risk)
   and the **dollars a session**. An average R counts every trade alike; when

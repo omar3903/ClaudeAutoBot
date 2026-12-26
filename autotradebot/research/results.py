@@ -15,9 +15,10 @@ the built-in simulator - and for each session a trade closed in:
 Under the sessions, each setup's trades at that account: their average R, and beside it what an
 average R leaves out - the R per dollar risked and the dollars a session (money_record).
 
-And two yardsticks to hold any result against, over the same sessions and on the same starting
-capital (yardsticks): holding the S&P 500 fund, and the fund bought at each open and sold at each
-close. They go on the Results page, on each session's report and on the replay's.
+And two yardsticks to hold any result against, on the same starting capital (yardsticks): holding
+the S&P 500 fund, and the fund bought at each open and sold at each close. They go on the Results
+page - over every session from an account's first closed trade to its last, the ones in between
+without one too - on each session's report and on the replay's.
 
 A record the owner marked as left out of statistics is counted in none of it; each session says how
 many it leaves out and what they came to, and the page can count them again.
@@ -274,7 +275,8 @@ def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate()
     venue orders go to now, listed first; ``fees_since``: the first day a broker's fee is on record
     (Repository.first_fee_day) - trades at a broker from before it were booked before commissions;
     ``yardstick``: the two market yardsticks (yardsticks) over given sessions on a given capital - each account
-    gets them over its own sessions, first to last, on what it was worth when the first one opened."""
+    gets them over every session from its first closed trade's to its last one's, on what it was worth when the
+    first one opened."""
     by_venue: Dict[str, List[Mapping[str, Any]]] = {}
     for t in trades:
         by_venue.setdefault(t.get("broker") or SIMULATOR, []).append(t)

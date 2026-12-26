@@ -133,22 +133,25 @@ function venueHTML(v) {
     ${setupsHTML(v.setups || [])}`;
 }
 
-/* The account's result set beside the two market yardsticks, over the same sessions and on the same starting
-   capital (yardstick.js): what the same money would have made just holding the S&P 500 fund, and in the fund
-   from each open to its close. */
+/* The account's result set beside the two market yardsticks, on the same starting capital (yardstick.js): what
+   the same money would have made just holding the S&P 500 fund, and in the fund from each open to its close. They
+   run over every session from the first with a closed trade to the last, so the table also says in how many of
+   those the account closed one. */
 function marketHTML(v) {
   const y = v.yardstick, t = v.total;
   if (!t.sessions) return "";
   if (!y) return `<p class="muted">No market yardstick here yet: the app holds no daily candles of the S&P 500 fund (SPY) for these sessions.</p>`;
   const line = (label, share, pl, mark = "") => `<tr><td>${label}</td>
     <td class="num ${tone(pl ?? share)}">${pl == null ? "–" : mark + usd(pl)}</td><td class="num ${tone(share)}">${share == null ? "–" : mark + inPct(share)}</td></tr>`;
-  return `<h4>Against the market: same sessions, same starting capital</h4>
+  const traded = v.rows.filter(r => r.trades && r.session >= y.first && r.session <= y.last).length;
+  return `<h4>Against the market, from the first closed trade to the last, on the same starting capital</h4>
     <table class="ev-table results-table">
       <tr><th>${escapeHtml(yardstickSpan(y))}${y.capital ? ` · starting with ${usd(y.capital)}` : ""}</th><th class="num">Result</th><th class="num">Of the capital</th></tr>
       ${line("This account's closed trades, after commissions", t.pct, t.net, approx(t))}
       ${yardstickRows(y).map(([label, share, pl]) => line(label, share, pl)).join("")}
     </table>
-    <p class="muted small">${escapeHtml(y.symbol)} is the S&amp;P 500 fund. ${YARDSTICK_NOTE}${y.capital ? "" : " The account's value at the first session isn't on record, so only the percentages are shown."}</p>`;
+    <p class="muted small">${traded < y.sessions ? `The account closed a trade in ${traded} of these ${y.sessions} sessions; the fund's two lines count them all. ` : ""
+      }${escapeHtml(y.symbol)} is the S&amp;P 500 fund. ${YARDSTICK_NOTE}${y.capital ? "" : " The account's value at the first session isn't on record, so only the percentages are shown."}</p>`;
 }
 
 /* The account's trades by setup. Beside the average R, the two figures it leaves out: what the trades made per

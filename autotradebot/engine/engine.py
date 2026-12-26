@@ -3282,8 +3282,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The Results page (research/results.py): each account's closed trades session by session - what they
         made before commissions, the commissions (an estimate, marked, where a broker's were never recorded),
         what was left, as a share of the account and in R, and the running total - with the two market yardsticks
-        over the same sessions and starting capital (ResearchOps.yardstick). The account orders go to now comes
-        first. ``include_left_out``: count the records marked as left out of statistics too."""
+        from the first closed trade's session to the last one's, on the same starting capital
+        (ResearchOps.yardstick). The account orders go to now comes first. ``include_left_out``: count the records
+        marked as left out of statistics too."""
         rate = FeeRate.from_config(self.settings.config.replay)
         return build_results(
             self.repo.closed_trades_with_fills(), rate, labels=venue_label, current=self._venue,

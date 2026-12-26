@@ -370,6 +370,13 @@ def test_each_account_is_set_beside_the_yardsticks_over_its_own_sessions_and_sta
     assert only_left_out["venues"][0]["yardstick"] is None and len(asked) == 2  # no session counted: nothing to compare
 
 
+def test_the_table_against_the_market_says_that_it_covers_every_session_in_between():
+    # the fund's two lines run over every session from the first closed trade to the last, traded in or not
+    table = (WEB / "results.js").read_text(encoding="utf-8").split("function marketHTML(")[1].split("\n}")[0]
+    assert "from the first closed trade to the last" in table and "same sessions" not in table
+    assert "closed a trade in ${traded} of" in table                           # and it says in how many the account did
+
+
 @pytest.fixture
 def engine(tmp_path, own_db):
     import fakes
