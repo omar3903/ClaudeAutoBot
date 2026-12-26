@@ -1552,7 +1552,7 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   risk over a tenth more than shown, nothing is sent and the panel shows the new order to look at again.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
-* **Reset paper** (simulator only) — reset the balance.
+* **Reset paper** (simulator only) — start again from a balance of $1,000 to $100,000,000.
 * **Exit** / **Exit all** — close one position, or all of them, at the market. A position's Exit says
   *Sending…* and stays off until the app answers.
 * **Quit** — close out, then shut down.

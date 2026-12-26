@@ -1735,6 +1735,48 @@ def test_resetting_paper_deletes_the_simulators_open_records_only(engine):
     assert engine._account.cash == pytest.approx(50_000)
 
 
+def test_a_reset_to_no_real_balance_is_refused_before_anything_is_wiped(engine, monkeypatch):
+    """The dialog's own minimum isn't enforced by the browser, and a balance that is no number left the account - and
+    every push of it - unreadable until another reset."""
+    tid = _open(engine, "AAPL")
+    client, before = _client(engine, monkeypatch), engine.connections.simulator()._cash
+    for cash in ("-5000", "0", "999.99", "100000001", "1e999", "NaN", '"x"', "[1]"):
+        r = client.post("/api/paper/reset", content=f'{{"cash": {cash}}}', headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and not r.json()["ok"] and "nothing was reset" in r.json()["reason"], cash
+        assert engine.connections.simulator()._cash == before and engine.repo.get_trade(tid), cash
+    assert client.get("/api/state").status_code == 200
+
+
+def test_a_reset_takes_any_balance_from_a_thousand_dollars_or_the_one_in_the_config(engine, monkeypatch):
+    client = _client(engine, monkeypatch)
+    assert client.post("/api/paper/reset", json={"cash": 1000}).json()["cash"] == 1000
+    assert client.post("/api/paper/reset", json={"cash": "250000"}).json()["cash"] == 250000
+    monkeypatch.setattr(engine.settings.config.account, "paper_start_cash", 500.0)      # the owner's own choice
+    assert client.post("/api/paper/reset", json={}).json()["cash"] == 500
+
+
+def test_a_value_of_the_wrong_kind_is_refused_and_changes_nothing(engine, monkeypatch):
+    client = _client(engine, monkeypatch)
+    before = (engine.mode, engine.paper_platform, engine.filters, engine.scan_settings)
+    for route, body in (
+            ("/api/mode", '{"mode": 5}'), ("/api/mode", '{"mode": {"a": 1}}'),
+            ("/api/filters", '{"sides": 5}'), ("/api/filters", '{"timeframes": true}'),
+            ("/api/filters", '{"sectors": [1]}'),
+            ("/api/settings", '{"cycle_minutes": 1e999}'), ("/api/settings", '{"movers": -Infinity}'),
+            ("/api/journal/review", '{"session": 5}'), ("/api/journal/review", '{"session": [1]}'),
+            ("/api/setup/secrets", '{"values": 5}'), ("/api/setup/secrets", '{"values": "x"}'),
+            ("/api/setup/paper-platform", '{"paper_platform": [1]}')):
+        r = client.post(route, content=body, headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and (r.json().get("reason") or r.json()["detail"]), (route, body)
+        assert (engine.mode, engine.paper_platform, engine.filters, engine.scan_settings) == before, (route, body)
+
+
+def test_asking_for_more_trades_than_a_number_can_hold_is_answered(engine, monkeypatch):
+    _open(engine, "AAPL")
+    client = _client(engine, monkeypatch)
+    assert len(client.get("/api/trades", params={"limit": "9" * 21}).json()["trades"]) == 1
+
+
 def test_a_trade_record_can_be_pulled_up_and_deleted(engine):
     tid = _open(engine, "AAPL")
     rec = engine.trade_record(tid)
@@ -2301,23 +2343,30 @@ def test_a_price_that_is_no_number_never_passes_for_the_one_shown(engine, monkey
     assert sent == []
 
 
-def test_the_approve_route_hands_the_engine_the_order_the_page_drew(engine, monkeypatch):
+def _client(engine, monkeypatch):
+    """The dashboard's requests to this engine: an error in a handler comes back as a 500, as the page would see it."""
     from fastapi.testclient import TestClient
     from autotradebot.server import security
     from autotradebot.server.app import create_app
 
     monkeypatch.setattr(security, "ALLOWED_CLIENTS", security.ALLOWED_CLIENTS | {"testclient"})
     monkeypatch.setattr(security, "ALLOWED_HOSTS", security.ALLOWED_HOSTS | {"testserver"})
-    _plain_sizing(engine, monkeypatch)
-    sent = _entries_go_out(engine, monkeypatch)
     app = create_app(lambda settings: None)
     app.state.engine = engine
-    client = TestClient(app, headers={"X-ATB-Request": "1"})
+    return TestClient(app, headers={"X-ATB-Request": "1"}, raise_server_exceptions=False)
+
+
+def test_the_approve_route_hands_the_engine_the_order_the_page_drew(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    client = _client(engine, monkeypatch)
     p, bare = _play("T07"), _play("T08")
     engine.board.replace([p, bare])
     shown = _drawn(engine, p)
     refused = client.post(f"/api/plays/{p.id}/approve", json={**shown, "stop": 96.0})
     assert refused.status_code == 400 and refused.json()["changed"] and sent == []
+    unread = client.post(f"/api/plays/{p.id}/approve", json={**shown, "stop": "low"})
+    assert unread.status_code == 400 and unread.json()["detail"] == "stop must be a number" and sent == []
     assert client.post(f"/api/plays/{p.id}/approve", json=shown).json()["ok"]
     assert client.post(f"/api/plays/{bare.id}/approve").json()["ok"]        # a script that sends no body
     assert [s for s, _, _ in sent] == ["T07", "T08"]

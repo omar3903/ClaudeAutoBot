@@ -1716,7 +1716,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return {"ok": False, "reason": locked}
         try:
             new = self.scan_settings.changed(**changes)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:            # an infinite number overflows
             return {"ok": False, "reason": str(e)}
         old = self.scan_settings
         if new == old:
@@ -3048,7 +3048,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if self._venue != "paper":
             return {"ok": False, "reason": f"You're trading on {venue_label(self._venue)} - "
                                            "its balance and positions are kept by the broker."}
-        amount = float(cash) if cash is not None else self.settings.config.account.paper_start_cash
+        amount = self.settings.config.account.paper_start_cash
+        try:                                          # before the simulator is touched: a reset can't be undone
+            if cash is not None:
+                amount = capital.parse_start_cash(cash)
+        except ValueError as e:
+            return {"ok": False, "reason": str(e)}
         removed = self._reset_simulator(amount)
         dropped = self.capital.get("paper", 0.0) > amount
         if dropped:
