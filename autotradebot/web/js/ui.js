@@ -13,13 +13,18 @@ export function toast(text, cls, ms = 6500) {
 export const toastResult = r =>
   toast(r.ok ? (r.note || "Done") : (r.reason || r.detail || "Failed"), r.ok ? "good" : "bad");
 
-export function openModal({ title, bodyHTML, okText = "Confirm", okClass = "danger", cancelText = "Cancel", onOk }) {
+/** `check`: why the dialog can't be taken as it is filled in, or "" - it is said and the dialog stays open. */
+export function openModal({ title, bodyHTML, okText = "Confirm", okClass = "danger", cancelText = "Cancel", check, onOk }) {
   $("#modal-title").textContent = title;
   $("#modal-body").innerHTML = bodyHTML;
   const ok = $("#modal-ok");
   ok.textContent = okText;
   ok.className = okClass;
-  ok.onclick = async () => { closeModal(); await onOk(); };
+  ok.onclick = async () => {
+    const why = check ? check() : "";
+    if (why) { toast(why, "warn"); return; }
+    closeModal(); await onOk();
+  };
   $("#modal-cancel").textContent = cancelText;
   $("#modal-cancel").onclick = closeModal;
   $("#modal").classList.remove("hidden");

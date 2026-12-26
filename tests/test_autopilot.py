@@ -725,6 +725,16 @@ def test_autopilot_can_be_told_to_take_pairs_only():
     assert eng.approved == []                                                   # plays aren't pairs
 
 
+def test_a_save_with_no_kind_of_trade_to_take_is_refused_and_changes_nothing():
+    calls = []
+    ap = AutoPilot(FakeEngine(), _cfg(enabled=False, trade_types=["SWING"]), bus=SILENT, persist=lambda: calls.append(1))
+    for none in ([], ["OPTIONS"], "INTRADAY"):
+        with pytest.raises(ValueError, match="at least one kind of trade"):
+            ap.configure(enabled=True, trade_types=none, min_confidence=0.8)
+    assert ap.trade_types == ["SWING"] and not ap.enabled and ap.min_confidence != 0.8 and not calls
+    assert ap.configure(trade_types=None)["own_trade_types"] == ["SWING"]        # not named in the save: as it was
+
+
 # --------------------------------------------------------------------------- #
 #  the daily loss stop (Aziz: a daily maximum loss - live to trade another day)
 # --------------------------------------------------------------------------- #

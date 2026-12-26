@@ -181,6 +181,10 @@ function toggle() {
   });
 }
 
+/* the kinds of trade ticked in the settings dialog */
+const tickedTypes = () => [["#ap-type-day", "INTRADAY"], ["#ap-type-swing", "SWING"], ["#ap-type-pairs", "PAIRS"]]
+  .filter(([box]) => $(box).checked).map(([, type]) => type);
+
 function configure() {
   const ap = S.state.autopilot || {};
   const live = S.state.mode === "live";
@@ -260,14 +264,11 @@ function configure() {
       Sectors filters and the Strategies panel apply to Autopilot too. Exits are automatic no matter what.</p>
     </div>`,
     okText: "Save", okClass: "long",
+    check: () => tickedTypes().length ? "" : "Tick at least one kind of trade for Autopilot to take. To take none, close this and turn Autopilot off.",
     onOk: async () => {
-      const types = [];
-      if ($("#ap-type-day").checked) types.push("INTRADAY");
-      if ($("#ap-type-swing").checked) types.push("SWING");
-      if ($("#ap-type-pairs").checked) types.push("PAIRS");
       const int = sel => parseInt($(sel).value, 10);
       await postAutopilot({
-        trade_types: types.length ? types : ["INTRADAY"],
+        trade_types: tickedTypes(),
         strategies: $$(".ap-strat-check").filter(c => c.checked).map(c => c.value),
         min_confidence: parseFloat($("#ap-conf").value),
         min_swing_confidence: parseFloat($("#ap-sconf").value),

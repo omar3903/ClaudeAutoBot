@@ -3067,7 +3067,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if locked:
             return {"ok": False, "reason": locked}
         want_on = kw.get("enabled")
-        st = self.autopilot.configure(**kw)
+        try:
+            st = self.autopilot.configure(**kw)
+        except ValueError as e:                 # refused as a whole, nothing changed
+            return {"ok": False, "reason": str(e)}
         self._settings_changed()
         note = ""
         if want_on and self.mode == "live" and not st["allow_live"]:

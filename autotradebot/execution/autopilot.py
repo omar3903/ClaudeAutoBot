@@ -363,16 +363,20 @@ class AutoPilot:
 
     # ------------------------------------------------------------------ #
     def configure(self, **kw: Any) -> Dict[str, Any]:
-        """Update the live knobs from the UI. Unknown keys are ignored."""
+        """Update the live knobs from the UI. Unknown keys are ignored. A save that leaves no kind of trade to take
+        is refused (ValueError, in words for the owner) before anything changes: keeping the kinds it had would go
+        on taking what the owner has just unticked."""
+        tt = kw.get("trade_types")
+        if tt is not None:
+            clean = [str(x).upper() for x in tt if str(x).upper() in TRADE_TYPES] if isinstance(tt, list) else []
+            if not clean:
+                raise ValueError("Autopilot needs at least one kind of trade to take - day trades, swing trades or "
+                                 "pairs. Nothing was changed. To take none, turn Autopilot off.")
+            self.trade_types = clean
         if "enabled" in kw:
             self.enabled = bool(kw["enabled"])
         if "dry_run" in kw:
             self.dry_run = bool(kw["dry_run"])
-        tt = kw.get("trade_types")
-        if isinstance(tt, list):
-            clean = [str(x).upper() for x in tt if str(x).upper() in TRADE_TYPES]
-            if clean:
-                self.trade_types = clean
         if isinstance(kw.get("strategies"), list):
             self.strategies = _setup_list(kw["strategies"])
         if isinstance(kw.get("min_confidence"), (int, float)):
