@@ -894,6 +894,35 @@ def test_a_play_no_buying_power_is_left_for_says_so_whatever_other_cap_cut_it_fi
         assert not any("may hold" in r or "allowed in one stock" in r or "rounds to zero" in r for r in pre["reasons"])
 
 
+def test_nothing_is_entered_on_a_buying_power_of_0(engine, monkeypatch):
+    engine.set_filters(timeframes=["SWING"])                                    # one kind of trade: no split on
+    engine._refresh_account()
+    read = engine._account
+    spent = [0.0]
+
+    def refresh():
+        engine._account = dataclasses.replace(read, buying_power=spent[0])
+        return True
+    monkeypatch.setattr(engine, "_refresh_account", refresh)
+    refresh()
+    engine.board.replace([_play("T04")], None)
+    [p] = engine.board.plays.values()
+    pre = engine.assess_play(p.id)
+    assert pre["order_preview"]["qty"] == 0 and engine.capital_state()["available"] == 0.0
+    assert "the buying power left ($0) doesn't cover one T04 share at $100.00" in pre["reasons"]
+
+    sent = []
+    monkeypatch.setattr(engine.pairs, "model", lambda pid: SimpleNamespace(first="AAA", second="BBB"))
+    monkeypatch.setattr(engine.pairs, "enter", lambda pid, **k: sent.append(k["buying_power"]) or {"ok": True})
+    monkeypatch.setattr(engine, "_quotes", lambda symbols: {})
+    out = engine.enter_pair("AAA/BBB")
+    assert not out["ok"] and "no buying power left" in out["reason"] and not sent
+    spent[0] = None                                                             # the broker reported none
+    assert engine.assess_play(p.id)["order_preview"]["qty"] > 0
+    assert engine.enter_pair("AAA/BBB")["ok"] and sent == [read.equity]
+    assert engine.snapshot()["account"]["buying_power"] is None                 # shown as unknown, not as 0
+
+
 def test_the_practice_position_share_is_held_to_its_range():
     from autotradebot.config import RiskCfg
 

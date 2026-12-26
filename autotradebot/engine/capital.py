@@ -41,7 +41,7 @@ def money(amount: float, currency: str = "USD") -> str:
 
 
 def in_account_currency(acc: Account) -> Dict[str, Any]:
-    """Equity, cash and buying power in the account's own currency."""
+    """Equity, cash and buying power in the account's own currency; None for a buying power the broker didn't report."""
     rate = float(acc.usd_per_base or 0.0)
     reported = (acc.raw or {}).get("base") or {}
 
@@ -50,10 +50,11 @@ def in_account_currency(acc: Account) -> Dict[str, Any]:
             return float(reported[key])
         return usd / rate if rate else 0.0
 
+    known = acc.buying_power is not None
     return {"currency": acc.base_currency or "USD", "usd_per_base": round(rate, 6),
             "equity": round(amount("equity", acc.equity), 2),
             "cash": round(amount("cash", acc.cash), 2),
-            "buying_power": round(amount("buying_power", acc.buying_power), 2)}
+            "buying_power": round(amount("buying_power", acc.buying_power), 2) if known else None}
 
 
 def invested_by_symbol(acc: Optional[Account], trades: Iterable[Mapping[str, Any]]) -> Dict[str, float]:
@@ -84,13 +85,13 @@ def capacity_usd(acc: Account, limit: Optional[float], invested: float, mode: st
     """The most the bot's positions may hold together, in US dollars. A set amount (``limit``, in the account's
     currency): that much, never more than the account's value. Cash only: the account's value. The whole account
     with margin: what the positions hold now plus IBKR's buying power - the broker's own figure for what's left
-    after them, with the margin it allows already in it; with no buying power reported, the account's value."""
+    after them, with the margin it allows already in it, so at 0 or below there is no room for more; with no buying
+    power reported (None), the account's value."""
     if limit:
         return min(limit * float(acc.usd_per_base or 0.0), acc.equity)
-    power = float(acc.buying_power or 0.0)
-    if mode == MODE_CASH or power <= 0:
+    if mode == MODE_CASH or acc.buying_power is None:
         return acc.equity
-    return max(0.0, invested) + power
+    return max(0.0, invested) + max(0.0, float(acc.buying_power))
 
 
 def invested_by_kind(acc: Optional[Account], trades: Sequence[Mapping[str, Any]]) -> Dict[str, float]:
@@ -109,7 +110,7 @@ def sizing_account(acc: Account, limit: Optional[float], invested: float, *, sha
     if share < 1.0:
         room = min(room, max(0.0, cap * share - invested_in_kind))
     return dataclasses.replace(acc, equity=round(base, 2), cash=round(min(acc.cash, base), 2),
-                               buying_power=round(min(acc.buying_power, cap), 2),
+                               buying_power=None if acc.buying_power is None else round(min(acc.buying_power, cap), 2),
                                raw={**(acc.raw or {}), "capital_room": round(room, 2), "capital_share": share})
 
 

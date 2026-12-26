@@ -722,6 +722,22 @@ def test_an_account_in_another_currency_is_sized_in_usd(broker):
     assert acc.raw["base"]["equity"] == pytest.approx(1_000_000.0) and not acc.raw["fx_missing"]
 
 
+def test_a_buying_power_of_0_is_read_as_0_and_one_not_reported_as_unknown(broker):
+    from autotradebot.engine.capital import in_account_currency
+
+    ib = broker._session.ib
+    others = [row for row in ib.account_values if row[0] not in ("BuyingPower", "AvailableFunds", "ExcessLiquidity")]
+    ib.account_values = others + [("BuyingPower", "USD", "0.00"), ("AvailableFunds", "USD", "0.00")]
+    assert broker.get_account().buying_power == 0.0
+    ib.account_values = others + [("BuyingPower", "USD", "0.00"), ("AvailableFunds", "USD", "-1200.50")]
+    assert broker.get_account().buying_power == 0.0
+    ib.account_values = others + [("AvailableFunds", "USD", "-1200.50")]
+    assert broker.get_account().buying_power == pytest.approx(-1200.5)
+    ib.account_values = others
+    acc = broker.get_account()
+    assert acc.buying_power is None and acc.equity > 0 and in_account_currency(acc)["buying_power"] is None
+
+
 def test_ibkrs_own_exchange_rate_is_used_when_it_sends_one(broker):
     _cad_account(broker._session.ib, rate_tag="1.25")            # 1 USD = 1.25 CAD
     broker._fx_fn = lambda cur: pytest.fail("no lookup needed")

@@ -881,7 +881,7 @@ class Repository:
         with session_scope() as s:
             s.add(AccountSnapshot(
                 broker=broker, equity=account.equity, cash=account.cash,
-                buying_power=account.buying_power,
+                buying_power=account.buying_power or 0.0,
                 day_trades_5d=self.count_day_trades(5, venue=broker),
                 open_positions=len([p for p in account.positions if abs(p.quantity) > 1e-9]),
                 unrealized_pl=sum(p.unrealized_pl for p in account.positions),

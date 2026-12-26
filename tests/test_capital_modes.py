@@ -23,8 +23,20 @@ def test_the_whole_account_with_margin_may_use_the_buying_power_but_risk_stays_o
     half = capital.sizing_account(ACC, None, 40_000.0, share=0.5, invested_in_kind=40_000.0,
                                   mode=capital.MODE_MARGIN)
     assert half.raw["capital_room"] == pytest.approx(340_000.0 * 0.5 - 40_000.0)
-    broke = Account(account_id="T", equity=100_000.0, cash=100_000.0, buying_power=0.0, usd_per_base=1.0)
-    assert capital.capacity_usd(broke, None, 0.0) == 100_000.0              # no buying power reported: its value
+    unsaid = Account(account_id="T", equity=100_000.0, cash=100_000.0, usd_per_base=1.0)
+    assert capital.capacity_usd(unsaid, None, 0.0) == 100_000.0             # no buying power reported: its value
+
+
+def test_a_buying_power_of_0_is_no_room_and_not_an_unknown_one():
+    for power in (0.0, -2_500.0):                                            # used up, and past it
+        full = Account(account_id="T", equity=100_000.0, cash=-300_000.0, buying_power=power, usd_per_base=1.0)
+        assert capital.capacity_usd(full, None, 400_000.0) == 400_000.0     # what's held, and no more
+        assert capital.sizing_account(full, None, 400_000.0, share=0.75).raw["capital_room"] == 0.0
+        shown = capital.state(full, "paper", "the paper account", None, 400_000.0)
+        assert (shown["available"], shown["buying_power"]) == (0.0, power)
+    unsaid = Account(account_id="T", equity=100_000.0, usd_per_base=1.0)
+    assert capital.sizing_account(unsaid, 50_000.0, 10_000.0).buying_power is None
+    assert capital.state(unsaid, "paper", "the paper account", None, 0.0)["buying_power"] is None
 
 
 def test_cash_only_never_holds_more_than_the_account_is_worth():

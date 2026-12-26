@@ -357,7 +357,7 @@ def test_day_trades_are_counted_for_the_venue_asked_for(repo):
     assert added == {"paper": 1, "ibkr-paper": 1, "ibkr-live": 2, None: 4}
 
     # the account snapshot keeps its own venue's count
-    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")
+    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")            # (no buying power reported)
     with session_scope() as s:
         row = s.execute(select(AccountSnapshot).where(AccountSnapshot.broker == "ibkr-live")
                         .order_by(AccountSnapshot.id.desc())).scalars().first()

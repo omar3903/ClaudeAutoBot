@@ -28,7 +28,8 @@ def data_feed(md: MarketData) -> Dict[str, Any]:
 def account(acc: Account, cfg: Any, paper: bool) -> Dict[str, Any]:
     raw = acc.raw or {}
     return {"equity": round(acc.equity, 2), "cash": round(acc.cash, 2),
-            "buying_power": round(acc.buying_power, 2), "is_cash_account": acc.is_cash_account,
+            "buying_power": None if acc.buying_power is None else round(acc.buying_power, 2),
+            "is_cash_account": acc.is_cash_account,
             "base": in_account_currency(acc),
             "realized_pl_session": raw.get("realized_pl"), "start_equity": raw.get("start_equity"),
             "floor_enforced": not paper, "min_start_equity": cfg.min_start_equity,

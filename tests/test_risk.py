@@ -79,6 +79,12 @@ def test_the_sizing_names_the_limit_that_decided_the_share_count_and_what_each_l
     assert (size_play(thin, _acct(10000), cfg).decided_by, thin.suggested_qty) == ("volume", 12)
     short_of_cash = Account(account_id="t", equity=10000, buying_power=900)
     assert size_play(_play(100, 99.5), short_of_cash, cfg).decided_by == "buying_power"
+    for power in (0.0, -500.0):                                             # used up: no shares, not the whole account's
+        spent = size_play(_play(100, 99.5), Account(account_id="t", equity=10000, buying_power=power), cfg)
+        assert (spent.qty, spent.decided_by, spent.limits["buying_power"]) == (0, "buying_power", {"usd": 0.0, "shares": 0})
+        assert "buying power" in spent.caps_hit
+    unsaid = size_play(_play(100, 99.5), Account(account_id="t", equity=10000), cfg)
+    assert unsaid.qty > 0 and unsaid.limits["buying_power"] == {"usd": 10000.0, "shares": 100}   # none reported
     capped = Account(account_id="t", equity=10000, buying_power=20000, raw={"capital_room": 800.0})
     room = size_play(_play(100, 99.5), capped, cfg)
     assert (room.qty, room.decided_by, room.limits["capital_room"]) == (8, "capital_room", {"usd": 800.0, "shares": 8})

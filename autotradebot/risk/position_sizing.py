@@ -122,8 +122,8 @@ def size_play(play: Play, account: Account, cfg, open_risk_used: float = 0.0,
             caps.append(liquidity_label(cfg))
             decided = "volume"
 
-    # buying power
-    bp = account.buying_power if account.buying_power else equity
+    # buying power - the account's value when the broker reported none; at 0 or below there is no room at all
+    bp = equity if account.buying_power is None else max(0.0, float(account.buying_power))
     limits["buying_power"] = _limit(bp, entry)
     if qty * entry > bp:
         qty = math.floor(bp / entry)

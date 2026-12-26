@@ -207,10 +207,12 @@ class PairsOps:
                 return {"ok": False, "reason": self._open_risk_full_reason(open_risk, sizing.equity, cfg.risk)}
             practice = self.practice_position(PAIRS_KEY)
             position_pct = float(cfg.risk.max_position_pct_of_equity) * (1.0 if practice is None else practice)
-            buying_power = float(sizing.buying_power or sizing.equity)
+            buying_power = float(sizing.equity if sizing.buying_power is None else sizing.buying_power)
+            if buying_power <= 0:
+                # a cap of nothing reads as "no cap" to the pair sizing - so say no here
+                return {"ok": False, "reason": "The account has no buying power left - there is no room for this pair."}
             room = (getattr(sizing, "raw", None) or {}).get("capital_room")
             if room is not None and float(room) <= 0:
-                # a cap of nothing reads as "no cap" to the pair sizing - so say no here
                 return {"ok": False, "reason": "No room left for this pair in the trading capital - swing "
                                                "trades (a pair is one) already hold their share of it."}
             if room is not None:

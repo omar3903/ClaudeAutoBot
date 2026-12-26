@@ -921,7 +921,8 @@ use — click it to choose:
 
 - **Whole account (margin)** - the default. New positions may use the account's
   **buying power**, as IBKR reports it: what's left after the open positions, with
-  the margin the broker allows already in it.
+  the margin the broker allows already in it. At 0 or below nothing new is entered;
+  only when the broker reports none at all is the account's value used instead.
 - **Cash only** - the bot's positions, long and short together, never hold more
   than the account is worth, so nothing is borrowed.
 - **A set amount** - only that much of the account's money, no margin.
