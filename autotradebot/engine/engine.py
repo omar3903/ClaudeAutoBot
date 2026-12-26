@@ -2646,11 +2646,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     and "risk budget too small for one share" in sizing.caps_hit else "")
             reasons.append("the position size factor is 0, so new positions are sized at nothing"
                            if self.size_factor <= 0
+                           # (caps_hit names every cap that cut the count, decided_by the one that took it to nothing)
+                           else self._no_buying_power_reason(p, sizing) if sizing.decided_by == "buying_power"
                            else f"{p.symbol} already takes up the {cfg.risk.max_symbol_pct_of_equity:.0f}% of equity "
                            "allowed in one stock" if "max exposure per stock" in sizing.caps_hit
                            else self._too_thin_reason(p, cfg.risk) if liquidity_cap(p, cfg.risk) == 0
                            else self._no_room_reason(p) if "trading capital" in sizing.caps_hit
-                           else self._practice_cap_reason(p, sizing) if PRACTICE_POSITION_LABEL in sizing.caps_hit
+                           else self._practice_cap_reason(p, sizing)
+                           if PRACTICE_POSITION_LABEL in sizing.caps_hit and not sizing.limits["per_position"]["shares"]
                            else full or "position size rounds to zero for this risk budget")
             waits = full if reasons[-1] == full else ""
         if p.reward_risk < cfg.risk.min_reward_risk and p.kind.value != "FUNDAMENTAL":
@@ -2785,6 +2788,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return (f"one {p.symbol} share costs more than the ${float(cap.get('usd') or 0.0):,.0f} a position of an "
                 f"unproven setup may hold - practice size is {float(cap.get('pct') or 0.0):g}% of the trading capital "
                 "at most (risk.practice_position_pct)")
+
+    @staticmethod
+    def _no_buying_power_reason(p: Play, sizing: SizingResult) -> str:
+        """Why a play sized to nothing by the buying power: what is left doesn't pay for one share."""
+        left = float((sizing.limits.get("buying_power") or {}).get("usd") or 0.0)
+        return f"the buying power left (${left:,.0f}) doesn't cover one {p.symbol} share at ${p.entry:,.2f}"
 
     @staticmethod
     def _too_thin_reason(p: Play, risk) -> str:

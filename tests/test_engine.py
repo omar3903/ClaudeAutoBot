@@ -801,6 +801,28 @@ def test_a_play_the_practice_cap_sizes_to_nothing_says_so(engine, monkeypatch):
                and "risk.practice_position_pct" in r for r in reasons)
 
 
+def test_a_play_no_buying_power_is_left_for_says_so_whatever_other_cap_cut_it_first(engine, monkeypatch):
+    risk = engine.settings.config.risk
+    engine._refresh_account()                                                   # the $100,000 simulator account
+    engine.board.replace([_play("T04")], None)                                  # entry 100, stop 95: risk for 50 shares
+    [p] = engine.board.plays.values()
+    real = engine.sizing_account
+    monkeypatch.setattr(engine, "sizing_account",
+                        lambda timeframe=None: dataclasses.replace(real(timeframe), buying_power=40.0))
+    # each cap leaves room for some shares: 30, 40 and 30
+    for position, practice, in_one_stock, cut_first in ((12.0, 25.0, 25.0, "practice size: a smaller position"),
+                                                        (4.0, 100.0, 25.0, "max position % of equity"),
+                                                        (12.0, 100.0, 3.0, "max exposure per stock")):
+        monkeypatch.setattr(risk, "max_position_pct_of_equity", position)
+        monkeypatch.setattr(risk, "practice_position_pct", practice)
+        monkeypatch.setattr(risk, "max_symbol_pct_of_equity", in_one_stock)
+        pre = engine.assess_play(p.id)
+        assert pre["order_preview"]["qty"] == 0 and not pre["can_execute"]
+        assert any(c.startswith(cut_first) for c in pre["order_preview"]["caps"])
+        assert "the buying power left ($40) doesn't cover one T04 share at $100.00" in pre["reasons"]
+        assert not any("may hold" in r or "allowed in one stock" in r or "rounds to zero" in r for r in pre["reasons"])
+
+
 def test_the_practice_position_share_is_held_to_its_range():
     from autotradebot.config import RiskCfg
 
