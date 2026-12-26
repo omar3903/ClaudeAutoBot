@@ -200,7 +200,11 @@ class StrategyContext:
     def levels(self) -> SupportResistance:
         def compute():
             extra = [(self.premarket.get(k), f"pre-market {k}") for k in ("high", "low")]
-            return find_levels(self.daily, self.price, self.intraday, extra_levels=[(v, s) for v, s in extra if v])
+            # the session being traded: today's, from its pre-market on (session_date reads the last one on a day off)
+            before = self.daily[self.daily.index.date < clock.session_date(self.now)] if self.daily is not None else None
+            return find_levels(self.daily, self.price, self.intraday, extra_levels=[(v, s) for v, s in extra if v],
+                               forming=len(completed_daily(self)) < len(self.daily) if self.daily is not None else False,
+                               prior_close=float(before["close"].iloc[-1]) if before is not None and len(before) else None)
         return self._cached("levels", compute)
 
     def daily_trend(self, lookback: int = 40) -> str:
