@@ -131,8 +131,8 @@ function rearm() {
   openModal({
     title: "Re-arm Autopilot?",
     bodyHTML: `<p>Autopilot stopped taking entries: <b>${escapeHtml(ap.rolling_stop_reason || "the several-session loss stop was reached")}</b>.</p>
-      <p class="muted">Re-arming lets it enter again and counts the stop afresh - the losses that stopped it are not
-      counted against it a second time. If it stopped today, entries resume with the next session. Positions already
+      <p class="muted">Re-arming lets it enter again and counts the stop afresh - the losses that stopped it, and any
+      closed since then, are not counted against it a second time. If it stopped today, entries resume with the next session. Positions already
       open keep their stops and automatic exits either way.</p>`,
     okText: "Re-arm", okClass: "danger",
     onOk: async () => {

@@ -7,6 +7,7 @@ position + per-day caps, the paper-only-in-live hard gate, and dry-run.
 
 from __future__ import annotations
 
+import datetime as dt
 from types import SimpleNamespace
 
 import pytest
@@ -1939,6 +1940,52 @@ def test_rearming_on_a_later_day_resumes_at_once_and_counts_the_stop_afresh(monk
     assert restarted.status()["rolling_from"] == later.isoformat()              # a restart keeps where it counts from
 
 
+def test_a_rearm_on_a_later_day_leaves_out_what_closed_before_the_click(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    def closed_at(symbol, pl, minutes):                    # as the repository gives it: naive UTC, as ISO text
+        at = clock.now_ny().astimezone(dt.timezone.utc).replace(tzinfo=None) + dt.timedelta(minutes=minutes)
+        return {**_closed(symbol, pl), "exit_time": at.isoformat()}
+
+    eng, ap, _, _ = _rolling()
+    assert _run(ap, mkplay()) == [] and ap.rolling_stopped
+    later = clock.next_trading_day(clock.session_date())
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: later)
+    eng.rolling = [closed_at("OLD", -155.0, minutes=-15)]  # a position left open is stopped out that morning
+    out = ap.rearm()                                       # ...and the owner, who has seen it, re-arms
+    assert out["ok"] and "Entries resume now" in out["note"]
+    assert len(_run(ap, mkplay(sym="BBB"))) == 1 and not ap.rolling_stopped    # and so they do
+    assert "counts only what closes from now on" in out["note"]
+    assert ap._realized_rolling() == 0.0                   # none of the new allowance is used up either
+
+    restarted = AutoPilot(eng, _cfg(rolling_loss_pct=1.5), bus=SILENT)
+    restarted.load_runtime(ap.to_runtime())
+    assert restarted._realized_rolling() == 0.0            # a restart keeps the moment it counts from
+    eng.rolling.append(closed_at("NEW", -150.0, minutes=20))
+    assert _run(ap, mkplay(sym="CCC")) == [] and ap.rolling_stopped            # 1.5% lost since the click: stopped
+    assert "have lost 150 - past the limit" in ap.status()["rolling_stop_reason"]
+    assert "next session" in ap.rearm()["note"]            # re-armed the day it stopped: from the next session on
+    later = clock.next_trading_day(later)
+    eng.rolling = [closed_at("DAWN", -20.0, minutes=-5)]
+    assert ap._realized_rolling() == -20.0                 # ...all of that session, whenever the click was
+
+
+def test_a_rearm_never_promises_entries_while_the_stop_for_the_day_holds(monkeypatch):
+    from autotradebot.execution import autopilot as module
+
+    eng, ap, _, _ = _rolling()
+    assert _run(ap, mkplay()) == [] and ap.rolling_stopped
+    later = clock.next_trading_day(clock.session_date())
+    monkeypatch.setattr(module.clock, "session_date", lambda ts=None: later)
+    ap.max_daily_loss_pct = 2.0
+    eng.rolling = []
+    eng.repo._closed = [_closed("AAA", -210.0)]            # this morning's losses are past the daily limit
+    note = ap.rearm()["note"]
+    assert not ap.rolling_stopped and "Entries resume now" not in note
+    assert "today's closed trades have lost 210" in note and "next session" in note
+    assert _run(ap, mkplay(sym="BBB")) == [] and ap.stopped_for_the_day
+
+
 def test_rearming_on_the_day_it_stopped_resumes_with_the_next_session(monkeypatch):
     from autotradebot.execution import autopilot as module
 
@@ -1996,7 +2043,8 @@ def test_a_saved_stop_whose_dates_are_not_dates_can_still_be_rearmed_and_never_b
     assert ap.status()["rolling_from"] == "" and ap._rearm_wait() == "" and not ap.rolling_stopped
     assert ap._rolling_stop_reason == "" and len(_run(ap, mkplay())) == 1
     odd = AutoPilot(FakeEngine(), _cfg(rolling_loss_pct=1.5), bus=SILENT)
-    odd.load_runtime({"rolling_from": 20270104, "rolling_stop_day": "last week"})
+    odd.load_runtime({"rolling_from": 20270104, "rolling_since": "this morning", "rolling_stop_day": "last week"})
+    assert odd._rolling_since is None
     assert odd.rolling_stopped and odd._rolling_stop_day == clock.session_date().isoformat()
     assert odd.status()["rolling_from"] == "" and odd.rearm()["ok"] and not odd.rolling_stopped
 

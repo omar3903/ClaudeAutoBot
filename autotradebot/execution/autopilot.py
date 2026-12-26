@@ -120,6 +120,15 @@ def _iso_day(value: Any) -> str:
         return ""
 
 
+def _moment(value: Any) -> Optional[dt.datetime]:
+    """A saved or recorded time (ISO text; naive = UTC, as the database keeps it), aware - None when it isn't one."""
+    try:
+        at = dt.datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+    return at.replace(tzinfo=dt.timezone.utc) if at is not None and at.tzinfo is None else at
+
+
 def _setup_list(value: Any) -> List[str]:
     """The setups Autopilot may take, by strategy key, each once; not a list = none named (every setup)."""
     if not isinstance(value, (list, tuple)):
@@ -195,6 +204,9 @@ class AutoPilot:
         #: losses that stopped it are not counted against it again. A re-arm on the day it stopped sets the next
         #: session - no entries before then
         self._rolling_from: str = ""
+        #: ...and the moment of a re-arm made on a later day: entries resume at once, so what closed before the click,
+        #: that morning's losses too, is part of what the owner has just accepted. None = that whole session counts
+        self._rolling_since: Optional[dt.datetime] = None
         self._rolling: tuple = (float("-inf"), 0.0)    # (monotonic time read, realized P/L over the sessions counted)
         self._open_loss: tuple = (float("-inf"), 0.0)  # (monotonic time read, what the open positions lost today)
         #: what that reading couldn't measure as it should, in words (engine.open_losses_note), and the last one logged
@@ -243,6 +255,7 @@ class AutoPilot:
             "rolling_stop_day": self._rolling_stop_day,
             "rolling_stop_reason": self._rolling_stop_reason,
             "rolling_from": self._rolling_from,
+            "rolling_since": self._rolling_since.isoformat() if self._rolling_since else "",
             "max_giveback_pct": self.max_giveback_pct,
             # the day trades' peak - under a key of its own: a peak saved as "peak_realized" counted swing trades too
             "peak_day_realized": self._peak_realized,
@@ -305,6 +318,7 @@ class AutoPilot:
         self._rolling_stop_day = stopped_on and (_iso_day(stopped_on) or clock.session_date().isoformat())
         self._rolling_stop_reason = str(d.get("rolling_stop_reason") or "") if self._rolling_stop_day else ""
         self._rolling_from = _iso_day(d.get("rolling_from"))
+        self._rolling_since = _moment(d.get("rolling_since"))
         if isinstance(d.get("skip_noise"), list):
             self.skip_noise = [str(n) for n in d["skip_noise"] if str(n) in NOISE_LABELS]
         if "cooldown_after_loss" in d:
@@ -466,9 +480,10 @@ class AutoPilot:
     # ---- the several-session stop: re-armed by the owner -------------------- #
     def rearm(self) -> Dict[str, Any]:
         """The owner's word that Autopilot may take entries again after the several-session loss stop. The losses
-        that stopped it are not counted against it again: the stop counts from the session entries resume in.
-        Re-armed on the day it stopped, that is the next session - like the daily stop, it is not lifted the same
-        day; re-armed on a later day, at once."""
+        that stopped it are not counted against it again. Re-armed on the day it stopped, entries resume with the
+        next session - like the daily stop, it is not lifted the same day - and the stop counts from there; re-armed
+        on a later day, at once, and the stop counts what closes after the click: a loss closed earlier that day
+        would otherwise stop it again on the next pass, or use up part of the new allowance."""
         self._roll_day()
         if not self._rolling_stop_day:
             return {"ok": False, "reason": "Autopilot isn't stopped by the several-session loss stop - "
@@ -477,16 +492,23 @@ class AutoPilot:
         same_day = self._rolling_stop_day >= today.isoformat()
         start = clock.next_trading_day(today) if same_day else today
         self._rolling_from = start.isoformat()
+        self._rolling_since = None if same_day else clock.now_ny()
         self._rolling_stop_day = self._rolling_stop_reason = ""
         self._rolling = (float("-inf"), 0.0)
         self._persist()
         self.publish_status()
         log.warning("autopilot re-armed by the owner after the several-session loss stop - it counts from %s",
-                    self._rolling_from)
-        note = ("Autopilot is re-armed. " + (
-            f"It stopped today, so entries resume with the next session ({start.isoformat()}); "
-            if same_day else "Entries resume now; ")
-            + f"the several-session loss stop counts afresh from {start.isoformat()}.")
+                    self._rolling_since or self._rolling_from)
+        if same_day:
+            note = (f"It stopped today, so entries resume with the next session ({start.isoformat()}); the "
+                    f"several-session loss stop counts afresh from {start.isoformat()}.")
+        else:
+            # today's losses can be past the daily limit as well - a stop of its own, which this doesn't lift
+            held = self._loss_stop_reason if self.stopped_for_the_day else self.daily_loss_reason(self._equity())
+            note = (("Entries resume now" if not held else
+                     f"The stop for the day still holds - {held} - so entries resume with the next session")
+                    + "; the several-session loss stop counts only what closes from now on.")
+        note = "Autopilot is re-armed. " + note
         return {"ok": True, "note": note}
 
     @property
@@ -956,9 +978,7 @@ class AutoPilot:
         self._blocked_note = ""
 
         # the account as sizing sees it - a trading-capital limit shrinks it
-        sizing = getattr(self.engine, "sizing_account", None)
-        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
-        equity = float(getattr(acct, "equity", 0.0) or 0.0)
+        equity = self._equity()
         actions: List[Dict[str, Any]] = []
         taken = 0                              # new entries opened this cycle
 
@@ -1344,7 +1364,8 @@ class AutoPilot:
     def _realized_rolling(self) -> Optional[float]:
         """Realized P/L of the trades closed over the sessions the several-session stop counts, on the venue
         Autopilot trades on, taken by hand or by Autopilot: the last ``rolling_loss_sessions`` sessions, today's
-        included, and none before the session a re-arm set (_rolling_from). None when it can't be read at all -
+        included, and none before the session, or the moment, a re-arm set (_rolling_from, _rolling_since) - a trade
+        without the time it closed counts. None when it can't be read at all -
         a failed read keeps the last figure read, like today's (_realized_today)."""
         mono = time.monotonic()
         if mono - self._rolling[0] < self.ROLLING_CACHE_S:
@@ -1363,8 +1384,10 @@ class AutoPilot:
             return 0.0
         venue = getattr(self.engine, "_venue", None)
         try:
+            since = self._rolling_since
             total = sum(float(t.get("realized_pl") or 0.0) for t in read(first, today)
-                        if not venue or (t.get("broker") or "paper") == venue)
+                        if (not venue or (t.get("broker") or "paper") == venue)
+                        and (since is None or (_moment(t.get("exit_time")) or since) >= since))
         except Exception:  # noqa: BLE001
             log.debug("could not read the last sessions' closed trades", exc_info=True)
             return self._rolling[1] if self._rolling[0] > float("-inf") else None
@@ -1569,15 +1592,19 @@ class AutoPilot:
         what really vets them."""
         return self.min_confidence if timeframe == "INTRADAY" else self.min_swing_confidence
 
+    def _equity(self) -> float:
+        """The account's value as sizing sees it, which the loss stops are a % of - 0 when it isn't known."""
+        sizing = getattr(self.engine, "sizing_account", None)
+        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
+        return float(getattr(acct, "equity", 0.0) or 0.0)
+
     def verdict(self, p: Any) -> str:
         """What Autopilot makes of a play, in words, for the dashboard's notes."""
         if not self.enabled:
             return "Autopilot is off"
         if p.id in self._acted:
             return "Autopilot has acted on it"
-        sizing = getattr(self.engine, "sizing_account", None)
-        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
-        gate = self._last_reason.get(p.id) or self._pre_gate(p, float(getattr(acct, "equity", 0.0) or 0.0))
+        gate = self._last_reason.get(p.id) or self._pre_gate(p, self._equity())
         return f"won't take it: {gate}" if gate else "passes its checks - it can take it on the next pass"
 
     @property
