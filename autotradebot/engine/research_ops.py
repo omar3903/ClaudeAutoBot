@@ -77,8 +77,7 @@ class ResearchOps:
             market=self._regime_history, earnings=self.earnings.times if cfg.signals.enabled else None,
             pairs=self._pair_replay_inputs() if cfg.pairs.enabled else None,
             held_out_fraction=float(cfg.replay.held_out_fraction),
-            news=self._news_history if cfg.signals.enabled else None, benchmark=BENCHMARK,
-            records=self.strategy_odds(), resume=resume)
+            news=self._news_history if cfg.signals.enabled else None, benchmark=BENCHMARK, resume=resume)
 
     def _resume_replay(self) -> None:
         """Once after a start, from the scan loop: pick up the replay a restart interrupted. The runner

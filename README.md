@@ -1350,7 +1350,8 @@ there. The statistical noise checks (`not_trending`, `not_mean_reverting`,
 `move_without_news`) are skipped by themselves once the replay shows real
 evidence that the trades they remove are worse: over every session they averaged
 at least 0.05R a trade below the ones kept, two standard errors or more apart
-(Welch's t of -2 or lower), and they did worse on the held-out sessions too. A
+(Welch's t of -2 or lower), and they did worse on the held-out sessions too - among
+the day trades and among the swing trades, each on its own. A
 gap of a few hundredths of an R, or one inside the noise, would flip the skip on
 and off from one replay to the next. Each
 entry risks no more than `risk.max_risk_per_trade_pct`, lowered to **half-Kelly**
@@ -1701,8 +1702,10 @@ follows every play the way the automatic exits would. Its settings are in
   (`risk.min_reward_risk`) is never on the board, so the replay never trades it; and a strategy's
   Autopilot record counts only the trades Autopilot would take - its skipped flags, its confirmations,
   its own reward:risk floor and its confidence floors, read off the features kept on each replayed
-  trade. The replayed plays also state the same calibrated odds as live, from the strategy records
-  the replay is handed.
+  trade. The replayed plays state the setups' own odds. The live board's odds lean on the strategy's
+  record, but that record is made from the replay itself: handed back to it, each trade was judged by
+  what came after it, and a setup's plays could be flagged as low value one day and not the next with
+  no change in the market.
 * **Which stocks.** Day-trade setups replay on the hot list and the kept buffer names (their 5-minute
   candles cost IBKR requests). Swing setups replay on every watchlist stock **and on the full scan's
   400 leaders** (`replay.swing_stocks`; 0 = the watchlist only) - their daily candles are already on
