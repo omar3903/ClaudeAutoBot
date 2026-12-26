@@ -71,7 +71,7 @@ from ..execution.order_builder import plan_order
 from ..execution.protective_stops import TAG as STOP_TAG, TARGET_TAG, stop_exit_reason
 from ..indicators import ta
 from ..persistence.db import init_db
-from ..persistence.repository import Repository
+from ..persistence.repository import Repository, trade_id_of
 from ..risk.pdt_guard import PdtGuard
 from ..risk.position_sizing import SizingResult, liquidity_cap, size_play
 from ..research.features import play_features
@@ -123,6 +123,8 @@ LIVE_MODE_OFF = ("Live trading is switched off. To allow it, set  account.allow_
 #: the session a price was traded in, as a stock's price line says it
 SESSION_WORDS = {clock.Session.PRE: "pre-market", clock.Session.REGULAR: "regular",
                  clock.Session.POST: "after-hours", clock.Session.CLOSED: "closed"}
+#: why a click on a play another click or Autopilot is deciding on is refused (PlayBoard.claim)
+DECIDING = "this play is being decided on this moment - try again in a few seconds"
 #: why an entry is refused while the open trades can't be read (open_risk_usd)
 OPEN_RISK_UNREAD = ("the open trades couldn't be read, so the risk already open is unknown - nothing is sized "
                     "until they can be")
@@ -2660,13 +2662,18 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "caps": list(sizing.caps_hit), "limits": dict(sizing.limits)}
 
     def approve_play(self, play_id: str, operator: str = "operator") -> Dict[str, Any]:
-        with self._switch_lock:
+        # the play is held on the board until this is over: a scan that finds its setup again while the account and the
+        # price are read would put a new play in its place, still on offer once this one is sent
+        with self._switch_lock, self.board.claim(play_id) as p:
             locked = self._locked()
             if locked:
                 return {"ok": False, "reason": locked}
-            p = self.board.get(play_id)
             if p is None:
-                return {"ok": False, "reason": "play not found (it may have expired)"}
+                return {"ok": False, "reason": ("play not found (it may have expired)" if self.board.get(play_id) is None
+                                                else DECIDING)}
+            if p.status is PlayStatus.REJECTED:
+                return {"ok": False, "reason": "this play was dismissed"}
+            self._note_sent_before(p)
             if p.status in _ACTED_ON:
                 return {"ok": False, "already_executed": True, "trade_id": p.trade_id,
                         "reason": f"already {p.status.value.lower()}" + (f" - trade {p.trade_id}" if p.trade_id else "")}
@@ -2720,6 +2727,19 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # the shares sent and their risk - the last look may have re-sized them at a re-priced limit, so the
             # preview's are not always what went out (a fill's own count, in ``out``, wins)
             return {"ok": out.get("ok", False), "qty": p.suggested_qty, "est_risk": round(p.dollar_risk, 2), **out}
+
+    def _note_sent_before(self, p: Play) -> None:
+        """Mark a play the board still offers that went out before - by its trade record, open or closed, or its row in
+        the play log (the app stopped before it saved the board again, say) - so it isn't offered again, nor sent: a
+        play makes one trade record, so shares bought under its id a second time would get none, and no stop and no
+        exit with it."""
+        if p.status in _ACTED_ON:
+            return
+        trade = self.repo.get_trade(trade_id_of(p.id))
+        status = PlayStatus.FILLED.value if trade else (self.repo.get_play(p.id) or {}).get("status")
+        if status in {s.value for s in _ACTED_ON}:
+            log.warning("%s (play %s) was sent before - it isn't offered or sent again", p.symbol, p.id)
+            p.status, p.trade_id = PlayStatus(status), trade["id"] if trade else p.trade_id
 
     def _keep_last_look(self, p: Play, why: str, seen: Mapping[str, Any], operator: str) -> None:
         """Keep a last look that refused an entry with its play, and the quote it read: the daily review follows
@@ -2925,17 +2945,19 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return None
 
     def reject_play(self, play_id: str, operator: str = "operator") -> Dict[str, Any]:
-        p = self.board.get(play_id)
-        row = self.repo.get_play(play_id)
-        sent = (p is not None and p.status in _ACTED_ON) or (
-            row is not None and row.get("status") in {s.value for s in _ACTED_ON})
-        if sent:
-            return {"ok": False, "reason": "an order has already gone out for this play - it can't be dismissed"}
-        if p:
-            p.status = PlayStatus.REJECTED
-            if row is None:
-                self.repo.record_play(p)                  # found by a quick re-check, which isn't logged
-        self.repo.set_play_status(play_id, PlayStatus.REJECTED.value, operator)
+        with self.board.claim(play_id) as p:              # held, as in approve_play: a scan puts no new play in its place
+            if p is None and self.board.get(play_id) is not None:
+                return {"ok": False, "reason": DECIDING}
+            row = self.repo.get_play(play_id)
+            sent = (p is not None and p.status in _ACTED_ON) or (
+                row is not None and row.get("status") in {s.value for s in _ACTED_ON})
+            if sent:
+                return {"ok": False, "reason": "an order has already gone out for this play - it can't be dismissed"}
+            if p:
+                p.status = PlayStatus.REJECTED
+                if row is None:
+                    self.repo.record_play(p)              # found by a quick re-check, which isn't logged
+            self.repo.set_play_status(play_id, PlayStatus.REJECTED.value, operator)
         self._day_changed(now=True)
         self._publish("play.decided", play_id=play_id, decision="rejected")
         return {"ok": True}

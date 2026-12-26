@@ -108,6 +108,11 @@ def _dhm(td: dt.timedelta) -> str:
     return f"{m}m"
 
 
+def trade_id_of(play_id: str) -> str:
+    """The id of the trade a play makes when its entry fills - one play, one trade (Repository.open_trade)."""
+    return f"trd_{play_id.split('_', 1)[-1]}"
+
+
 def _f(x) -> Optional[float]:
     return None if x is None else float(x)
 
@@ -264,7 +269,7 @@ class Repository:
         model learns from; ``submitted_at``: when the entry order went out; ``decision``: the quote
         at the decision (``mid``, ``spread_bps``, ``live``), which the fill is measured against when it
         was live (_shortfall)."""
-        tid = f"trd_{play.id.split('_', 1)[-1]}"
+        tid = trade_id_of(play.id)
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         with session_scope() as s:
             existing = s.get(Trade, tid)

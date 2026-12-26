@@ -1075,8 +1075,11 @@ Who decided and when are kept. The log keeps only the plays the board holds: a
 setup already acted on this session isn't offered again, so it isn't logged
 again, and a scan never overwrites a play that has been sent, filled or
 dismissed. A play dismissed before any scan logged it is logged when dismissed,
-and a play whose order has gone out can't be dismissed. Rows from before this
-change: `python scripts/repair_play_log.py` says which sent plays never filled
+and a play whose order has gone out, or is going out this moment, can't be
+dismissed. A play makes one trade: Execute refuses one that already has a trade
+record, or whose order the play log says is still out, whatever the table still
+shows. Rows from before what became of a play was saved:
+`python scripts/repair_play_log.py` says which sent plays never filled
 (`--apply` marks them CANCELED; an entry that filled while the app was off would
 match too, so check the untracked shares first).
 

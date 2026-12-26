@@ -3061,6 +3061,108 @@ def test_an_approval_the_broker_didnt_answer_in_time_stays_sent_and_is_never_sen
     assert not again["ok"] and again["already_executed"]
 
 
+def _rescan(engine, symbol, targets=None):
+    """The quick re-check finds the setup on ``symbol`` again: a scan always makes a new play for it."""
+    again = _play(symbol)
+    again.targets = targets or again.targets
+    engine._size_plays([again])
+    engine.board.replace([again], [symbol], confirm=False)
+
+
+def test_a_click_that_overlaps_a_re_check_leaves_the_setup_sent_and_never_sends_it_twice(engine, monkeypatch):
+    from autotradebot.core.enums import PlayStatus
+    from autotradebot.core.models import Quote
+
+    _plain_sizing(engine, monkeypatch)
+    broker = _EntryAccount()                                                # leaves its orders working
+    engine.executor.rebind(broker, venue="ibkr-paper")
+    plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
+    assess = engine.assess_play                                             # its real sizing, whatever the clock says
+    monkeypatch.setattr(engine, "assess_play", lambda pid: {**assess(pid), "can_execute": True, "reasons": [],
+                                                            "order_plan": dict(plan)})
+    p = _play("T07")
+    p.targets = [112.0]
+    engine.board.replace([p])
+    engine.md.attach(SimpleNamespace(quotes_from_bars=False, name="fake"))
+
+    def quote(symbol):                                                      # the re-check lands while the last look
+        _rescan(engine, "T07", [112.0])                                     # waits for its price
+        return Quote(symbol=symbol, bid=99.99, ask=100.01, last=100.0)
+
+    monkeypatch.setattr(engine.md, "quote", quote)
+    assert engine.approve_play(p.id)["ok"]
+    assert engine.board.get(p.id).status is PlayStatus.SUBMITTED            # the board knows it went out...
+    _rescan(engine, "T07", [112.0])
+    assert [r["status"] for r in engine.current_plays()] == ["SUBMITTED"]   # ...and goes on knowing it
+    again = engine.approve_play(p.id)
+    assert not again["ok"] and again["already_executed"] and len(broker.orders) == 1
+
+
+def test_a_dismissal_that_overlaps_a_re_check_stays_dismissed(engine, monkeypatch):
+    from autotradebot.core.enums import PlayStatus
+
+    p = _play("T08")
+    engine.board.replace([p])
+    engine.repo.record_play(p)
+    get_play = engine.repo.get_play
+
+    def slow_read(play_id):                                                 # the re-check lands during the dismissal's
+        _rescan(engine, "T08")                                              # read of the play log
+        return get_play(play_id)
+
+    monkeypatch.setattr(engine.repo, "get_play", slow_read)
+    assert engine.reject_play(p.id)["ok"]
+    assert engine.board.get(p.id).status is PlayStatus.REJECTED
+    _rescan(engine, "T08")
+    assert [q.status for q in engine.board.plays.values()] == [PlayStatus.REJECTED]
+    out = engine.approve_play(p.id, operator="autopilot")                   # Autopilot's pass had it from before
+    assert not out["ok"] and "dismissed" in out["reason"] and p.status is PlayStatus.REJECTED
+
+
+def test_a_play_being_entered_this_moment_cant_be_dismissed_beside_it(engine, monkeypatch):
+    p = _play("T09")
+    engine.board.replace([p])
+    engine.repo.record_play(p)
+    answers = []
+    monkeypatch.setattr(engine, "assess_play",
+                        lambda pid: {"ok": True, "can_execute": True, "reasons": [], "order_plan": {}})
+    # the dismissal comes in while the approval looks at the price
+    monkeypatch.setattr(engine, "_chase_check", lambda *a, **kw: answers.append(engine.reject_play(p.id)))
+    monkeypatch.setattr(engine.executor, "execute_play", lambda p, account, **kw: {"ok": True, "status": "SUBMITTED"})
+    assert engine.approve_play(p.id)["ok"]
+    assert not answers[0]["ok"] and "this moment" in answers[0]["reason"]
+    assert engine.repo.get_play(p.id)["status"] == "ACCEPTED"               # as the approval left it, not REJECTED
+
+
+def test_a_play_sent_before_is_never_sent_again_whatever_the_board_says(engine, monkeypatch):
+    """The board can offer a play that went out already - it was saved before the send, say, and the app stopped
+    before it was saved again. A second order under the play's id would buy shares that get no record, no stop and no
+    exit: the id makes one trade record."""
+    from autotradebot.core.enums import PlayStatus
+
+    monkeypatch.setattr(engine, "assess_play",
+                        lambda pid: {"ok": True, "can_execute": True, "reasons": [], "order_plan": {}})
+    monkeypatch.setattr(engine, "_chase_check", lambda p, plan, seen, **kw: None)
+    sent = []
+    monkeypatch.setattr(engine.executor, "execute_play",
+                        lambda p, account, **kw: sent.append(p.symbol) or {"ok": True, "status": "SUBMITTED"})
+    traded, working = _play("AAA"), _play("BBB")
+    for p in (traded, working):
+        p.suggested_qty = 5
+        engine.repo.record_play(p)
+    tid = engine.repo.open_trade(traded, 100.0, 5, "ibkr-paper")
+    engine.repo.close_trade(tid, 105.0, exit_reason="target")               # its trade is over...
+    engine.repo.set_play_status(working.id, "SUBMITTED", "autopilot")       # ...the other's entry not heard of yet
+    engine.board.replace([traded, working])
+
+    out = engine.approve_play(traded.id, operator="autopilot")
+    assert not out["ok"] and out["already_executed"] and out["trade_id"] == tid
+    out = engine.approve_play(working.id)
+    assert not out["ok"] and out["already_executed"] and "submitted" in out["reason"]
+    assert sent == []
+    assert (traded.status, working.status) == (PlayStatus.FILLED, PlayStatus.SUBMITTED)    # no longer on offer
+
+
 def test_new_plays_and_an_approval_wake_the_stream_loop_and_stopping_ends_it(engine, monkeypatch):
     engine._stream_wake.clear()
     engine._publish_plays()
