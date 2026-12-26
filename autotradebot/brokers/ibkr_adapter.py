@@ -1201,7 +1201,9 @@ class IbkrBroker(BrokerAdapter):
         They book a record whose position was closed in TWS, or by an exit that filled while the
         app was down. [] only when IBKR answered with none: a read that fails (not connected, an
         error, no answer in time) raises BrokerError - "not known" is never "none", which would
-        let a record whose position is gone be deleted rather than booked."""
+        let a record whose position is gone be deleted rather than booked. The fee is the one on the
+        copy ib_async made when it first heard of the execution: IBKR's report comes a moment later
+        and goes on that one alone, so the answers to later requests carry none."""
         if not self.is_connected:
             raise BrokerError("IBKR is not connected - its executions can't be read")
         from ib_async import ExecutionFilter
@@ -1209,10 +1211,11 @@ class IbkrBroker(BrokerAdapter):
         wanted = ExecutionFilter(symbol=symbol or "", acctCode=self.account_id or "")
 
         async def run(ib):
-            return await ib.reqExecutionsAsync(wanted)
+            answer = await ib.reqExecutionsAsync(wanted) or []
+            return answer, {f.execution.execId: _commission(f.commissionReport) for f in ib.fills()}
 
         try:
-            reported = self._session.run_coro(run, timeout=timeout) or []
+            reported, fees = self._session.run_coro(run, timeout=timeout)
         except Exception as e:  # noqa: BLE001
             log.debug("executions for %s unavailable: %s", symbol or "the account", e)
             raise BrokerError(f"IBKR's executions for {symbol or 'the account'} couldn't be read: {e}") from e
@@ -1233,7 +1236,8 @@ class IbkrBroker(BrokerAdapter):
                             symbol=contract.symbol,
                             side=Side.LONG if str(getattr(execution, "side", "")).upper().startswith("B") else Side.SHORT,
                             quantity=shares, price=float(execution.price), ts=when,
-                            commission=_commission(getattr(item, "commissionReport", None)),
+                            commission=(_commission(getattr(item, "commissionReport", None))
+                                        or fees.get(getattr(execution, "execId", ""), 0.0)),
                             tag=str(getattr(execution, "orderRef", "") or "")))
         return sorted(out, key=lambda f: f.ts)
 

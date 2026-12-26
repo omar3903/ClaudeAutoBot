@@ -128,6 +128,9 @@ class FakeIB:
     def isConnected(self):
         return self._connected
 
+    def fills(self):
+        return []                                  # the executions of this connection, as ib_async keeps them
+
     async def connectAsync(self, host, port, clientId, timeout, readonly):
         self._connected = True
         self.client._reqIdSeq = 100                    # like ib_async's, request ids start again with the connection
@@ -866,6 +869,26 @@ def test_each_fill_carries_the_tag_of_the_order_it_filled(broker):
     for unset in (1.7976931348623157e308, float("nan"), None):                # IBKR's "unset" number, NaN, none
         item.commissionReport = SimpleNamespace(commission=unset)
         assert broker.get_fills("AAPL")[0].commission == 0.0
+
+
+def test_a_fee_reported_late_is_read_from_the_copy_of_the_execution_ib_async_puts_it_on(broker):
+    """ib_async answers every request for the executions with copies that have no fee, and puts IBKR's commission
+    report, when it comes, on the one it made when it first heard of the execution."""
+    from ib_async import CommissionReport, Contract, Execution, Fill as IbFill
+
+    def copy(exec_id, fee=0.0):
+        when = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.timezone.utc)
+        return IbFill(Contract(symbol="AAPL"),
+                      Execution(execId=exec_id, orderId=7, side="BOT", shares=10.0, price=12.5, time=when),
+                      CommissionReport(execId=exec_id, commission=fee), when)
+
+    async def executions(wanted):
+        return [copy("x.1"), copy("x.2"), copy("x.3", fee=0.5)]
+
+    ib = broker._session.ib
+    ib.reqExecutionsAsync = executions
+    ib.fills = lambda: [copy("x.1", fee=1.25), copy("x.2")]                    # the second one's hasn't come yet
+    assert [f.commission for f in broker.get_fills("AAPL")] == [1.25, 0.0, 0.5]
 
 
 def test_executions_that_cant_be_read_raise_rather_than_read_as_none(broker):
