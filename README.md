@@ -1875,7 +1875,8 @@ both together within the buying power and the trading capital.
 
 **Safety** - both legs are market orders in the regular session. If the second can't be sent,
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
-half on. The legs carry no stop or target of their own, so the regular exit manager leaves them
+half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
+report comes, and closed then. The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. Live pairs need $25,000+ in a margin account.
 

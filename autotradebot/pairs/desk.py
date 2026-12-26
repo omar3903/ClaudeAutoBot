@@ -170,12 +170,13 @@ class PairDesk:
             self.repo.record_play(leg)                  # a trade's play must be on record before the trade opens
         sent = self._send(executor, first, account)
         if not sent.get("ok"):
-            return self._fail(pid, f"The {m.first} order wasn't sent: {sent.get('reason')}")
+            self._unwind(executor, [first])             # unanswered, it may have reached the broker all the same
+            return self._fail(pid, f"The {m.first} order {_not_sent(sent)}: {sent.get('reason')}")
         sent = self._send(executor, second, account)
         if not sent.get("ok"):
-            self._unwind(executor, [first])
-            return self._fail(pid, f"The {m.second} order wasn't sent ({sent.get('reason')}), so the {m.first} "
-                                   "leg was closed again.")
+            self._unwind(executor, [first, second])
+            return self._fail(pid, f"The {m.second} order {_not_sent(sent)} ({sent.get('reason')}), so the {m.first} "
+                                   "leg is being closed again.")
         with self._lock:
             self._legs[pid], self._entering_at[pid] = (first, second), time.monotonic()
         self.sync(executor)
@@ -212,8 +213,8 @@ class PairDesk:
             for t in (first, second):
                 if t and t["status"] == "OPEN":
                     executor.close_trade(t["id"], reason="pair-unwind")
-            self._fail(pid, "One leg didn't fill, so the other was closed again." if failed else
-                       "The legs didn't both fill in time, so what did fill was closed again.")
+            self._fail(pid, "One leg didn't fill, so the other is being closed again." if failed else
+                       "The legs didn't both fill in time, so what did fill is being closed again.")
 
     # ------------------------------------------------------------------ managing
     def manage(self, executor, prices: Mapping[str, float], closes: Closes, *, in_window: bool,
@@ -348,6 +349,8 @@ class PairDesk:
         return executor.flatten_untracked(leg.symbol, "LONG" if position.quantity > 0 else "SHORT", qty)
 
     def _unwind(self, executor, plays: Iterable[Play]) -> None:
+        """Take the legs off again. One the app hasn't heard filled yet - at IBKR a send never comes back filled - is
+        called off and followed: what it bought is booked when the broker says so, and closed then (manage)."""
         for p in plays:
             if p.trade_id:
                 executor.close_trade(p.trade_id, reason="pair-unwind")
@@ -445,6 +448,11 @@ def _leg(model: PairModel, symbol: str, side: Side, price: float, qty: int, pair
                 rationale=f"one leg of the {model.id} pair", tags=["pair-leg"], pair_id=pair_trade_id)
     play.suggested_qty = int(qty)
     return play
+
+
+def _not_sent(sent: Mapping[str, Any]) -> str:
+    """How a leg's order failed, in words: an order the broker didn't answer in time may have reached it."""
+    return "got no answer" if sent.get("sent_unknown") else "wasn't sent"
 
 
 def _leg_reason(reason: Optional[str]) -> str:

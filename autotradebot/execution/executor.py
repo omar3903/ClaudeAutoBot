@@ -40,9 +40,10 @@ longer in flight though (``symbols_in_flight(unbooked=False)``): its order is do
 explains see them. Closing them as shares without a record (close_untracked) takes the entry off the books, so no
 record appears later for shares already sold; a quit's cancels leave it followed.
 
-An entry the app calls off itself - one that took too long, or filled in part and stalled, a quit's - is followed until
-the broker has said how it ended (:meth:`Executor._call_off_entry`): it may have filled in part, or fill before the
-cancel lands, and only that answer books those shares. The quit waits for it.
+An entry the app calls off itself - one that took too long, or filled in part and stalled, a quit's, a pair leg whose
+other leg failed - is followed until the broker has said how it ended (:meth:`Executor._call_off_entry`): it may have
+filled in part, or fill before the cancel lands, and only that answer books those shares. The quit waits for it, and
+the pairs desk closes the leg once it is booked.
 
 Each fill is booked with the fees the broker has reported for it (OrderResult.commission, or its fills') and the id of
 the order that filled. IBKR's commission report comes a moment after each execution, so the order sync adds what it
@@ -375,12 +376,13 @@ class Executor(ProtectiveStops):
         self._swept_at = 0.0            # ...so its stop at the broker goes on the very next pass
 
     def cancel_entries_for(self, play_id: str) -> int:
-        """Call off the entry orders still working for one play - a pair leg whose other leg failed. A leg that filled
-        whose booking the database refused so far has nothing to cancel: it stays followed, its play marked called off
-        all the same, so the next pass books it once the database takes it - a leg whose pair is over, which the desk
-        closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would stay at the broker
-        with no record, no stop and no exit. (A leg whose shares the desk closes as shares without a record - _flatten -
-        is taken off the books by that close: _unwound.)"""
+        """Call off the entry orders still working for one play - a pair leg whose other leg failed - each followed to
+        its end (_call_off_entry), its play marked called off. A leg is a market order: at IBKR it has mostly filled by
+        now, the app only hasn't heard yet - and what it bought is booked as the broker says so, a leg whose pair is
+        over, which the desk closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would
+        stay at the broker with no record, no stop and no exit. A leg that filled whose booking the database refused so
+        far has nothing to cancel, and is followed to its booking the same way. (A leg whose shares the desk closes as
+        shares without a record - _flatten - is taken off the books by that close: _unwound.)"""
         n = 0
         with self._lock:
             for oid, p in list(self._pending.items()):
@@ -388,9 +390,8 @@ class Executor(ProtectiveStops):
                     if self._entry_unbooked(p):
                         log.warning("UNBOOKED ENTRY KEPT  %s (play %s): the pairs desk called its pair off - the leg "
                                     "is booked once the database takes it, and closed then", p.play.symbol, play_id)
-                    else:
-                        self._cancel_quietly(oid, "called off by the pairs desk", p)
-                        self._pending.pop(oid, None)
+                    elif not p.expired:
+                        self._call_off_entry(oid, p, "called off by the pairs desk")
                     p.play.status = PlayStatus.CANCELED
                     n += 1
             n += self._call_off_unknown(lambda p: p.play.id == play_id, "called off by the pairs desk")
