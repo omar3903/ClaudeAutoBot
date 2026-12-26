@@ -1976,9 +1976,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         gone = self.position_check.gone(
             venue, mine, held=set(held), busy=self.executor.pending_exit_trade_ids(),
             account_age_s=account_age_s, connection_age_s=connection_age_s, force=force)
-        closed, removed = self._settle_gone(gone)
+        closed, removed = self._settle_gone(gone, force)
         if closed:
-            log.warning("booked %d record(s) whose position is gone from %s's fills: %s", len(closed), venue,
+            log.warning("closed %d record(s) whose position is gone from %s: %s", len(closed), venue,
                         ", ".join(f"{c['symbol']} at {c['exit_price']} ({c['reason']})" for c in closed))
         if removed:                                      # each said, with why, as it was deleted (_settle_gone)
             self._publish("trades.removed", trades=removed, venue=venue, venue_label=venue_label(venue))
@@ -2030,17 +2030,24 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             log.warning("another IBKR account is connected: %s", self._other_account_note())
         self._away_logged = ids
 
-    def _settle_gone(self, gone: List[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def _settle_gone(self, gone: List[Mapping[str, Any]],
+                     force: bool = False) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Each record whose position is gone: closed at the price the broker's fills say its remaining
         shares went for (_exit_fill), so the journal, the strategy records and the sizing learn its outcome -
         with the reason the orders that sold them give (_gone_reason): "closed-outside" only when an order
         from outside the app sold some of them; one of its own exits - a quit's - is closed as what it was sent
         for, its stop as a stop. One whose fills couldn't be read is left for a later check - its exit may well
-        be there, and deleted the trade would be lost. One whose fills, read fine, show no exit since the entry it
-        hasn't booked already (IBKR keeps only the current session's) is deleted, the last resort - only while it has
-        booked no exit at all: one with a part off already (an exit capped at the shares held, a target's part) keeps
-        that part's outcome, and the shares no execution accounts for are closed at the price of its last exit booked,
-        noted on the record as an estimate. Decided and booked under the executor's lock, as _settle_short's are, and
+        be there, and deleted the trade would be lost.
+
+        Shares no execution accounts for, though the fills were read fine, are closed on an estimate the record's notes
+        own up to. IBKR lists only today's executions, so a position entered on an earlier day may have gone while the
+        app wasn't listening - to its stop, mostly, and a deleted record would keep that loss out of every result. It
+        is closed at the price its stop or target rested at (_resting_exit); when neither is what closed it, at the
+        price of its last exit booked, or of its entry with none booked. A record is deleted, the last resort, only
+        with no exit booked, and only where that can't have happened: entered today, with no sign that the broker ever
+        had an order of it (_ordered), on the simulator, or after a reset of it (``force``).
+
+        Decided and booked under the executor's lock, as _settle_short's are, and
         a trade the order sync is about to book - an exit still working, a fill of its stop or target waiting to be
         saved, or one of a stop or target this run follows - is left to it. A booking the database refuses changes
         nothing and is tried again on a later check (_booking_refused). Returns (closed, removed)."""
@@ -2052,12 +2059,22 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         for t in gone:
             tid, sym = t["id"], t["symbol"]
             row = {"id": tid, "symbol": sym, "side": t["side"], "quantity": t["quantity"]}
+            entered, resting = _utc(t.get("entry_time")), None
+            # by the calendar day, as IBKR counts its executions: on a Saturday, Friday's are gone
+            earlier = (self._venue != "paper" and not force and entered is not None
+                       and entered.astimezone(clock.NY).date() < clock.now_ny().date())
+            reading = "fills"
             try:
                 fills = list(get(sym) or []) if callable(get) else []
+                if earlier:
+                    reading = "orders"
+                    known = self.repo.trade_record(tid) or {}
+                    if self._exit_fill(t, fills, known) is None:
+                        resting = self._resting_exit(t, known)
             except Exception as e:  # noqa: BLE001 - the broker couldn't say what closed it: nothing is changed
-                # the position check hands it back after its next misses, and the fills are read again then
-                log.info("%s's position is gone from %s, but its fills couldn't be read (%s) - the record %s is "
-                         "kept and looked at again on a later check", sym, venue_label(self._venue), e, tid)
+                # the position check hands it back after its next misses, and they are read again then
+                log.info("%s's position is gone from %s, but its %s couldn't be read (%s) - the record %s is "
+                         "kept and looked at again on a later check", sym, venue_label(self._venue), reading, e, tid)
                 continue
             # decided and booked under the executor's lock: the order sync books its own orders' fills, and one of its
             # bookings landing between the read of the record and the close would count those shares twice, or go
@@ -2077,25 +2094,28 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 untouched = (not exits and not float(now.get("banked_pl") or 0.0)
                              and abs(abs(float(now.get("initial_quantity") or holds)) - holds) < 1e-9)
                 try:
-                    if fill is None and untouched:
+                    if fill is None and untouched and not (earlier and _ordered(rec)):
                         if self.repo.delete_trade(tid, open_only=True):
                             log.warning("TRADE RECORD DELETED  %s (%s): its position is gone from %s and the broker's "
                                         "fills, read fine, show no exit since the entry that the record hasn't booked "
-                                        "already (IBKR keeps only the current session's)",
-                                        sym, tid, venue_label(self._venue))
+                                        "already%s", sym, tid, venue_label(self._venue),
+                                        ", and nothing says the broker ever had an order of it" if earlier else "")
                             removed.append(row)
                         continue
+                    basis = "the price of its fills found"
                     if fill is None:
-                        # a part is booked off already, and nothing the broker reports sold the rest: those shares went
-                        # on an earlier session (IBKR keeps only today's executions) - priced as its last exit booked
+                        # nothing the broker reports sold these shares: they went on an earlier day
                         price = round(float(exits[-1]["price"] if exits else now["entry_price"]), 4)
+                        basis = "the price of its last exit booked" if exits else "the price it was entered at"
                         fill = {"price": price, "quantity": 0.0, "fills": 0, "commission": 0.0, "at": None,
                                 "order_id": "", "reason": "closed-outside", "orders": set()}
+                        if resting is not None:
+                            basis = f"the price its {resting['order']} rested at"
+                            fill.update(resting)
                     rest = holds - fill["quantity"]
                     note = "" if rest <= 1e-9 else (
                         f"{rest:,.0f} of the shares closed have no execution at the broker (IBKR keeps only today's) - "
-                        f"estimated at {fill['price']:.2f}, "
-                        + ("the price of its fills found" if fill["fills"] else "the price of its last exit booked"))
+                        f"estimated at {fill['price']:.2f}, {basis}")
                     reason = fill["reason"]
                     out = self.repo.close_trade(tid, fill["price"], exit_reason=reason,
                                                 commission=fill["commission"], exit_time=fill["at"],
@@ -2106,7 +2126,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             if out and out.get("status") == "CLOSED":
                 ex.forget_open(sym, tid)
                 if note:
-                    log.warning("%s (%s) closed from the broker's fills: %s", sym, tid, note)
+                    log.warning("%s (%s) closed %s: %s", sym, tid,
+                                "from the broker's fills" if fill["fills"] else "on an estimate", note)
                 closed.append({**row, "exit_price": fill["price"], "fills": fill["fills"], "reason": reason,
                                "estimated": bool(note), "realized_pl": out.get("realized_pl")})
                 self._publish("trade.closed", trade=out,
@@ -2114,6 +2135,63 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                               + (", booked from the broker's fills" if fill["fills"] else "")
                               + (f" ({note})" if note else ""))
         return closed, removed
+
+    def _resting_exit(self, t: Mapping[str, Any], rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """The order resting at the broker that most likely closed a position which went on an earlier day, for an
+        estimate of its exit: ``order`` (stop or target), its ``price``, the exit ``reason``, and ``at``, when (None:
+        not known, booked as now). The order audit (``rec``: the trade's Repository.trade_record) says which stop and
+        target rested there, at what price and since when. One still among the working orders hasn't filled, and nor
+        had one the app called off. Of what is left it is the one the candles since show reached first - the stop when
+        one candle holds both, or none shows either: IBKR takes the other off when one fills, so that both are gone
+        doesn't tell which it was. None when neither can have closed it: sold by hand in the broker's app, say.
+        Raises when the broker can't say which orders are working."""
+        tags = {f"{STOP_TAG}{t['id']}": "stop", f"{TARGET_TAG}{t['id']}": "target"}
+        rested: Dict[str, Dict[str, Any]] = {}
+        for o in rec.get("orders") or []:                                   # oldest first
+            req = o.get("request")
+            if not o.get("ok") or not isinstance(req, dict):
+                continue
+            order = tags.get(req.get("tag") or "")
+            price = float(req.get("stop" if order == "stop" else "limit") or 0.0)
+            if o.get("action") == "CANCEL":
+                rested = {k: v for k, v in rested.items() if v["id"] != str(req.get("order_id"))}
+            elif o.get("action") in ("PLACE", "MODIFY") and order and price > 0:
+                rested[order] = {"id": o.get("order_id") or str(req.get("order_id") or ""), "price": price,
+                                 "since": _utc(o.get("ts"))}
+        if not rested:
+            return None
+        working = {tags.get(getattr(o, "tag", "") or "") for o in self._broker.list_orders("WORKING")}
+        prices = {k: v["price"] for k, v in rested.items() if k not in working}
+        if not prices:
+            return None
+        order, at = self._first_reached(t, prices, max(v["since"] for v in rested.values()))
+        order = order or ("stop" if "stop" in prices else "target")
+        reason = stop_exit_reason(t.get("initial_stop_price"), prices[order]) if order == "stop" else "target"
+        return {"order": order, "price": round(prices[order], 4), "reason": reason, "at": at}
+
+    def _first_reached(self, t: Mapping[str, Any], prices: Mapping[str, float],
+                       since: dt.datetime) -> Tuple[str, Optional[dt.datetime]]:
+        """Which of ``prices`` (a trade's stop and target) the candles after ``since`` reached first - the stop when one
+        candle holds both - and when: 5-minute candles, or daily ones (the day's close) once that is longer ago than an
+        intraday request goes back. Only before today: a fill of today's would be among the broker's executions.
+        ("", None) when none shows either, or there are no candles to be had."""
+        sym, long = t["symbol"], t["side"] == "LONG"
+        stop, target = prices.get("stop"), prices.get("target")
+        today = dt.datetime.combine(clock.now_ny().date(), dt.time(), clock.NY)
+        sessions = trade_sessions({"entry_time": since.isoformat()}, clock.session_date())
+        intraday = sessions <= INTRADAY_MAX_SESSIONS
+        request = (INTRADAY_BAR, f"{sessions + 1} D") if intraday else ("1 day", "1 Y")
+        try:
+            frame = self.md.source.history_many({sym: request}, self.scanner.con_ids([sym]), rth=True).get(sym)
+            for bar in (frame[(frame.index > since) & (frame.index < today)].itertuples() if frame is not None else ()):
+                at = _utc(bar.Index.to_pydatetime() + dt.timedelta(hours=0 if intraday else 16))
+                if stop and (bar.low <= stop if long else bar.high >= stop):
+                    return "stop", at
+                if target and (bar.high >= target if long else bar.low <= target):
+                    return "target", at
+        except Exception:  # noqa: BLE001 - no candles: the estimate goes without
+            log.debug("the candles since %s's exit orders rested couldn't be read", sym, exc_info=True)
+        return "", None
 
     #: seconds before a booking from the broker's fills that the database keeps refusing is said on the dashboard again
     BOOKING_REPEAT_S = 300.0
@@ -2453,7 +2531,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             why = "The counts agree now - there's nothing to fix."
         elif kind == "none":
             why = (f"{where} shows no {symbol} shares. The position check books the record closed from the broker's "
-                   "fills, or removes it, by itself once it has seen that twice in a row.")
+                   "fills - on an estimate when they went on an earlier day - or removes it, by itself once it has "
+                   "seen that twice in a row.")
         elif kind == "other-side":
             why = f"{where} holds {symbol} the other way round - check the position there; the app won't guess."
         elif kind == "more":
@@ -3388,6 +3467,13 @@ def _utc(value: Any) -> Optional[dt.datetime]:
     if not isinstance(value, dt.datetime):
         return None
     return value.replace(tzinfo=dt.timezone.utc) if value.tzinfo is None else value.astimezone(dt.timezone.utc)
+
+
+def _ordered(rec: Mapping[str, Any]) -> bool:
+    """Whether a trade's record (Repository.trade_record) shows the broker had a real order of it: one the order audit
+    has it take, or the order its entry filled from."""
+    return (any(o.get("action") == "PLACE" and o.get("ok") and o.get("order_id") for o in rec.get("orders") or [])
+            or any(f.get("leg") == "ENTRY" and f.get("broker_order_id") for f in rec.get("fills") or []))
 
 
 def _not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -> List[Tuple[Any, float]]:
