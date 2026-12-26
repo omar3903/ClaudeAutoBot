@@ -718,7 +718,7 @@ def test_a_pair_follows_the_size_factor_the_open_risk_ceiling_and_practice_size(
     assert usual == pytest.approx(equity * risk.max_risk_per_trade_pct / 100.0)
     assert leg == pytest.approx(equity * risk.max_position_pct_of_equity / 100.0)
     engine.set_size_factor(2)
-    assert entered() == pytest.approx((2 * usual, leg))                          # the factor scales the risk, not the cap
+    assert entered() == pytest.approx((2 * usual, leg))                     # the factor scales the risk, not the cap
     at_work = equity * risk.max_open_risk_pct / 100.0 - 0.5 * usual
     assert entered() == pytest.approx((0.5 * usual, leg))                        # only what the ceiling leaves
     refused = len(sent)
@@ -728,10 +728,10 @@ def test_a_pair_follows_the_size_factor_the_open_risk_ceiling_and_practice_size(
     assert "couldn't be read" in entered()
     at_work = 0.0
     engine.set_size_factor(0)
-    assert "position size factor is 0" in entered() and len(sent) == refused     # no order goes out for any of the three
+    assert "position size factor is 0" in entered() and len(sent) == refused    # no order went out for any of the three
 
     engine.set_size_factor(1)
-    engine._risk_pct_for, missing = None, "no replay yet"                        # unproven: practice size, on both counts
+    engine._risk_pct_for, missing = None, "no replay yet"                   # unproven: practice size, on both counts
     assert entered() == pytest.approx((0.25 * usual, leg * risk.practice_position_pct / 100.0))
 
 
@@ -739,8 +739,8 @@ def test_autopilot_enters_no_pair_while_the_size_factor_is_0(engine, monkeypatch
     ap = engine.autopilot
     ap.enabled, ap.trade_types, ap.require_proven = True, ["PAIRS"], False
     engine._refresh_account()
-    monkeypatch.setattr(engine.pairs, "watch", lambda frame, prices: [{"id": "P1", "signal": True, "live": True, "z": 2.4,
-                                                                       "entry_z": 2.0, "side": "LONG"}])
+    row = {"id": "P1", "signal": True, "live": True, "z": 2.4, "entry_z": 2.0, "side": "LONG"}
+    monkeypatch.setattr(engine.pairs, "watch", lambda frame, prices: [row])
     entered = []
     monkeypatch.setattr(engine, "enter_pair", lambda pid, operator="operator": entered.append(pid) or {"ok": True})
     engine.set_size_factor(0)
@@ -940,6 +940,9 @@ def test_the_max_position_note_names_the_caps_that_still_hold_it_down(engine, po
     monkeypatch.setattr(risk, "practice_position_pct", 25.0)
     note = engine.set_max_position_pct(40)["note"]
     assert "up to 40% of the account's value" in note
+    engine.capital[engine._venue] = 25_000.0                                    # a set amount: measured on that
+    assert "up to 40% of the trading capital" in engine.set_max_position_pct(40)["note"]
+    engine.capital.pop(engine._venue)
     assert "never more than the 15% allowed in one stock (risk.max_symbol_pct_of_equity in config.yaml)" in note
     assert "a setup the replay hasn't proven holds 10% at most" in note
     monkeypatch.setattr(risk, "practice_position_pct", 100.0)

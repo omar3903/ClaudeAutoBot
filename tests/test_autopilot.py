@@ -728,7 +728,8 @@ def test_autopilot_can_be_told_to_take_pairs_only():
 
 def test_a_save_with_no_kind_of_trade_to_take_is_refused_and_changes_nothing():
     calls = []
-    ap = AutoPilot(FakeEngine(), _cfg(enabled=False, trade_types=["SWING"]), bus=SILENT, persist=lambda: calls.append(1))
+    ap = AutoPilot(FakeEngine(), _cfg(enabled=False, trade_types=["SWING"]), bus=SILENT,
+                   persist=lambda: calls.append(1))
     for none in ([], ["OPTIONS"], "INTRADAY"):
         with pytest.raises(ValueError, match="at least one kind of trade"):
             ap.configure(enabled=True, trade_types=none, min_confidence=0.8)

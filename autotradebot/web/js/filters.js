@@ -120,7 +120,7 @@ async function saveSize() {
   toast(r.note, "good");
 }
 
-/* ---------- the most one position may hold, % of the account's value ---------- */
+/* ---------- the most one position may hold, % of the account's value - or of the amount set as trading capital ---------- */
 let posDragging = false;
 
 function renderPos() {
@@ -133,13 +133,16 @@ function renderPos() {
 function labelPos(pct) {
   $("#pos-label").textContent = `${Math.round(Number(pct))}%`;
   const c = S.state.capital || {};
-  $("#pos-range").title = `One position may hold up to ${Math.round(Number(pct))}% of the account's value` +
-    (c.account_value ? ` - about ${money(c.account_value * Number(pct) / 100, c.currency)}` : "") +
+  // sizing measures the cap on the amount set as trading capital, never more than the account is worth (capital.py)
+  const base = c.limit ? Math.min(c.limit, c.account_value || 0) : c.account_value;
+  const whose = c.limit ? "the trading capital" : "the account's value";
+  $("#pos-range").title = `One position may hold up to ${Math.round(Number(pct))}% of ${whose}` +
+    (base ? ` - about ${money(base * Number(pct) / 100, c.currency)}` : "") +
     ". Day trades usually hit this cap first, because their stops are tight." +
     // a setup the replay hasn't proven gets a share of this cap (risk.practice_position_pct; 100 = all of it)
     (c.practice_position_pct != null && c.practice_position_pct < 100
-      ? ` A setup the replay hasn't proven holds ${c.practice_position_pct}% of this at most: ${+(Number(pct) * c.practice_position_pct / 100).toFixed(2)}% of the account` +
-        (c.account_value ? `, about ${money(c.account_value * Number(pct) * c.practice_position_pct / 10000, c.currency)}` : "") + "."
+      ? ` A setup the replay hasn't proven holds ${c.practice_position_pct}% of this at most: ${+(Number(pct) * c.practice_position_pct / 100).toFixed(2)}% of ${whose}` +
+        (base ? `, about ${money(base * Number(pct) * c.practice_position_pct / 10000, c.currency)}` : "") + "."
       : "");
 }
 

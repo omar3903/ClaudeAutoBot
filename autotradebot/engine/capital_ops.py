@@ -139,8 +139,9 @@ class CapitalOps:
                 "note": note + ". The caps on open risk, per stock, liquidity and buying power still hold."}
 
     def set_max_position_pct(self, pct: Any) -> Dict[str, Any]:
-        """The most one position may hold, 1-100% of the account's value (risk.max_position_pct_of_equity). Day
-        trades' stops are tight, so this cap - not the risk budget - usually decides their size."""
+        """The most one position may hold, 1-100% of the account's value, or of the amount set as trading capital
+        (risk.max_position_pct_of_equity). Day trades' stops are tight, so this cap - not the risk budget - usually
+        decides their size."""
         locked = self._locked()
         if locked:
             return {"ok": False, "reason": locked}
@@ -155,8 +156,9 @@ class CapitalOps:
         self._settings_changed()
         state = self.capital_state()
         self._publish("capital.updated", capital=state)
+        whose = "the trading capital" if self.capital.get(self._venue) else "the account's value"
         return {"ok": True, "capital": state,
-                "note": f"One position may now hold up to {value:g}% of the account's value"
+                "note": f"One position may now hold up to {value:g}% of {whose}"
                         + self._position_cap_notes(value) + ". A day trade's tight stop "
                         "usually makes this the cap that decides its size; the open-risk ceiling, 1% of the stock's "
                         "daily volume and the buying power still hold."}
