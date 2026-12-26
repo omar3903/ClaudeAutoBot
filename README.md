@@ -290,7 +290,8 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   exit manager only manages trades on the active venue, a manual **Exit** is
   refused for a position held elsewhere, and a platform or Paper/Live switch is
   refused while positions are open on the current venue — so an exit can never
-  be sent to an account that doesn't hold the shares.
+  be sent to an account that doesn't hold the shares — or while an entry order
+  still works there, which nothing would follow any more (wait for it, or cancel it).
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the

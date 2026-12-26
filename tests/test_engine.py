@@ -308,6 +308,22 @@ def test_switching_is_blocked_while_positions_are_open_here(engine, monkeypatch)
     assert engine.set_paper_platform("simulator")["ok"]                # orders stay on the simulator
 
 
+def test_switching_is_blocked_while_an_entry_order_is_working_here(engine, monkeypatch):
+    broker, _, _ = _entry_working(engine, monkeypatch)
+    engine.paper_platform = "ibkr"
+    _allow_live(engine, monkeypatch)
+    for refused in (engine.set_paper_platform("simulator"), engine.set_mode("live")):
+        assert not refused["ok"] and "entry order for AAA is still working" in refused["reason"]
+    assert (engine._venue, engine.mode, engine.paper_platform) == ("ibkr-paper", "paper", "ibkr")
+    assert [w["symbol"] for w in engine.working_entries()] == ["AAA"]        # still followed
+
+    assert engine.cancel_working_orders()["ok"] and broker.cancelled == ["1"]    # the way out the reason names
+    assert not engine.set_paper_platform("simulator")["ok"]                 # asked for, not confirmed yet
+    _ends(broker, "CANCELED", 0)
+    engine._sync_orders()
+    assert engine.set_paper_platform("simulator")["ok"] and engine._venue == "paper"
+
+
 def test_unknown_platforms_and_bad_settings_are_rejected(engine):
     assert not engine.set_paper_platform("elsewhere")["ok"]
     r = engine.save_secrets({"IBKR_PAPER_PORT": "nope"})

@@ -730,9 +730,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def _switch_blocked(self, target_venue: str) -> Optional[str]:
         """Refuse to move orders to another venue while positions are open on the
-        current one - their automatic exits would go to the wrong account."""
+        current one - their automatic exits would go to the wrong account - or while an
+        entry order still works there: nothing would follow it any more, and the shares
+        it bought would have no record and no stop."""
         if target_venue == self._venue:
             return None
+        entries = sorted({w["symbol"] for w in self.working_entries()})     # before the records: one booked meanwhile
+        if entries:                                                         # is found in them
+            return (f"An entry order for {', '.join(entries)} is still working on {venue_label(self._venue)}. Wait for "
+                    "it to finish, or cancel it (Cancel working orders, under Active orders), before switching.")
         try:
             held = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self._venue]
         except Exception:  # noqa: BLE001
