@@ -616,3 +616,31 @@ def test_a_write_still_locked_after_the_retries_or_refused_for_another_reason_is
     with pytest.raises(OperationalError, match="disk I/O error"):
         repo.close_trade(tid, 103.0, exit_reason="target")
     assert tries == ["COMMIT"]
+
+
+def test_every_connection_checks_what_a_row_refers_to_the_first_one_too(tmp_path):
+    from autotradebot.persistence.db import DB
+
+    url = DB.url
+    try:
+        engine = DB.init(url=f"sqlite:///{(tmp_path / 'first.sqlite').as_posix()}")
+        first, second = engine.connect(), engine.connect()
+        assert [c.exec_driver_sql("PRAGMA foreign_keys").scalar() for c in (first, second)] == [1, 1]
+        first.close(), second.close()
+        engine.dispose()
+    finally:
+        DB.init(url=url)
+
+
+def test_a_play_whose_scan_was_never_saved_can_still_be_approved_and_booked(repo):
+    """A busy database refuses a scan's save, and the pass goes on: a click on one of its plays must not fail on it,
+    and shares bought must get their record whether or not the play has a row."""
+    from autotradebot.core.enums import PlayStatus
+
+    clicked, unsaved = _play(symbol="NSA"), _play(symbol="NSB")
+    clicked.scan_run_id = unsaved.scan_run_id = "scan_that_failed"
+    clicked.status = PlayStatus.ACCEPTED
+    repo.record_play(clicked)
+    assert repo.get_play(clicked.id)["status"] == "ACCEPTED" and repo.get_play(clicked.id)["scan_run_id"] is None
+    tid = repo.open_trade(unsaved, 100.0, 5, "paper")
+    assert repo.get_trade(tid)["quantity"] == 5 and repo.get_play(unsaved.id)["status"] == "FILLED"

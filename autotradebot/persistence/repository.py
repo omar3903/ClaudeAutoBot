@@ -197,11 +197,11 @@ class Repository:
                 row = s.get(PlayLog, p.id)
                 if row is not None and row.status != "PROPOSED":
                     continue
-                s.merge(_keeping_refusal(row, _play_row(p)))
+                s.merge(_keeping_refusal(row, _linked(s, _play_row(p))))
 
     def record_play(self, play: Play) -> None:
         with session_scope() as s:
-            s.merge(_keeping_refusal(s.get(PlayLog, play.id), _play_row(play)))
+            s.merge(_keeping_refusal(s.get(PlayLog, play.id), _linked(s, _play_row(play))))
 
     def note_refusal(self, play: Play, refusal: Dict[str, Any]) -> None:
         """Why Autopilot refused a play at the engine's assessment or at the last look before the order, and how the
@@ -209,7 +209,7 @@ class Repository:
         stays: the play is still offered (a click can take it, a change of settings hands it back to Autopilot), and
         the row written again by a later scan, or by an approval, keeps the note (_keeping_refusal)."""
         with session_scope() as s:
-            row = s.get(PlayLog, play.id) or s.merge(_play_row(play))
+            row = s.get(PlayLog, play.id) or s.merge(_linked(s, _play_row(play)))
             row.evidence = {**(row.evidence or {}), REFUSAL: dict(refusal)}
 
     def get_play(self, play_id: str) -> Optional[Dict[str, Any]]:
@@ -280,6 +280,8 @@ class Repository:
                 float(getattr(play, "expected_hold_max", 0.0) or 0.0),
             )
             pair_id = getattr(play, "pair_id", None)     # a pair leg: no stop or target of its own
+            if s.get(PlayLog, play.id) is None:          # the shares are held, whether or not the play was ever saved
+                s.add(_linked(s, _play_row(play)))
             s.add(Trade(
                 id=tid, play_id=play.id, symbol=play.symbol,
                 sector=getattr(play, "sector", "") or "", side=play.side.value,
@@ -954,6 +956,14 @@ def _play_row(p: Play) -> PlayLog:
         probability=float(getattr(p, "probability", 0.5) or 0.0),
         status=p.status.value if hasattr(p.status, "value") else str(p.status),
     )
+
+
+def _linked(s, row: PlayLog) -> PlayLog:
+    """``row`` without its scan when that scan isn't on record - its save failed (a busy database), or a click came
+    before it was made. The database refuses a play that names one, and with it the order the click asked for."""
+    if row.scan_run_id and s.get(ScanRun, row.scan_run_id) is None:
+        row.scan_run_id = None
+    return row
 
 
 def _keeping_refusal(row: Optional[PlayLog], new: PlayLog) -> PlayLog:

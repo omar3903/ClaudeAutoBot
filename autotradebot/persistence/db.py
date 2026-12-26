@@ -40,6 +40,20 @@ def _shown(url: str) -> str:
         return "in DATABASE_URL"
 
 
+def _set_up_sqlite(engine: Engine) -> None:
+    """What every connection to SQLite is set up with. Asked for before the first one is made: SQLAlchemy keeps that
+    one in its pool, and set up later it would go on accepting rows the others refuse."""
+    if engine.dialect.name != "sqlite":
+        return
+
+    @event.listens_for(engine, "connect")
+    def _fk(dbapi_con, _):  # noqa: ANN001
+        dbapi_con.execute("PRAGMA foreign_keys=ON")
+        # the same wait as the connect argument, set as SQLite's own setting on each new connection too,
+        # whatever the connection was opened with
+        dbapi_con.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_S * 1000}")
+
+
 class _DB:
     def __init__(self) -> None:
         self.engine: Optional[Engine] = None
@@ -57,6 +71,7 @@ class _DB:
             eng = create_engine(want, echo=echo, pool_pre_ping=True,
                                 pool_size=s.config.database.pool_size, max_overflow=10,
                                 future=True, connect_args=_connect_args(want))
+            _set_up_sqlite(eng)
             with eng.connect() as c:  # force a real connection
                 c.exec_driver_sql("SELECT 1")
             self.engine = eng
@@ -67,19 +82,12 @@ class _DB:
                 log.warning("the database %s could not be opened (%s) - falling back to %s",
                             _shown(want), e, fb)
                 self.engine = create_engine(fb, echo=echo, future=True, connect_args=_connect_args(fb))
+                _set_up_sqlite(self.engine)
                 self.url = fb
             else:
                 raise
 
         self.dialect = self.engine.dialect.name
-        if self.dialect == "sqlite":
-            @event.listens_for(self.engine, "connect")
-            def _fk(dbapi_con, _):  # noqa: ANN001
-                dbapi_con.execute("PRAGMA foreign_keys=ON")
-                # the same wait as the connect argument, set as SQLite's own setting on each new connection too,
-                # whatever the connection was opened with
-                dbapi_con.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_S * 1000}")
-
         self.SessionLocal = sessionmaker(bind=self.engine, expire_on_commit=False,
                                          class_=Session, future=True)
         return self.engine
