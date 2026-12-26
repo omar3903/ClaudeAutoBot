@@ -866,7 +866,9 @@ one row for every session a trade closed in:
   it the **R per dollar risked** (the total made over the total put at risk)
   and the **dollars a session**. An average R counts every trade alike; when
   the size differs from trade to trade the two can point opposite ways, and the
-  R per dollar risked is the one the account felt.
+  R per dollar risked is the one the account felt. The dollars a session are
+  over the sessions that had one of the setup's trades closing, here, in the
+  session's report and in the replay's line in the Strategies panel alike.
 * The account's value is the app's own reading of it. An account kept in
   another currency moves with the exchange rate too, so it is the base for the
   percentage and not a check on the trades' P/L.

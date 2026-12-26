@@ -789,13 +789,15 @@ def strategy_records(trades: Sequence[SimTrade], skip_noise: Iterable[str] = (),
 
 def records_by_strategy(trades: Iterable[SimTrade],
                         split: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Dict[str, Any]]:
-    """Each strategy's record over ``trades``, with the held-out sessions' record alongside."""
+    """Each strategy's record over ``trades``, with the held-out sessions' record alongside. ``sessions``: how
+    many sessions had one of its trades closing - what its dollars a session are divided by, as the real trades'
+    are (results.money_record), so the two can be set side by side."""
     by_strategy: Dict[str, List[SimTrade]] = {}
     for t in trades:
         by_strategy.setdefault(t.strategy, []).append(t)
     records = {}
     for key, ts in by_strategy.items():
-        records[key] = {**summarize(ts), **_judged(ts)}
+        records[key] = {**summarize(ts), **_judged(ts), "sessions": len({t.exited_at[:10] for t in ts if t.exited_at})}
         if split:
             held = [t for t in ts if held_out(t, split)]
             records[key]["out_of_sample"] = {**summarize(held), **_judged(held)}

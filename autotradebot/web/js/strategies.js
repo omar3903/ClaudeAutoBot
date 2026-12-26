@@ -1,5 +1,5 @@
 /* Strategies: switch setups on or off and set their weight. */
-import { $, $$, api, escapeHtml, num, post, pretty, usd } from "./util.js";
+import { $, $$, api, escapeHtml, num, plural, post, pretty, usd } from "./util.js";
 import { S, emit, on } from "./state.js";
 import { drawerOpen, openDrawer, toast, toastResult } from "./ui.js";
 import { YARDSTICK_NOTE, yardstickHTML, yardstickSpan } from "./yardstick.js";
@@ -66,15 +66,17 @@ export async function onReplayEvent(topic, p) {
   if (drawerOpen("strategies")) renderStrategies();
 }
 
-/* A replayed record in dollars a session: its total R over the sessions replayed, at the risk the replay gives
-   every trade (replay.nominal_risk_usd). Every replayed trade risks the same, so its R per dollar risked is its
-   average R - unlike the real trades, whose risk differs from one to the next (Results, Reports). */
+/* A replayed record in dollars a session: its total R at the risk the replay gives every trade
+   (replay.nominal_risk_usd), over the sessions that had one of its trades closing - the same count the real
+   trades' dollars a session are divided by (Results, Reports), so the two compare. Every replayed trade risks
+   the same, so its R per dollar risked is its average R - unlike the real trades, whose risk differs from one to
+   the next. */
 function dollarsLine(rec, timeframe) {
   const rp = S.replay || {}, risk = (rp.costs || {}).nominal_risk_usd;
-  const sessions = timeframe === "INTRADAY" ? rp.sessions : rp.swing_sessions;
-  if (!rec || !rec.trades || rec.total_r == null || !risk || !sessions) return "";
-  return `<div class="record muted" data-term="pl_a_session">In dollars: <b class="${rec.total_r >= 0 ? "pl-pos" : "pl-neg"}">${usd(Math.round(rec.total_r * risk / sessions))} a session</b>
-    over the ${sessions} sessions replayed, at ${usd(risk)} risked on every trade (${inR(rec.total_r)} in all). Every replayed trade risks the same,
+  const replayed = timeframe === "INTRADAY" ? rp.sessions : rp.swing_sessions;
+  if (!rec || !rec.trades || rec.total_r == null || !risk || !rec.sessions) return "";
+  return `<div class="record muted" data-term="pl_a_session">In dollars: <b class="${rec.total_r >= 0 ? "pl-pos" : "pl-neg"}">${usd(Math.round(rec.total_r * risk / rec.sessions))} a session</b>
+    over the ${plural(rec.sessions, "session")} that had one of its trades closing${replayed ? ` (of ${replayed} replayed)` : ""}, at ${usd(risk)} risked on every trade (${inR(rec.total_r)} in all). Every replayed trade risks the same,
     so its R per dollar risked is its average, ${inR(rec.expectancy_r)}.</div>`;
 }
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,7 @@ from autotradebot.util import clock
 
 RATE = FeeRate()                                   # $0.005 a share, $1 minimum, 1% of the order's value at most
 MON, TUE = dt.date(2026, 9, 14), dt.date(2026, 9, 15)
+WEB = Path(__file__).resolve().parents[1] / "autotradebot" / "web" / "js"
 
 
 def _trade(tid, day, pl, *, venue="ibkr-paper", fees=0.0, qty=1000, entry=50.0, stop=49.0, r=None, strategy="setup_a",
@@ -263,6 +265,24 @@ def test_each_setups_real_trades_carry_their_dollars_a_session_and_r_per_dollar_
     [row] = [r for r in strategy_table(live, {}, {}, {"setup_a": "Setup A"}) if r["strategy"] == "setup_a"]
     assert (row["live_trades"], row["live_r"], row["live_r_per_dollar"], row["live_pl_a_session"], row["live_sessions"],
             row["live_pl"]) == (3, record["expectancy_r"], -0.18, -45.0, 2, -90.0)
+
+
+def test_a_replayed_setups_dollars_a_session_are_counted_like_the_real_trades():
+    from autotradebot.research.replay import SimTrade, strategy_records
+    from autotradebot.research.results import money_record
+
+    # ten trades, two in each of five sessions, in a replay of many more
+    days = [dt.date(2026, 8, 3) + dt.timedelta(days=n) for n in range(5)]
+    trades = [SimTrade(strategy="setup_a", symbol="AAA", side="LONG", timeframe="INTRADAY",
+                       entered_at=f"{day}T10:00:00-04:00", exited_at=f"{day}T{hour}:00:00-04:00", entry=50.0, exit=51.0,
+                       r=r, exit_reason="target") for day in days for hour, r in ((11, 3.0), (15, -1.0))]
+    record, risk = strategy_records(trades)["setup_a"], 1000.0
+    assert (record["trades"], record["total_r"], record["sessions"]) == (10, 10.0, 5)
+    real = money_record([{"pl": t.r * risk, "risk": risk, "session": t.exited_at[:10]} for t in trades])
+    assert record["total_r"] * risk / record["sessions"] == real["pl_a_session"] == 2000.0
+    # the panel's line is worked out from that count, not from every session replayed, traded or not
+    line = (WEB / "strategies.js").read_text(encoding="utf-8").split("function dollarsLine(")[1].split("\n}")[0]
+    assert "rec.total_r * risk / rec.sessions" in line and 'data-term="pl_a_session"' in line
 
 
 def test_the_results_page_lists_each_setup_at_an_account_after_commissions():
