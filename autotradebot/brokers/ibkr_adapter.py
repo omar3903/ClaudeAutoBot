@@ -81,6 +81,8 @@ _MODIFY_REFUSED_WARNINGS = frozenset({105, 110, 321, 329, 434})
 # what ib_async takes for a warning on an order (with 2100-2199): the order works on, so it is none of the order's
 # errors the audit keeps (_note_order_error) - unless it refuses a modify
 _IB_WARNINGS = frozenset({105, 110, 165, 321, 329, 399, 404, 434, 492, 10167})
+# an execution whose report came this long after it was made is timed by IBKR's clock, not by when it came (_made_at)
+_LATE_REPORT = dt.timedelta(minutes=1)
 # the states ib_async counts as an order's end - it sends no change for an order in one
 _IB_DONE = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 
@@ -1618,7 +1620,7 @@ class IbkrBroker(BrokerAdapter):
         kind = getattr(o, "orderType", "") or ""
         side = Side.LONG if o.action == "BUY" else Side.SHORT
         fills = [Fill(order_id=oid, symbol=t.contract.symbol, side=side,
-                      quantity=float(f.execution.shares), price=float(f.execution.price),
+                      quantity=float(f.execution.shares), price=float(f.execution.price), ts=_made_at(f),
                       commission=_commission(getattr(f, "commissionReport", None)))
                  for f in (t.fills or [])]
         filled, avg = float(os_.filled or 0.0), float(os_.avgFillPrice or 0.0)
@@ -1652,6 +1654,24 @@ def _num(v: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return x if math.isfinite(x) else 0.0
+
+
+def _made_at(fill: Any) -> dt.datetime:
+    """When an execution was made, in UTC: the moment its report came in, by this computer's clock (ib_async's own time
+    on the fill) - the clock its order was sent by, so the seconds it took to fill are right. IBKR's time on it, in
+    whole seconds, when the report came _LATE_REPORT or more after it - one the Gateway passed on once its link to IBKR
+    was back, say. Now, for one that says neither."""
+    came, made = _utc(getattr(fill, "time", None)), _utc(getattr(getattr(fill, "execution", None), "time", None))
+    if came is None or (made is not None and came - made >= _LATE_REPORT):
+        came = made
+    return came or dt.datetime.now(dt.timezone.utc)
+
+
+def _utc(at: Any) -> Optional[dt.datetime]:
+    """A time IBKR gave, aware of its zone (one that names none is UTC); None for anything else."""
+    if not isinstance(at, dt.datetime):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
 
 
 def _commission(report: Any) -> float:

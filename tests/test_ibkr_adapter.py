@@ -1083,6 +1083,24 @@ def test_an_orders_fills_carry_the_commission_ibkr_reported_and_the_order_their_
     assert broker.get_order(res.order_id).commission == 0.0
 
 
+def test_an_orders_fills_carry_the_time_they_were_made(broker):
+    orders = IbOrders(broker._session.ib)
+    res = _resting_stop(broker)
+    made = dt.datetime(2026, 9, 3, 15, 0, 7, tzinfo=dt.timezone.utc)
+    for _ in range(3):
+        orders.fill(1, 2.0, 98.4)
+    heard_live, heard_late, asked_for = orders.book[1].fills
+    for f in (heard_live, heard_late, asked_for):
+        f.execution.time = made                                                # IBKR's own, in whole seconds
+    heard_live.time = made + dt.timedelta(seconds=0.4)                         # ib_async's: when the report came in
+    heard_late.time = made + dt.timedelta(hours=2)                             # the Gateway was cut off meanwhile
+    asked_for.time = made
+    orders.fill(1, 4.0, 98.4)                                                  # one that says neither: read just now
+    got = [f.ts for f in broker.get_order(res.order_id).fills]
+    assert got[:3] == [heard_live.time, made, made]
+    assert (dt.datetime.now(dt.timezone.utc) - got[3]).total_seconds() < 60
+
+
 def test_a_refusal_naming_no_state_is_no_cancel_but_ibkrs_202_is(broker):
     orders = IbOrders(broker._session.ib)
     res = _resting_stop(broker)

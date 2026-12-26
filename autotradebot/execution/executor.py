@@ -76,8 +76,8 @@ from ..core.eventbus import BUS
 from ..core.models import Account, OrderRequest, OrderResult, Play
 from ..util import clock
 from .order_builder import build_entry_order, build_exit_order, plan_order
-from .protective_stops import (TAG as STOP_TAG, TARGET_TAG, BookingFailed, ProtectiveStops, fees_of, order_fees,
-                               shares_and_price)
+from .protective_stops import (TAG as STOP_TAG, TARGET_TAG, BookingFailed, ProtectiveStops, fees_of, filled_at,
+                               order_fees, shares_and_price)
 
 log = logging.getLogger(__name__)
 
@@ -647,12 +647,12 @@ class Executor(ProtectiveStops):
                     and f.symbol == row["symbol"]]
             qty, price = shares_and_price(mine)
             if qty > 1e-9:
-                found.append((row, side, qty, price, str(mine[-1].order_id), fees_of(mine)))
+                found.append((row, side, qty, price, str(mine[-1].order_id), fees_of(mine), filled_at(mine)))
         self._entries_due = False
         booked: List[str] = []
-        for row, side, qty, price, order_id, fee in found:
+        for row, side, qty, price, order_id, fee, when in found:
             try:
-                tid = self._book_entry_filled_while_off(row, side, qty, price, order_id, fee)
+                tid = self._book_entry_filled_while_off(row, side, qty, price, order_id, fee, when)
             except BookingFailed:
                 tid = None                              # (said as it failed) looked for again shortly
             except Exception:  # noqa: BLE001 - the database busy, say: this one is looked for again, the rest go on
@@ -669,10 +669,11 @@ class Executor(ProtectiveStops):
         return booked
 
     def _book_entry_filled_while_off(self, row: Dict[str, Any], side: Side, qty: float, price: float,
-                                     order_id: str, commission: float = 0.0) -> Optional[str]:
-        """Book one entry found filled while the app was off (``commission``: what its executions paid). Returns its
-        trade id, "" when the account holds none of its shares beyond the records (nothing booked), None when the
-        account couldn't be read."""
+                                     order_id: str, commission: float = 0.0,
+                                     entry_time: Optional[dt.datetime] = None) -> Optional[str]:
+        """Book one entry found filled while the app was off (``commission``: what its executions paid; ``entry_time``:
+        when the last of them was made). Returns its trade id, "" when the account holds none of its shares beyond the
+        records (nothing booked), None when the account couldn't be read."""
         # never more than the account holds beyond the records: shares sold by hand meanwhile get no record,
         # and the record that is booked matches the account, so its stop can go on
         held = self._held_quantity(row["symbol"])
@@ -687,7 +688,8 @@ class Executor(ProtectiveStops):
                         "its shares beyond the records - not booked", row["symbol"], row["id"])
             return ""
         tid = self._open_trade(_play_from_row(row), price, take, order_id, context=_context_from_row(row),
-                               submitted_at=_decided_at(row), commission=commission * take / qty)
+                               submitted_at=_decided_at(row), commission=commission * take / qty,
+                               entry_time=entry_time)
         log.warning("ENTRY FILLED WHILE THE APP WAS OFF  %s %s x%s @ %.4f (play %s) - booked from the broker's "
                     "executions", row["symbol"], side.value, take, price, row["id"])
         return tid
@@ -758,7 +760,7 @@ class Executor(ProtectiveStops):
                 try:
                     tid = self._open_trade(play, fill_price, res.filled_qty or qty, res.order_id, ot, osess,
                                            context=context, submitted_at=submitted_at, decision=decision,
-                                           commission=order_fees(res))
+                                           commission=order_fees(res), entry_time=filled_at(res.fills, res.filled_qty))
                 except BookingFailed:
                     pass        # followed below instead: the next order sync reads the fill and books it then
                 else:
@@ -1008,7 +1010,8 @@ class Executor(ProtectiveStops):
             try:
                 out, closed = self._book_exit(t["symbol"], trade_id, float(px), res.filled_qty or qty, reason,
                                               partial, after_fill, decision_price, submitted_at=sent_at,
-                                              commission=order_fees(res), order_id=res.order_id)
+                                              commission=order_fees(res), order_id=res.order_id,
+                                              exit_time=filled_at(res.fills, res.filled_qty))
             except BookingFailed:
                 pass            # followed below instead: the next order sync reads the fill and books it then
             else:
@@ -1027,14 +1030,16 @@ class Executor(ProtectiveStops):
     def _book_exit(self, symbol: str, trade_id: str, price: float, qty: float, reason: str,
                    partial: bool = False, after_fill: Optional[Dict[str, float]] = None,
                    decision_price: Optional[float] = None, submitted_at: Optional[dt.datetime] = None,
-                   commission: float = 0.0, order_id: str = ""):
+                   commission: float = 0.0, order_id: str = "", exit_time: Optional[dt.datetime] = None):
         """Book an exit fill: the whole position closes the record, part of it (the scale-out)
         reduces it. ``commission``: the fees the broker has reported for it so far; ``order_id``: the order
-        that filled, which a fee reported later is put down to (_top_up_fees). Returns (the record, whether
-        it is now closed). Raises BookingFailed when the database refuses it - the caller keeps the order
-        followed, and books it again on the next pass."""
+        that filled, which a fee reported later is put down to (_top_up_fees); ``exit_time``: when it filled
+        (filled_at; None: now). Returns (the record, whether it is now closed). Raises BookingFailed when the
+        database refuses it - the caller keeps the order followed, and books it again on the next pass."""
         key = f"exit:{trade_id}"
         paid = {"commission": float(commission or 0.0), "broker_order_id": str(order_id or "")}
+        if exit_time is not None:
+            paid["exit_time"] = exit_time
         try:
             if partial:
                 out = self.repo.reduce_trade(trade_id, float(qty), float(price), exit_reason=reason,
@@ -1270,7 +1275,7 @@ class Executor(ProtectiveStops):
             done = got >= p.qty - 1e-9
             res = OrderResult(order_id=p.order_id, status="FILLED" if done else "CANCELED", symbol=p.play.symbol,
                               submitted_qty=p.qty, filled_qty=got, avg_fill_price=price, commission=fees_of(mine),
-                              message="" if done else "it ended with only part of it filled")
+                              fills=mine, message="" if done else "it ended with only part of it filled")
             if p.kind == "entry":
                 self._booking[id(p)] = p        # listed while it is booked, like a fill heard live (_on_order_update)
             del self._unknown[ref]
@@ -1468,17 +1473,12 @@ class Executor(ProtectiveStops):
         log.warning("ENTRY FOUND IN THE EXECUTIONS  %s order %s is no longer known to the broker, but its executions "
                     "show %s of %s shares bought @ %.4f - booked", p.play.symbol, res.order_id, got, p.qty, price)
         return replace(res, symbol=p.play.symbol, filled_qty=got, avg_fill_price=price, commission=fees_of(mine),
-                       status="FILLED" if got >= p.qty - 1e-9 else res.status)
-
-    def _executed(self, p: _Pending, order_id: str) -> Optional[Tuple[float, float]]:
-        """The shares, and their average price, the broker's executions show for order ``order_id`` - and, for an
-        entry, for any order tagged with its play's id (an entry's tag; an exit's is shared by every exit its trade
-        has had). (0, 0) when they show none; None when they can't be read."""
-        mine = self._executions_of(p, order_id)
-        return None if mine is None else shares_and_price(mine)
+                       fills=mine, status="FILLED" if got >= p.qty - 1e-9 else res.status)
 
     def _executions_of(self, p: _Pending, order_id: str) -> Optional[List[Any]]:
-        """The broker's executions _executed adds up; None when they can't be read."""
+        """The broker's executions of order ``order_id`` - and, for an entry, of any order tagged with its play's id
+        (an entry's tag; an exit's is shared by every exit its trade has had). [] when it shows none; None when they
+        can't be read."""
         fills = self._executions(p.play.symbol)
         if fills is None:
             return None
@@ -1493,11 +1493,13 @@ class Executor(ProtectiveStops):
         does one sent by hand) stays followed while the executions can't be read - BookingFailed, as for a booking the
         database refuses, so the next pass reads them again - and is left to the position check when they show none."""
         px = res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
+        when = filled_at(res.fills, res.filled_qty)
         if not px:
             # finished with no price on the report - an order rebuilt after a reconnect with no executions on it
-            executed = self._executed(p, res.order_id)
-            px = (executed or (0.0, 0.0))[1] or (
+            executed = self._executions_of(p, res.order_id)
+            px = shares_and_price(executed or [])[1] or (
                 (p.avg_seen or p.play.entry) if p.kind == "entry" else (p.decision_price or 0.0))
+            when = filled_at(executed, res.filled_qty)
             if not px and p.kind == "exit" and executed is None:
                 log.debug("the %s exit order %s filled with no price on its report, and the broker's executions "
                           "couldn't be read - followed on, and read again next pass", p.play.symbol, res.order_id)
@@ -1512,11 +1514,11 @@ class Executor(ProtectiveStops):
             self._open_trade(p.play, px, res.filled_qty or p.qty, res.order_id,
                              p.order_type, p.order_session, context=p.context,
                              submitted_at=_went_out_at(p), decision=p.decision,
-                             commission=order_fees(res))
+                             commission=order_fees(res), entry_time=when)
         else:
             self._book_exit(res.symbol, p.trade_id, float(px), res.filled_qty or p.qty, p.reason or "order",
                             p.partial, p.after_fill, p.decision_price, submitted_at=p.submitted_at,
-                            commission=order_fees(res), order_id=res.order_id)
+                            commission=order_fees(res), order_id=res.order_id, exit_time=when)
 
     def _on_unfilled(self, p: _Pending, res) -> None:
         """The broker finished an order without filling all of it - rejected,
@@ -1534,7 +1536,7 @@ class Executor(ProtectiveStops):
                 px = res.avg_fill_price or (res.fills[-1].price if res.fills else (p.avg_seen or p.play.entry))
                 self._open_trade(p.play, px, filled, res.order_id, p.order_type, p.order_session,
                                  context=p.context, submitted_at=_went_out_at(p), decision=p.decision,
-                                 commission=order_fees(res))
+                                 commission=order_fees(res), entry_time=filled_at(res.fills, filled))
             else:
                 self._note(p.play, PlayStatus.CANCELED if res.status in ("CANCELED", "EXPIRED") else PlayStatus.ERROR,
                            {"status": res.status, "reason": reason,
@@ -1547,12 +1549,15 @@ class Executor(ProtectiveStops):
             # an exit that sold part of what it was sent for before it died: that part is out of the account, and
             # comes off the record now - left on it, the next exit would close the whole record at its own price.
             # (A scale-out's part gets the stop and target the rest was to have, as a resting target's part does)
-            px = (res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
-                  or (self._executed(p, res.order_id) or (0.0, 0.0))[1])
+            px = res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
+            when = filled_at(res.fills, filled)
+            if not px:
+                executed = self._executions_of(p, res.order_id) or []
+                px, when = shares_and_price(executed)[1], filled_at(executed, filled)
             if px:
                 self._book_exit(res.symbol or p.play.symbol, p.trade_id, float(px), filled, p.reason or "order", True,
                                 p.after_fill if p.partial else None, p.decision_price, submitted_at=p.submitted_at,
-                                commission=order_fees(res), order_id=res.order_id)
+                                commission=order_fees(res), order_id=res.order_id, exit_time=when)
             else:
                 log.warning("the %s shares the %s exit order %s sold before it ended have no price on the broker's "
                             "report or in its executions - they are left to the position check",
@@ -1727,7 +1732,8 @@ class Executor(ProtectiveStops):
         reason = "target" if tag.endswith(":TP") else "stop"
         try:
             self._book_exit(t["symbol"], tid, float(px), abs(float(t["quantity"])), reason,
-                            commission=order_fees(o), order_id=str(o.order_id or ""))
+                            commission=order_fees(o), order_id=str(o.order_id or ""),
+                            exit_time=filled_at(o.fills, o.filled_qty))
         except BookingFailed:
             return                  # said as it failed: the order stays in the simulator's list for the next pass
         self._bracket_fills.add(o.order_id)
@@ -1769,11 +1775,15 @@ class Executor(ProtectiveStops):
                     order_type: str = "LIMIT", order_session: str = "REGULAR",
                     context: Optional[Dict[str, Any]] = None,
                     submitted_at: Optional[dt.datetime] = None,
-                    decision: Optional[Dict[str, Any]] = None, commission: float = 0.0) -> str:
+                    decision: Optional[Dict[str, Any]] = None, commission: float = 0.0,
+                    entry_time: Optional[dt.datetime] = None) -> str:
         """Book an entry fill as an open trade (``commission``: the fees the broker has reported for it so far - one
-        reported later is added by _top_up_fees). Raises BookingFailed when the database refuses it - the caller
-        keeps the order followed, and books it again on the next pass."""
+        reported later is added by _top_up_fees; ``entry_time``: when it filled - filled_at; None: now). Raises
+        BookingFailed when the database refuses it - the caller keeps the order followed, and books it again on the
+        next pass."""
         seen = {"decision": decision} if decision else {}
+        if entry_time is not None:
+            seen["entry_time"] = entry_time
         key = f"entry:{play.id}"
         try:
             tid = self.repo.open_trade(play, float(price), float(qty), self.venue, order_id,

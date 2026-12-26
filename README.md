@@ -687,8 +687,11 @@ The app is built to be left running:
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
   read of them that fails is tried again), and gets its stop. Its record, like that of an entry still
   working that the app takes over, says what it was taken on and who took it, from the play log: one
-  Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. A replay the
-  restart cut short resumes from its last finished job (see *The replay*).
+  Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. An entry, and
+  what a resting stop or target filled meanwhile, are booked at the time they filled at IBKR, however
+  late the app hears of it: an entry that filled hours before the start has its time stop counted from
+  then - it may be due at once - and counts as that session's trade. A replay the restart cut short
+  resumes from its last finished job (see *The replay*).
 * **An open dashboard tab updates itself.** After the app is updated and restarted, a tab that was already
   open reconnects - and would go on running the scripts it loaded before. The server stamps the dashboard's
   files in its first message; a tab that started on another stamp reloads (or, with a dialog open, asks you to).

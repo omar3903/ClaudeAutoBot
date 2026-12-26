@@ -1320,6 +1320,83 @@ def test_an_entry_an_earlier_run_sent_that_filled_while_the_app_was_off_is_booke
     assert until - since == dt.timedelta(hours=ex.ENTRY_LOOKBACK_H)
 
 
+def _day_trade_sent(repo, symbol):
+    """A day trade's play in the play log, sent by an earlier run. Its setup holds 90 minutes at most."""
+    from autotradebot.core.enums import StrategyKind, Timeframe
+    from autotradebot.core.models import Play
+
+    play = Play(symbol=symbol, side=Side.LONG, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                timeframe=Timeframe.INTRADAY, entry=100.0, stop=98.0, targets=[104.0, 108.0])
+    play.expected_hold_typical, play.expected_hold_max = 30.0, 90.0
+    repo.record_play(play)
+    repo.set_play_status(play.id, "SUBMITTED", "autopilot")
+    return play
+
+
+def _stamped(at):
+    """``at`` as a record keeps it: naive UTC."""
+    return at.replace(tzinfo=None).isoformat()
+
+
+def test_an_entry_that_filled_while_the_app_was_off_is_booked_at_its_own_time_and_its_time_stop_counts_from_it(repo):
+    from autotradebot.execution.exit_manager import ExitManager
+    from autotradebot.util import clock
+
+    play, day = _day_trade_sent(repo, "T07"), clock.prev_trading_day(clock.session_date())
+    first, last = (dt.datetime.combine(day, dt.time(10, minute), tzinfo=clock.NY).astimezone(dt.timezone.utc)
+                   for minute in (0, 1))
+    broker = _StopBroker({"T07": 10})
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="11", symbol="T07", side=Side.LONG, quantity=6, price=100.0, tag=play.id, ts=first),
+        Fill(order_id="11", symbol="T07", side=Side.LONG, quantity=4, price=100.0, tag=play.id, ts=last)]
+    ex = _executor(broker, repo)
+    ex.sync_open_orders()
+    [t] = [t for t in repo.open_trades() if t["symbol"] == "T07"]
+    try:
+        assert (t["entry_time"], t["session_date"]) == (_stamped(last), day.isoformat())
+        assert [f["ts"] for f in repo.trade_record(t["id"])["fills"]] == [_stamped(last)]
+        assert t["time_status"] == "overdue"                                # its 90 minutes are long over
+        em = ExitManager(repo, ex, lambda s: None, SimpleNamespace(enabled=True, intraday_time_stop=True))
+        assert em._time_exit(t) == "time-stop"
+    finally:
+        repo.delete_trade(t["id"])
+
+
+def test_a_target_and_a_stop_that_filled_while_the_app_was_off_are_booked_at_their_own_times(repo):
+    play, now = _day_trade_sent(repo, "T08"), dt.datetime.now(dt.timezone.utc)
+    tid = repo.open_trade(play, 100.0, 100, VENUE, "11", entry_time=now - dt.timedelta(hours=5))
+    part, rest = now - dt.timedelta(hours=4), now - dt.timedelta(hours=3)
+    working = [OrderResult(order_id=oid, status="SUBMITTED", symbol="T08", submitted_qty=qty, side=Side.SHORT,
+                           tag=f"{tag}:{tid}", order_type=kind, stop_price=98.0, limit_price=104.0)
+               for oid, tag, kind, qty in (("76", "tgt", "LIMIT", 40), ("77", "stop", "STOP", 100))]
+    broker = _StopBroker({}, working=working)
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="76", symbol="T08", side=Side.SHORT, quantity=40, price=104.0, tag=f"tgt:{tid}", ts=part),
+        Fill(order_id="77", symbol="T08", side=Side.SHORT, quantity=60, price=97.8, tag=f"stop:{tid}", ts=rest)]
+    try:
+        _executor(broker, repo).sync_open_orders()
+        record = repo.trade_record(tid)
+        assert [(f["quantity"], f["ts"]) for f in record["fills"] if f["leg"] == "EXIT"] == [
+            (40, _stamped(part)), (60, _stamped(rest))]
+        assert (record["trade"]["status"], record["trade"]["exit_time"]) == ("CLOSED", _stamped(rest))
+    finally:
+        repo.delete_trade(tid)
+
+
+def test_a_stop_booked_from_its_executions_or_the_brokers_report_carries_the_time_it_filled():
+    at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=25)
+    fill = Fill(order_id="1", symbol="AAA", side=Side.SHORT, quantity=10, price=97.95, tag="stop:t1", ts=at)
+    for report in (OrderResult(order_id="1", status="UNKNOWN", symbol="?", submitted_qty=0),
+                   OrderResult(order_id="1", status="FILLED", symbol="AAA", submitted_qty=10, filled_qty=10,
+                               avg_fill_price=97.95, fills=[fill])):
+        broker, repo, ex, _ = _setup()
+        ex.sync_open_orders()                                                  # the stop rests: order 1
+        broker.reports["1"], broker.get_fills = report, lambda symbol=None: [fill]
+        for _ in range(ex.LOST_AFTER_POLLS):
+            ex.sync_open_orders()
+        assert repo.filled == [("t1", "EXIT", at)], report.status
+
+
 def test_an_executions_read_that_fails_at_the_start_is_tried_again_and_the_entry_still_booked():
     broker = _StopBroker({"AAA": 10})
     repo, asked = _Repo([]), []
