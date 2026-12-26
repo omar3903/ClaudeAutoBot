@@ -1773,12 +1773,17 @@ as the run. Before it writes anything it tries the rule from end to end on made-
 that would stop the run, or a test that could only answer "cannot say", is found before it counts
 as a test. `event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or
 the settings is a new rule - a rule that already has its result, and events or prices other than
-the registered ones. A first test may have a 5% chance
-of luck, and the k-th on the same sessions 5% divided by k, because the more rules are tried the
-luckier the best one looks. That is each test's own bar, not one 5% for all of them together: one
-of ten worthless rules still gets past this mark 14% of the time. A bar too low for any result to
-meet is "cannot say", never a fail. Each line carries the hash of the line before, so an edited or deleted line stops the
-ledger until someone has looked.
+the registered ones.
+
+A first test may have a 5% chance of luck, and the k-th on the same sessions 5% divided by k,
+because the more rules are tried the luckier the best one looks. That is each test's own bar, not
+one 5% for all of them together: the chance that at least one of ten worthless rules gets past this
+mark is still 14%. A bar too low for any result to meet is "cannot say", never a fail.
+
+Each line carries the hash of the line before, and `ledger.head` beside the file says how many lines
+there are and holds the hash of the last. An edited or deleted line, the newest included, or an older
+copy put back stops the ledger until someone has looked. This catches accidents, not someone set on
+changing both files. Keep the two together when you copy them.
 
 ```python
 from autotradebot.research import event_study as es

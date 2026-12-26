@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import threading
+from pathlib import Path
 
 import pytest
 
@@ -83,6 +87,97 @@ def test_an_edited_removed_or_cut_line_stops_the_ledger(tmp_path):
     path.write_text(good, encoding="utf-8", newline="\n")
     assert [x["n"] for x in ledger.lines()] == [1, 2, 3]
     assert all(json.loads(text)["prev"] for text in good.splitlines())
+
+
+def test_the_newest_line_is_guarded_like_the_others(tmp_path):
+    """No line comes after the last one to vouch for it, and the last one is always the result just written."""
+    path = tmp_path / "ledger.jsonl"
+    ledger = lg.Ledger(path)
+    _rule(ledger, "r1")
+    ledger.write_result("r1", {"gap": -0.002, "verdict": "FAIL"})
+    good = path.read_text(encoding="utf-8")
+    first = good.splitlines()[0] + "\n"
+    for changed in (good.replace('"FAIL"', '"PASS"'),                    # the result improved by hand
+                    first,                                               # or taken off, to run the rule again
+                    ""):                                                 # or the test never made
+        path.write_text(changed, encoding="utf-8", newline="\n")
+        with pytest.raises(lg.LedgerBroken):
+            ledger.lines()
+        with pytest.raises(lg.LedgerBroken):
+            ledger.write_result("r1", {"gap": 0.02, "verdict": "PASS"})
+        with pytest.raises(lg.LedgerBroken):
+            _rule(ledger, "r2")
+    path.unlink()                                                        # the whole ledger gone
+    with pytest.raises(lg.LedgerBroken):
+        ledger.lines()
+    path.write_text(good, encoding="utf-8", newline="\n")
+    assert ledger.result("r1")["result"]["verdict"] == "FAIL"
+    (tmp_path / "ledger.head").unlink()                                  # nothing left to say where it ends
+    with pytest.raises(lg.LedgerBroken):
+        ledger.lines()
+
+
+def test_a_write_the_power_cut_short_does_not_stop_the_ledger(tmp_path):
+    path, head = tmp_path / "ledger.jsonl", tmp_path / "ledger.head"
+    ledger = lg.Ledger(path)
+    _rule(ledger, "r1")
+    before = head.read_text(encoding="utf-8")
+    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write('{"n": 2, "prev": "abc", "kind": "resu')            # half a line: nobody was told it was saved
+    assert [x["n"] for x in ledger.lines()] == [1] and ledger.result("r1") is None
+    ledger.write_result("r1", {"verdict": "FAIL"})
+    assert [x["kind"] for x in ledger.lines()] == ["rule", "result"]
+    head.write_text(before, encoding="utf-8")                            # the line is whole, and not counted yet
+    assert ledger.result("r1")["result"]["verdict"] == "FAIL"
+    _rule(ledger, "r2")
+    assert [x["n"] for x in ledger.lines()] == [1, 2, 3]
+    head.write_text(before, encoding="utf-8")                            # two lines behind is no power cut
+    with pytest.raises(lg.LedgerBroken):
+        ledger.lines()
+
+
+def test_two_threads_writing_at_once_lose_no_line(tmp_path):
+    path, start, failed = tmp_path / "ledger.jsonl", threading.Event(), []
+
+    def write(name):
+        ledger = lg.Ledger(path)
+        start.wait()
+        for n in range(20):
+            try:
+                _rule(ledger, f"{name}{n}")
+            except Exception as exc:                                     # noqa: BLE001 - any refusal is a lost line
+                failed.append(exc)
+
+    threads = [threading.Thread(target=write, args=(name,)) for name in "ab"]
+    for thread in threads:
+        thread.start()
+    start.set()
+    for thread in threads:
+        thread.join()
+    lines = lg.Ledger(path).lines()
+    assert failed == [] and [x["n"] for x in lines] == list(range(1, 41))
+    assert [x["tests_on_these_sessions"] for x in lines] == list(range(1, 41))   # each rule counted the ones before it
+
+
+def test_two_programs_writing_at_once_lose_no_line(tmp_path):
+    script = ("import sys; from autotradebot.research.ledger import Ledger; ledger = Ledger(sys.argv[1])\n"
+              "for n in range(20):\n"
+              "    ledger.write_rule(question='q', rule=sys.argv[2] + str(n), code={}, settings={},\n"
+              "                      first_session='2021-01-04', last_session='2021-01-05', stocks=['AAA'])\n")
+    path, root = tmp_path / "ledger.jsonl", Path(lg.__file__).parents[2]
+    programs = [subprocess.Popen([sys.executable, "-c", script, str(path), name], cwd=root) for name in "ab"]
+    assert [program.wait(timeout=120) for program in programs] == [0, 0]
+    assert [x["n"] for x in lg.Ledger(path).lines()] == list(range(1, 41))
+
+
+def test_a_ledger_held_by_another_program_is_waited_for_and_then_refused(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.jsonl"
+    _rule(lg.Ledger(path), "r1")
+    monkeypatch.setattr(lg, "_WAIT_S", 0.2)
+    with lg.Ledger(path)._alone():
+        with pytest.raises(lg.LedgerError, match="ledger"):
+            lg.Ledger(path).lines()
+    assert len(lg.Ledger(path).lines()) == 1
 
 
 def test_a_rule_hash_follows_the_code_and_the_settings_and_nothing_else(tmp_path):

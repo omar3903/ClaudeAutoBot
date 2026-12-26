@@ -11,8 +11,15 @@ here, and the file only ever grows:
 
 An **earlier** line records tests made before the ledger existed, so the count starts honest.
 
-Each line carries the hash of the line before it. A line that was edited or removed breaks the
-chain, and the ledger then refuses to be read or written until someone has looked.
+Each line carries the hash of the line before it, and ``ledger.head`` beside the file holds the number
+of lines and the hash of the last, which has no line after it to vouch for it. A line that was edited or
+removed, the newest included, or an older copy put back, doesn't fit any more, and the ledger then refuses
+to be read or written until someone has looked. That catches accidents. It can't stop someone who changes
+both files on purpose.
+
+One program at a time reads or writes: ``ledger.lock`` is held meanwhile, or two of them would write the
+same number and lose lines. A write that a power cut stopped halfway was never reported as saved, and is
+dropped by the next one.
 """
 
 from __future__ import annotations
@@ -22,15 +29,26 @@ import hashlib
 import inspect
 import json
 import os
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+from typing import (IO, Any, Callable, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple,
+                    Union)
 
 from ..config import DATA_DIR
+
+try:
+    import msvcrt
+except ImportError:                          # not Windows
+    msvcrt = None  # type: ignore[assignment]
+    import fcntl
 
 Source = Union[str, Path, Callable[..., Any]]
 
 RULE, RESULT, EARLIER = "rule", "result", "earlier"
 _FIRST = "0" * 64
+_WAIT_S = 30.0                               # how long another program may hold the ledger before this one gives up
 
 
 class LedgerError(RuntimeError):
@@ -106,32 +124,107 @@ def _iso(day: Union[str, dt.date]) -> str:
     return day if isinstance(day, str) else day.isoformat()
 
 
+def _take(handle: IO[bytes]) -> bool:
+    """Take the lock on an open file, if nobody has it. The system lets go of it when the program
+    that holds it ends, however it ends, so no lock is ever left behind."""
+    try:
+        if msvcrt is not None:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _let_go(handle: IO[bytes]) -> None:
+    if msvcrt is not None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class _End(NamedTuple):
+    """Where the ledger ends: how many lines it has, and the hash of the last."""
+    lines: int
+    last: str
+
+
 class Ledger:
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = Path(path) if path is not None else default_path()
+        self.head = self.path.with_suffix(".head")
+        self._mutex = threading.RLock()
+        self._depth = 0
+
+    @contextmanager
+    def _alone(self) -> Iterator[None]:
+        """Keep every other reader and writer of this ledger out, in this program and in others."""
+        with self._mutex:
+            if self._depth:                                    # a write reads first: the lock is held already
+                yield
+                return
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path.with_suffix(".lock"), "ab") as handle:
+                give_up = time.monotonic() + _WAIT_S
+                while not _take(handle):
+                    if time.monotonic() > give_up:
+                        raise LedgerError(f"{self.path.name} has been in use by another program for {_WAIT_S:g} "
+                                          "seconds: nothing was read or written")
+                    time.sleep(0.02)
+                self._depth += 1
+                try:
+                    yield
+                finally:
+                    self._depth -= 1
+                    _let_go(handle)
 
     # ---- reading ---------------------------------------------------------- #
     def lines(self) -> List[Dict[str, Any]]:
         """Every line in order, after checking that none was edited, removed or cut short."""
-        try:
-            raw = self.path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
+        if not self.path.exists() and not self.head.exists():
+            return []                                          # nothing was ever written, so there is nothing to lock
+        with self._alone():
+            return self._checked()[0]
+
+    def _checked(self) -> Tuple[List[Dict[str, Any]], _End, int]:
+        """The lines, where they end, and the size in bytes of what they take up in the file."""
+        raw = self.path.read_bytes() if self.path.exists() else b""
+        size = raw.rfind(b"\n") + 1                            # a line without its end was never written whole
         out: List[Dict[str, Any]] = []
         prev = _FIRST
-        for number, text in enumerate(raw.splitlines(), 1):
-            if not text.strip():
-                raise LedgerBroken(f"{self.path.name}: line {number} is empty")
+        for number, piece in enumerate(raw[:size].split(b"\n")[:-1], 1):
             try:
+                text = piece.decode("utf-8").rstrip("\r")
                 line = json.loads(text)
             except ValueError as exc:
                 raise LedgerBroken(f"{self.path.name}: line {number} is not a whole line") from exc
             if not isinstance(line, dict) or line.get("n") != number or line.get("prev") != prev:
                 raise LedgerBroken(f"{self.path.name}: line {number} does not follow the line before it - "
                                    "a line was edited or removed")
-            prev = _sha(text)
+            before, prev = prev, _sha(text)
             out.append(line)
-        return out
+        end, head = _End(len(out), prev), self._head()
+        if head is None and out:
+            raise LedgerBroken(f"{self.head.name} is missing, which says where {self.path.name} ends: put both files "
+                               "back from the same copy")
+        one_ahead = bool(out) and head == _End(len(out) - 1, before)     # the power went before the line was counted
+        if head is not None and head != end and not one_ahead:
+            raise LedgerBroken(f"{self.path.name} has {len(out)} lines and does not end where its last write did, at "
+                               f"line {head.lines}: the newest line was edited or removed, or an older copy put back")
+        return out, end, size
+
+    def _head(self) -> Optional[_End]:
+        try:
+            noted = json.loads(self.head.read_text(encoding="utf-8"))
+            return _End(int(noted["lines"]), str(noted["last"]))
+        except FileNotFoundError:
+            return None
+        except (ValueError, KeyError, TypeError) as exc:
+            raise LedgerBroken(f"{self.head.name}, which says where {self.path.name} ends, cannot be read: put both "
+                               "files back from the same copy") from exc
 
     def rule(self, rule: str) -> Optional[Dict[str, Any]]:
         return next((x for x in self.lines() if x["kind"] == RULE and x["rule"] == rule), None)
@@ -155,18 +248,39 @@ class Ledger:
 
     # ---- writing ---------------------------------------------------------- #
     def _append(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        lines = self.lines()                                   # refuses a broken ledger before adding to it
-        prev = _FIRST
-        if lines:
-            prev = _sha(self.path.read_text(encoding="utf-8").splitlines()[-1])
-        line = {"n": len(lines) + 1, "prev": prev,
+        """Add a line. Called with the ledger held (:meth:`_alone`) since before it was looked at."""
+        lines, end, size = self._checked()                     # refuses a broken ledger before adding to it
+        if self._head() != end:
+            self._note_end(end)                                # the first line ever, or a power cut before the count
+        line = {"n": len(lines) + 1, "prev": end.last,
                 "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **body}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(line, sort_keys=True, default=str) + "\n")
+        text = json.dumps(line, sort_keys=True, default=str)
+        with open(self.path, "ab") as handle:
+            handle.truncate(size)                              # drops what a write cut short left behind
+            handle.write(text.encode("utf-8") + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
+        try:
+            self._note_end(_End(len(lines) + 1, _sha(text)))
+        except OSError:
+            pass                                               # the line is saved: the next write notes where it ended
         return line
+
+    def _note_end(self, end: _End) -> None:
+        """Write where the ledger ends, in one move: the old note or the new one, never half of one."""
+        new = self.head.with_suffix(".head.tmp")
+        with open(new, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(end._asdict()) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        for wait in (0.05, 0.1, 0.2, 0.4, None):
+            try:
+                os.replace(new, self.head)
+                return
+            except PermissionError:                            # a backup or a virus scanner is reading it just now
+                if wait is None:
+                    raise
+                time.sleep(wait)
 
     def write_rule(self, *, question: str, rule: str, code: Mapping[str, str], settings: Mapping[str, Any],
                    first_session: Union[str, dt.date], last_session: Union[str, dt.date],
@@ -177,29 +291,31 @@ class Ledger:
         whoever wants to find them again; nothing compares these."""
         if not str(question).strip():
             raise LedgerError("a test needs its question in plain words")
-        if self.rule(rule) is not None:
-            raise AlreadyRegistered(f"rule {rule[:16]} is in the ledger already")
         first, last = _iso(first_session), _iso(last_session)
         if first > last:
             raise LedgerError("the first session is after the last")
         names = sorted(set(stocks))
-        return self._append({"kind": RULE, "question": str(question).strip(), "rule": rule, "code": dict(code),
-                             "settings": json.loads(_canonical(settings)), "first_session": first,
-                             "last_session": last, "stocks": {"count": len(names), "hash": stocks_hash(names),
-                                                              "symbols": names},
-                             "inputs": dict(inputs or {}), "files": dict(files or {}), "note": note,
-                             "tests_on_these_sessions": self.tests_on(first, last) + 1})
+        with self._alone():                                    # no other test comes between the count and the line
+            if self.rule(rule) is not None:
+                raise AlreadyRegistered(f"rule {rule[:16]} is in the ledger already")
+            return self._append({"kind": RULE, "question": str(question).strip(), "rule": rule, "code": dict(code),
+                                 "settings": json.loads(_canonical(settings)), "first_session": first,
+                                 "last_session": last, "stocks": {"count": len(names), "hash": stocks_hash(names),
+                                                                  "symbols": names},
+                                 "inputs": dict(inputs or {}), "files": dict(files or {}), "note": note,
+                                 "tests_on_these_sessions": self.tests_on(first, last) + 1})
 
     def write_result(self, rule: str, result: Mapping[str, Any]) -> Dict[str, Any]:
         """Write a rule's one result. Refuses a rule that was never written down, or that has run."""
-        written = self.rule(rule)
-        if written is None:
-            raise NotRegistered(f"rule {rule[:16]} was not written to the ledger first")
-        if self.result(rule) is not None:
-            raise AlreadyRun(f"rule {rule[:16]} has its result: a rule runs once")
-        return self._append({"kind": RESULT, "rule": rule, "question": written["question"],
-                             "result": json.loads(_canonical(result)),
-                             "tests_on_these_sessions": written["tests_on_these_sessions"]})
+        with self._alone():
+            written = self.rule(rule)
+            if written is None:
+                raise NotRegistered(f"rule {rule[:16]} was not written to the ledger first")
+            if self.result(rule) is not None:
+                raise AlreadyRun(f"rule {rule[:16]} has its result: a rule runs once")
+            return self._append({"kind": RESULT, "rule": rule, "question": written["question"],
+                                 "result": json.loads(_canonical(result)),
+                                 "tests_on_these_sessions": written["tests_on_these_sessions"]})
 
     def write_earlier(self, *, question: str, first_session: Union[str, dt.date],
                       last_session: Union[str, dt.date], tries: int, result: str,
@@ -210,5 +326,6 @@ class Ledger:
         first, last = _iso(first_session), _iso(last_session)
         if first > last or int(tries) < 1:
             raise LedgerError("an earlier test needs its sessions in order and at least one try")
-        return self._append({"kind": EARLIER, "question": str(question).strip(), "first_session": first,
-                             "last_session": last, "tries": int(tries), "result": str(result), "source": source})
+        with self._alone():
+            return self._append({"kind": EARLIER, "question": str(question).strip(), "first_session": first,
+                                 "last_session": last, "tries": int(tries), "result": str(result), "source": source})
