@@ -164,8 +164,10 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
         return eng().assess_play(play_id)
 
     @app.post("/api/plays/{play_id}/approve")
-    def approve(play_id: str):
-        return _result(eng().approve_play(play_id))
+    def approve(play_id: str, body: Optional[dict] = None):
+        # the order as the panel drew it: the engine refuses when it has changed since. A script may send none
+        shown = {k: v for k, v in (body or {}).items() if k in ("entry", "stop", "target", "qty")}
+        return _result(eng().approve_play(play_id, shown=shown or None))
 
     @app.get("/api/plays/{play_id}/chart")
     def play_chart(play_id: str):

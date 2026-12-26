@@ -123,6 +123,8 @@ LIVE_MODE_OFF = ("Live trading is switched off. To allow it, set  account.allow_
 #: the session a price was traded in, as a stock's price line says it
 SESSION_WORDS = {clock.Session.PRE: "pre-market", clock.Session.REGULAR: "regular",
                  clock.Session.POST: "after-hours", clock.Session.CLOSED: "closed"}
+#: how much more an entry may risk than the screen showed when it was clicked, as a share of that (approve_play)
+MAX_RISK_OVER_SHOWN = 0.10
 #: why an entry is refused while the open trades can't be read (open_risk_usd)
 OPEN_RISK_UNREAD = ("the open trades couldn't be read, so the risk already open is unknown - nothing is sized "
                     "until they can be")
@@ -2645,7 +2647,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "size_factor": float(self.size_factor), "decided_by": sizing.decided_by,
                 "caps": list(sizing.caps_hit), "limits": dict(sizing.limits)}
 
-    def approve_play(self, play_id: str, operator: str = "operator") -> Dict[str, Any]:
+    def approve_play(self, play_id: str, operator: str = "operator",
+                     shown: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Send a play's entry. ``shown``: the order as the screen drew it when it was clicked (entry, stop, target,
+        qty) - refused when it is no longer that order (_changed_since_shown). Autopilot shows nothing."""
         with self._switch_lock:
             locked = self._locked()
             if locked:
@@ -2659,6 +2664,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             pre = self.assess_play(play_id)
             if not pre.get("ok"):
                 return pre
+            changed = self._changed_since_shown(p, shown)     # after the assessment: it sizes the play as it is now
+            if changed:
+                return {"ok": False, "changed": True, "reason": changed}
             if not pre["can_execute"]:
                 return {"ok": False, "reason": "; ".join(pre["reasons"]) or "not executable"}
             seen: Dict[str, Any] = {}
@@ -2706,6 +2714,31 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # the shares sent and their risk - the last look may have re-sized them at a re-priced limit, so the
             # preview's are not always what went out (a fill's own count, in ``out``, wins)
             return {"ok": out.get("ok", False), "qty": p.suggested_qty, "est_risk": round(p.dollar_risk, 2), **out}
+
+    @staticmethod
+    def _changed_since_shown(p: Play, shown: Optional[Mapping[str, Any]]) -> Optional[str]:
+        """Why a click is refused because the play is no longer the order the screen showed, if it isn't. A scan that
+        finds the setup again keeps the play's id and writes its new entry, stop and targets (engine/board.py), so
+        the panel can still show the old ones when Execute is clicked. ``shown`` is what it drew - entry, stop,
+        target, qty; anything it leaves out isn't checked, and None checks nothing (Autopilot, a script). The stop
+        and the first target must be the ones shown, to the cent as the screen draws them, and the dollars at risk
+        no more than MAX_RISK_OVER_SHOWN above what was shown: the size follows the account, which moves a little
+        between the look and the click."""
+        shown = shown or {}
+
+        def drawn(price: Any) -> str:
+            return "none" if price is None else f"{float(price):.2f}"
+
+        for name, now in (("stop", p.stop), ("target", p.primary_target)):
+            if name in shown and drawn(now) != drawn(shown[name]):
+                return (f"the setup changed since you opened it - the {name} is now {drawn(now)}, not the "
+                        f"{drawn(shown[name])} shown. Look again before you send it")
+        if all(shown.get(k) is not None for k in ("entry", "stop", "qty")):
+            risk = float(shown["qty"]) * abs(float(shown["entry"]) - float(shown["stop"]))
+            if not p.dollar_risk <= risk * (1.0 + MAX_RISK_OVER_SHOWN):      # a shown risk that is no number refuses
+                return (f"the order changed since you opened it - it now risks ${p.dollar_risk:,.0f}, not the "
+                        f"${risk:,.0f} shown. Look again before you send it")
+        return None
 
     def _keep_last_look(self, p: Play, why: str, seen: Mapping[str, Any], operator: str) -> None:
         """Keep a last look that refused an entry with its play, and the quote it read: the daily review follows

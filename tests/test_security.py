@@ -96,7 +96,7 @@ class _Engine:
         self.calls.append(call)
         return {"ok": True}
 
-    def approve_play(self, play_id):
+    def approve_play(self, play_id, shown=None):
         return self._ok("approve", play_id)
 
     def close_untracked(self, symbol):
