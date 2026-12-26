@@ -108,6 +108,11 @@ def _dhm(td: dt.timedelta) -> str:
     return f"{m}m"
 
 
+def trade_id_of(play_id: str) -> str:
+    """The id of the trade a play makes when its entry fills - one play, one trade (Repository.open_trade)."""
+    return f"trd_{play_id.split('_', 1)[-1]}"
+
+
 def _f(x) -> Optional[float]:
     return None if x is None else float(x)
 
@@ -171,6 +176,7 @@ def play_to_dict(p: PlayLog) -> Dict[str, Any]:
         "noise": list(getattr(p, "noise", None) or []), "confirmations": int(getattr(p, "confirmations", None) or 1),
         "probability": _f(getattr(p, "probability", None)),
         "status": p.status, "decided_by": getattr(p, "decided_by", None),
+        "decided_at": p.decided_at.isoformat() if getattr(p, "decided_at", None) else None,
     }
 
 
@@ -258,14 +264,15 @@ class Repository:
         broker_order_id: str = "", commission: float = 0.0,
         order_type: str = "LIMIT", order_session: str = "REGULAR",
         entry_context: Optional[Dict[str, Any]] = None, submitted_at: Optional[dt.datetime] = None,
-        decision: Optional[Dict[str, Any]] = None,
+        decision: Optional[Dict[str, Any]] = None, entry_time: Optional[dt.datetime] = None,
     ) -> str:
         """``entry_context``: the play's features at the fill (research/features.py), the row a
         model learns from; ``submitted_at``: when the entry order went out; ``decision``: the quote
         at the decision (``mid``, ``spread_bps``, ``live``), which the fill is measured against when it
-        was live (_shortfall)."""
-        tid = f"trd_{play.id.split('_', 1)[-1]}"
-        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        was live (_shortfall); ``entry_time``: when the last of its shares filled, for a fill learned
+        after the fact (default: now) - the trade's session and its time stop are counted from it."""
+        tid = trade_id_of(play.id)
+        now = _naive(entry_time) or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         with session_scope() as s:
             existing = s.get(Trade, tid)
             if existing is not None:
@@ -300,7 +307,7 @@ class Repository:
                 initial_target_price=None if pair_id else play.primary_target,
                 hwm_price=fill_price, managed_exit=not pair_id, pair_id=pair_id, fees=commission,
                 expected_exit_at=exp_exit, overwatch_at=overwatch,
-                session_date=clock.session_date(),
+                session_date=clock.session_date(_as_utc(now)),
                 is_day_trade=(play.timeframe.value == "INTRADAY"),
             ))
             s.add(Fill(trade_id=tid, broker_order_id=broker_order_id, ts=now,
@@ -376,16 +383,18 @@ class Repository:
     @_retry_locked
     def reduce_trade(self, trade_id: str, exit_qty: float, exit_price: float, exit_reason: str = "target-1",
                      commission: float = 0.0, stop_price: Optional[float] = None,
-                     target_price: Optional[float] = None, broker_order_id: str = "") -> Optional[Dict[str, Any]]:
+                     target_price: Optional[float] = None, broker_order_id: str = "",
+                     exit_time: Optional[dt.datetime] = None) -> Optional[Dict[str, Any]]:
         """Book part of a position taken off - the scale-out at the first target: those shares
         leave the record, what they made after their fee is banked toward the trade's final P/L, and
         the stop and target move on to what the rest of the position now has to do (the stop only ever
         in the trade's favour). A part covering the whole position closes the trade instead. The check
         and the booking are one transaction, so two bookings at once can't both take the same shares off,
         nor one take a part off a record another has just closed. A part sold on the session the trade
-        was entered makes it a day trade - one buy and a sale the same day - whatever becomes of the rest."""
+        was entered makes it a day trade - one buy and a sale the same day - whatever becomes of the rest.
+        ``exit_time``: when it was sold, for a fill learned after the fact (default: now)."""
         qty = float(exit_qty)
-        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        now = _naive(exit_time) or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         with session_scope() as s:
             # the shares come off first, in one conditional write: only from an OPEN record holding more than them.
             # The write also locks the record (SQLite: the database) until this commits, so what is read below stays

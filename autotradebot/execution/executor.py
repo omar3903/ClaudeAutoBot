@@ -40,6 +40,11 @@ longer in flight though (``symbols_in_flight(unbooked=False)``): its order is do
 explains see them. Closing them as shares without a record (close_untracked) takes the entry off the books, so no
 record appears later for shares already sold; a quit's cancels leave it followed.
 
+An entry the app calls off itself - one that took too long, or filled in part and stalled, a quit's, a pair leg whose
+other leg failed - is followed until the broker has said how it ended (:meth:`Executor._call_off_entry`): it may have
+filled in part, or fill before the cancel lands, and only that answer books those shares. The quit waits for it, and
+the pairs desk closes the leg once it is booked.
+
 Each fill is booked with the fees the broker has reported for it (OrderResult.commission, or its fills') and the id of
 the order that filled. IBKR's commission report comes a moment after each execution, so the order sync adds what it
 reports later to the day's fills booked before it had all come in (:meth:`Executor._top_up_fees`): a closed trade's
@@ -71,8 +76,8 @@ from ..core.eventbus import BUS
 from ..core.models import Account, OrderRequest, OrderResult, Play
 from ..util import clock
 from .order_builder import build_entry_order, build_exit_order, plan_order
-from .protective_stops import (TAG as STOP_TAG, TARGET_TAG, BookingFailed, ProtectiveStops, fees_of, order_fees,
-                               shares_and_price)
+from .protective_stops import (TAG as STOP_TAG, TARGET_TAG, BookingFailed, ProtectiveStops, fees_of, filled_at,
+                               order_fees, shares_and_price)
 
 log = logging.getLogger(__name__)
 
@@ -95,7 +100,8 @@ class _Pending:
     expired: str = ""               # why the app cancelled this entry itself (a day trade not filled in time)
     decision: Optional[Dict[str, Any]] = None       # an entry: the quote at the decision (mid, spread_bps)
     decision_price: Optional[float] = None          # an exit: the price that triggered it
-    adopted: bool = False           # left working by an earlier run: when it was really sent isn't known
+    adopted: bool = False           # left working by an earlier run: submitted_at is when it was taken over...
+    decided_at: Optional[dt.datetime] = None        # ...and this when it was decided on, just before it was sent
     first_fill_at: Optional[float] = None   # an entry: when (monotonic) the broker first reported part of it filled
     filled_seen: float = 0.0        # an entry: the most the broker has reported filled while it worked...
     avg_seen: float = 0.0           # ...and at what average price
@@ -219,30 +225,49 @@ class Executor(ProtectiveStops):
             self._audit_order_errors()  # what the broker left behind said, written before it is let go
             self.broker = broker
             self.venue = venue or broker.name
+            # set before the orders are let go: a quit's check, which reads both with no lock (looking_for_entries),
+            # then always finds an entry either followed or still to be looked for
+            self._entries_due, self._bound_at = True, dt.datetime.now(dt.timezone.utc)
             self._pending.clear()
             self._unknown.clear()       # an entry's play stays sent: the look for entries sent before finds it
             self._unknown_said.clear()
             self._unbooked.clear()
             self._unbooked_said.clear()
-            self._entries_due, self._bound_at = True, dt.datetime.now(dt.timezone.utc)
             self._entries_retry_at = 0.0
             self._fees_due_at = 0.0     # the new venue's fills are looked up on the next pass
             self._init_stops()          # the other venue's stops stay where they are; found again by their tags
 
     def cancel_pending_entries(self) -> int:
-        """Cancel entry orders still working at the broker (used when quitting). One that filled whose booking the
-        database has refused so far has nothing left to cancel: it stays followed, so the next pass books it - its
-        shares are held - and the quit waits for that record (QuitOps._unbooked_left) to close it like any other."""
-        n = 0
+        """Call off the entry orders still working at the broker (used when quitting) - each followed to its end
+        (_call_off_entry), which the quit waits for (QuitOps._entries_left): what one bought gets its record, and is
+        closed like any other position. One already called off is left to that. One that filled whose booking the
+        database has refused so far has nothing left to cancel: it stays followed too, so the next pass books it.
+        Only the simulator's are let go at once: it cancels in the call, and its reset wipes whatever they bought.
+        Returns how many were called off now."""
+        n, why = 0, "cancelled when quitting"
         with self._lock:
             for oid, p in list(self._pending.items()):
                 if p.kind != "entry" or self._entry_unbooked(p):
                     continue
-                self._cancel_quietly(oid, "cancelled when quitting", p)
-                self._pending.pop(oid, None)
+                if self.venue == "paper":
+                    self._cancel_quietly(oid, why, p)
+                    self._pending.pop(oid, None)
+                elif p.expired:
+                    continue
+                else:
+                    self._call_off_entry(oid, p, why)
                 n += 1
-            n += self._call_off_unknown(lambda p: True, "cancelled when quitting")
+            n += self._call_off_unknown(lambda p: True, why)
         return n
+
+    def _call_off_entry(self, order_id: str, p: _Pending, why: str, mono: Optional[float] = None) -> None:
+        """Ask the broker to cancel an entry, and go on following it until the broker says how it ended. It may have
+        filled in part already, or fill before the cancel lands, and it is booked only once it is done: forgotten
+        here, those shares would stay at the broker with no record and no stop - and so would all of it, when the
+        cancel never went out. The answer books what filled (_on_unfilled, _on_filled), and a cancel that doesn't take
+        is sent again (expire_entries). Under the executor's lock. ``mono``: the time now, on the monotonic clock."""
+        p.expired, p.cancel_at = why, time.monotonic() if mono is None else mono
+        self._cancel_quietly(order_id, why, p)
 
     def _call_off_unknown(self, which: Callable[[_Pending], bool], why: str) -> int:
         """Mark the entries whose send got no answer in time (``which`` of them) to be cancelled once they are found
@@ -266,15 +291,31 @@ class Executor(ProtectiveStops):
         (_unwound): booked once it takes, each would open a record for shares already sold - or still being sold by
         this order - and get a stop and an exit of its own beside it. Never more than the account holds beyond the
         records, read again here: a booking that took since the shares were listed has a record, and a stop, of its
-        own."""
+        own. Nor what closing orders already working will sell: a second Exit while the first waits for the open
+        would open a position the other way."""
         with self._lock:                # not beside an order sync, nor an exit counting the shares held
-            beyond = self._held_beyond_records(symbol, position_side)
+            held = self._held_quantity(symbol)
+            beyond = self._held_beyond_records(symbol, position_side, held)
             if beyond is not None and beyond < qty - 1e-9:
                 if beyond <= 1e-9:
                     return {"ok": False, "reason": f"{venue_label(self.venue)} holds no {symbol} shares beyond the "
                                                    f"trade records now - nothing sent."}
                 qty = beyond
-            req = build_exit_order(symbol, position_side, qty, cfg=self.cfg, tag=f"unwind:{symbol}")
+            working = self._working_or_none()
+            if working is None:
+                log.warning("order list unavailable - the close of %s shares without a record goes out without "
+                            "checking %s for one already working", symbol, venue_label(self.venue))
+                working = []
+            side = _exit_side(position_side)
+            left = qty - sum(_remaining(o) for o in working if o.symbol == symbol and o.side is side
+                             and o.tag == unwind_tag(symbol))
+            if held is not None:
+                left = min(left, abs(held) - self._closing_quantity(symbol, side, working))
+            if left <= 1e-9:
+                return {"ok": False, "reason": f"An order closing those {symbol} shares is already working at "
+                                               f"{venue_label(self.venue)} - nothing sent."}
+            qty = min(qty, left)
+            req = build_exit_order(symbol, position_side, qty, cfg=self.cfg, tag=unwind_tag(symbol))
             sent_at = dt.datetime.now(dt.timezone.utc)
             try:
                 res = self.broker.place_order(req)
@@ -299,10 +340,10 @@ class Executor(ProtectiveStops):
                     res.status)
         return {"ok": True, "status": res.status or "WORKING", "order_id": res.order_id, "qty": qty}
 
-    def _held_beyond_records(self, symbol: str, position_side: str) -> Optional[float]:
-        """Shares of ``symbol`` the account holds on ``position_side`` beyond this venue's open records of that side
-        (negative when it holds fewer), or None when the account or the records can't be read."""
-        held = self._held_quantity(symbol)
+    def _held_beyond_records(self, symbol: str, position_side: str, held: Optional[float]) -> Optional[float]:
+        """How many of the ``held`` shares of ``symbol`` (signed, _held_quantity) on ``position_side`` are beyond this
+        venue's open records of that side (negative when it holds fewer), or None when the account or the records
+        can't be read."""
         if held is None:
             return None
         try:
@@ -352,12 +393,13 @@ class Executor(ProtectiveStops):
         self._swept_at = 0.0            # ...so its stop at the broker goes on the very next pass
 
     def cancel_entries_for(self, play_id: str) -> int:
-        """Call off the entry orders still working for one play - a pair leg whose other leg failed. A leg that filled
-        whose booking the database refused so far has nothing to cancel: it stays followed, its play marked called off
-        all the same, so the next pass books it once the database takes it - a leg whose pair is over, which the desk
-        closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would stay at the broker
-        with no record, no stop and no exit. (A leg whose shares the desk closes as shares without a record - _flatten -
-        is taken off the books by that close: _unwound.)"""
+        """Call off the entry orders still working for one play - a pair leg whose other leg failed - each followed to
+        its end (_call_off_entry), its play marked called off. A leg is a market order: at IBKR it has mostly filled by
+        now, the app only hasn't heard yet - and what it bought is booked as the broker says so, a leg whose pair is
+        over, which the desk closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would
+        stay at the broker with no record, no stop and no exit. A leg that filled whose booking the database refused so
+        far has nothing to cancel, and is followed to its booking the same way. (A leg whose shares the desk closes as
+        shares without a record - _flatten - is taken off the books by that close: _unwound.)"""
         n = 0
         with self._lock:
             for oid, p in list(self._pending.items()):
@@ -365,9 +407,8 @@ class Executor(ProtectiveStops):
                     if self._entry_unbooked(p):
                         log.warning("UNBOOKED ENTRY KEPT  %s (play %s): the pairs desk called its pair off - the leg "
                                     "is booked once the database takes it, and closed then", p.play.symbol, play_id)
-                    else:
-                        self._cancel_quietly(oid, "called off by the pairs desk", p)
-                        self._pending.pop(oid, None)
+                    elif not p.expired:
+                        self._call_off_entry(oid, p, "called off by the pairs desk")
                     p.play.status = PlayStatus.CANCELED
                     n += 1
             n += self._call_off_unknown(lambda p: p.play.id == play_id, "called off by the pairs desk")
@@ -406,7 +447,8 @@ class Executor(ProtectiveStops):
         record yet). Anything that limits positions has to count these too, or a slow fill gets doubled up.
         ``notional`` and ``risk`` are at the price the entry was sized at (_sized_at): the limit the last look
         re-priced it to, if it did - as it was sent, whatever its play is sized at since. ``pair_leg``: one leg of a
-        pair trade, whose stop - and so its ``risk`` - is a placeholder."""
+        pair trade, whose stop - and so its ``risk`` - is a placeholder. ``filled``: the shares the broker has said it
+        bought so far; ``calling_off``: why the app has asked for its cancel, "" when it hasn't."""
         out = []
         for p in self._sent():
             if p.kind != "entry":
@@ -415,8 +457,16 @@ class Executor(ProtectiveStops):
             out.append({"order_id": p.order_id, "play_id": p.play.id, "symbol": p.play.symbol,
                         "strategy": p.play.strategy, "timeframe": p.play.timeframe.value,
                         "qty": p.qty, "notional": price * p.qty, "risk": per_share * p.qty,
-                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play)})
+                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play),
+                        "filled": p.filled_seen, "calling_off": p.expired})
         return out
+
+    def looking_for_entries(self, since: dt.datetime) -> bool:
+        """Whether the orders followed at ``since`` were let go after it - a restart, a reconnect (rebind) - and the
+        entries among them aren't all accounted for yet: the broker's working orders not taken over (_adopt_due), or
+        those that filled meanwhile not looked for in its executions (_entries_due). Until both are done, one can be
+        live or filled with nothing here to show it."""
+        return self._bound_at > since and (self._adopt_due or self._entries_due)
 
     def symbols_in_flight(self, unbooked: bool = True) -> set:
         """Symbols with an order still working - their share counts are about to change. With ``unbooked`` False, an
@@ -514,13 +564,15 @@ class Executor(ProtectiveStops):
                                     "trade_id": t["id"], "qty": _remaining(order)})
             for order in working:
                 # (one whose send got no answer in time is the order syncs' to find: _look_for_unknown)
-                play = self._play_for(order) if order.order_id not in self._pending and \
+                row = self._play_row_for(order) if order.order_id not in self._pending and \
                     order.tag not in self._unknown else None
-                if play is not None:
+                if row is not None:
+                    play = _play_from_row(row)
                     # its clock starts again from here: a day-trade entry gets entry_timeout_min more minutes
                     self._pending[order.order_id] = _Pending(order.order_id, play, "entry", qty=_remaining(order),
+                                                             context=_context_from_row(row),
                                                              submitted_at=dt.datetime.now(dt.timezone.utc),
-                                                             adopted=True)
+                                                             adopted=True, decided_at=_decided_at(row))
                     adopted.append({"kind": "entry", "symbol": play.symbol, "order_id": order.order_id,
                                     "play_id": play.id, "qty": _remaining(order)})
             cancelled = self._cancel_extra_exits(working, trades)
@@ -564,14 +616,12 @@ class Executor(ProtectiveStops):
                                                  trade_id=t["id"], qty=left, reason=reason,
                                                  partial=left < abs(float(t["quantity"])) - 1e-9)
 
-    def _play_for(self, order: OrderResult) -> Optional[Play]:
-        """The play an entry order left working was sent for, from the play log."""
+    def _play_row_for(self, order: OrderResult) -> Optional[Dict[str, Any]]:
+        """The play log's row of the play an entry order left working was sent for."""
         if not order.tag.startswith("play_"):
             return None
         row = self.repo.get_play(order.tag)
-        if row is None or Side(row["side"]) is not order.side:
-            return None
-        return _play_from_row(row)
+        return row if row is not None and Side(row["side"]) is order.side else None
 
     def _book_entries_filled_while_off(self) -> List[str]:
         """Book the entries an earlier run sent that finished while the app was off - their plays still SUBMITTED
@@ -613,12 +663,12 @@ class Executor(ProtectiveStops):
                     and f.symbol == row["symbol"]]
             qty, price = shares_and_price(mine)
             if qty > 1e-9:
-                found.append((row, side, qty, price, str(mine[-1].order_id), fees_of(mine)))
+                found.append((row, side, qty, price, str(mine[-1].order_id), fees_of(mine), filled_at(mine)))
         self._entries_due = False
         booked: List[str] = []
-        for row, side, qty, price, order_id, fee in found:
+        for row, side, qty, price, order_id, fee, when in found:
             try:
-                tid = self._book_entry_filled_while_off(row, side, qty, price, order_id, fee)
+                tid = self._book_entry_filled_while_off(row, side, qty, price, order_id, fee, when)
             except BookingFailed:
                 tid = None                              # (said as it failed) looked for again shortly
             except Exception:  # noqa: BLE001 - the database busy, say: this one is looked for again, the rest go on
@@ -635,10 +685,11 @@ class Executor(ProtectiveStops):
         return booked
 
     def _book_entry_filled_while_off(self, row: Dict[str, Any], side: Side, qty: float, price: float,
-                                     order_id: str, commission: float = 0.0) -> Optional[str]:
-        """Book one entry found filled while the app was off (``commission``: what its executions paid). Returns its
-        trade id, "" when the account holds none of its shares beyond the records (nothing booked), None when the
-        account couldn't be read."""
+                                     order_id: str, commission: float = 0.0,
+                                     entry_time: Optional[dt.datetime] = None) -> Optional[str]:
+        """Book one entry found filled while the app was off (``commission``: what its executions paid; ``entry_time``:
+        when the last of them was made). Returns its trade id, "" when the account holds none of its shares beyond the
+        records (nothing booked), None when the account couldn't be read."""
         # never more than the account holds beyond the records: shares sold by hand meanwhile get no record,
         # and the record that is booked matches the account, so its stop can go on
         held = self._held_quantity(row["symbol"])
@@ -652,7 +703,9 @@ class Executor(ProtectiveStops):
             log.warning("an entry for %s (play %s) filled while the app was off, but the account holds none of "
                         "its shares beyond the records - not booked", row["symbol"], row["id"])
             return ""
-        tid = self._open_trade(_play_from_row(row), price, take, order_id, commission=commission * take / qty)
+        tid = self._open_trade(_play_from_row(row), price, take, order_id, context=_context_from_row(row),
+                               submitted_at=_decided_at(row), commission=commission * take / qty,
+                               entry_time=entry_time)
         log.warning("ENTRY FILLED WHILE THE APP WAS OFF  %s %s x%s @ %.4f (play %s) - booked from the broker's "
                     "executions", row["symbol"], side.value, take, price, row["id"])
         return tid
@@ -723,7 +776,7 @@ class Executor(ProtectiveStops):
                 try:
                     tid = self._open_trade(play, fill_price, res.filled_qty or qty, res.order_id, ot, osess,
                                            context=context, submitted_at=submitted_at, decision=decision,
-                                           commission=order_fees(res))
+                                           commission=order_fees(res), entry_time=filled_at(res.fills, res.filled_qty))
                 except BookingFailed:
                     pass        # followed below instead: the next order sync reads the fill and books it then
                 else:
@@ -973,7 +1026,8 @@ class Executor(ProtectiveStops):
             try:
                 out, closed = self._book_exit(t["symbol"], trade_id, float(px), res.filled_qty or qty, reason,
                                               partial, after_fill, decision_price, submitted_at=sent_at,
-                                              commission=order_fees(res), order_id=res.order_id)
+                                              commission=order_fees(res), order_id=res.order_id,
+                                              exit_time=filled_at(res.fills, res.filled_qty))
             except BookingFailed:
                 pass            # followed below instead: the next order sync reads the fill and books it then
             else:
@@ -992,14 +1046,16 @@ class Executor(ProtectiveStops):
     def _book_exit(self, symbol: str, trade_id: str, price: float, qty: float, reason: str,
                    partial: bool = False, after_fill: Optional[Dict[str, float]] = None,
                    decision_price: Optional[float] = None, submitted_at: Optional[dt.datetime] = None,
-                   commission: float = 0.0, order_id: str = ""):
+                   commission: float = 0.0, order_id: str = "", exit_time: Optional[dt.datetime] = None):
         """Book an exit fill: the whole position closes the record, part of it (the scale-out)
         reduces it. ``commission``: the fees the broker has reported for it so far; ``order_id``: the order
-        that filled, which a fee reported later is put down to (_top_up_fees). Returns (the record, whether
-        it is now closed). Raises BookingFailed when the database refuses it - the caller keeps the order
-        followed, and books it again on the next pass."""
+        that filled, which a fee reported later is put down to (_top_up_fees); ``exit_time``: when it filled
+        (filled_at; None: now). Returns (the record, whether it is now closed). Raises BookingFailed when the
+        database refuses it - the caller keeps the order followed, and books it again on the next pass."""
         key = f"exit:{trade_id}"
         paid = {"commission": float(commission or 0.0), "broker_order_id": str(order_id or "")}
+        if exit_time is not None:
+            paid["exit_time"] = exit_time
         try:
             if partial:
                 out = self.repo.reduce_trade(trade_id, float(qty), float(price), exit_reason=reason,
@@ -1214,8 +1270,7 @@ class Executor(ProtectiveStops):
                     p.order_id = order.order_id
                     self._pending[order.order_id] = p
                     if p.expired:
-                        p.cancel_at = time.monotonic()
-                        self._cancel_quietly(order.order_id, p.expired, p)   # its answer books what part filled
+                        self._call_off_entry(order.order_id, p, p.expired)   # its answer books what part filled
                     self._found_unknown(p, f"is working at {venue_label(self.venue)} after all (order "
                                            f"{order.order_id}) - followed" + (", and cancelled" if p.expired else ""))
                 continue
@@ -1236,7 +1291,7 @@ class Executor(ProtectiveStops):
             done = got >= p.qty - 1e-9
             res = OrderResult(order_id=p.order_id, status="FILLED" if done else "CANCELED", symbol=p.play.symbol,
                               submitted_qty=p.qty, filled_qty=got, avg_fill_price=price, commission=fees_of(mine),
-                              message="" if done else "it ended with only part of it filled")
+                              fills=mine, message="" if done else "it ended with only part of it filled")
             if p.kind == "entry":
                 self._booking[id(p)] = p        # listed while it is booked, like a fill heard live (_on_order_update)
             del self._unknown[ref]
@@ -1357,17 +1412,16 @@ class Executor(ProtectiveStops):
                     self._cancel_quietly(oid, p.expired, p)     # still working: the first cancel didn't take
                 continue
             if wait > 0 and p.first_fill_at is not None and mono - p.first_fill_at >= wait and not _pair_leg(p.play):
-                p.expired = (f"filled in part and not complete {wait:g} seconds later - the rest is cancelled so "
-                             "the shares bought get their stop at the broker")
+                why = (f"filled in part and not complete {wait:g} seconds later - the rest is cancelled so "
+                       "the shares bought get their stop at the broker")
                 label = "ENTRY CUT SHORT"
             elif (limit > 0 and p.submitted_at is not None and p.play.timeframe is Timeframe.INTRADAY
                   and (now - p.submitted_at).total_seconds() / 60.0 >= limit):
-                p.expired = f"not filled within {limit:g} minutes - cancelled rather than chase the price"
+                why = f"not filled within {limit:g} minutes - cancelled rather than chase the price"
                 label = "ENTRY TIMED OUT"
             else:
                 continue
-            p.cancel_at = mono
-            self._cancel_quietly(oid, p.expired, p)
+            self._call_off_entry(oid, p, why, mono)
             log.warning("%s  %s %s order %s: %s", label, p.play.symbol, p.play.side.value, oid, p.expired)
             out.append(oid)
         return out
@@ -1435,17 +1489,12 @@ class Executor(ProtectiveStops):
         log.warning("ENTRY FOUND IN THE EXECUTIONS  %s order %s is no longer known to the broker, but its executions "
                     "show %s of %s shares bought @ %.4f - booked", p.play.symbol, res.order_id, got, p.qty, price)
         return replace(res, symbol=p.play.symbol, filled_qty=got, avg_fill_price=price, commission=fees_of(mine),
-                       status="FILLED" if got >= p.qty - 1e-9 else res.status)
-
-    def _executed(self, p: _Pending, order_id: str) -> Optional[Tuple[float, float]]:
-        """The shares, and their average price, the broker's executions show for order ``order_id`` - and, for an
-        entry, for any order tagged with its play's id (an entry's tag; an exit's is shared by every exit its trade
-        has had). (0, 0) when they show none; None when they can't be read."""
-        mine = self._executions_of(p, order_id)
-        return None if mine is None else shares_and_price(mine)
+                       fills=mine, status="FILLED" if got >= p.qty - 1e-9 else res.status)
 
     def _executions_of(self, p: _Pending, order_id: str) -> Optional[List[Any]]:
-        """The broker's executions _executed adds up; None when they can't be read."""
+        """The broker's executions of order ``order_id`` - and, for an entry, of any order tagged with its play's id
+        (an entry's tag; an exit's is shared by every exit its trade has had). [] when it shows none; None when they
+        can't be read."""
         fills = self._executions(p.play.symbol)
         if fills is None:
             return None
@@ -1460,11 +1509,13 @@ class Executor(ProtectiveStops):
         does one sent by hand) stays followed while the executions can't be read - BookingFailed, as for a booking the
         database refuses, so the next pass reads them again - and is left to the position check when they show none."""
         px = res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
+        when = filled_at(res.fills, res.filled_qty)
         if not px:
             # finished with no price on the report - an order rebuilt after a reconnect with no executions on it
-            executed = self._executed(p, res.order_id)
-            px = (executed or (0.0, 0.0))[1] or (
+            executed = self._executions_of(p, res.order_id)
+            px = shares_and_price(executed or [])[1] or (
                 (p.avg_seen or p.play.entry) if p.kind == "entry" else (p.decision_price or 0.0))
+            when = filled_at(executed, res.filled_qty)
             if not px and p.kind == "exit" and executed is None:
                 log.debug("the %s exit order %s filled with no price on its report, and the broker's executions "
                           "couldn't be read - followed on, and read again next pass", p.play.symbol, res.order_id)
@@ -1476,15 +1527,14 @@ class Executor(ProtectiveStops):
                             "its record is left to the position check", p.play.symbol, res.order_id)
                 return
         if p.kind == "entry":
-            # an adopted entry's clock restarted at the restart (for its time-out) - it isn't when it went out
             self._open_trade(p.play, px, res.filled_qty or p.qty, res.order_id,
                              p.order_type, p.order_session, context=p.context,
-                             submitted_at=None if p.adopted else p.submitted_at, decision=p.decision,
-                             commission=order_fees(res))
+                             submitted_at=_went_out_at(p), decision=p.decision,
+                             commission=order_fees(res), entry_time=when)
         else:
             self._book_exit(res.symbol, p.trade_id, float(px), res.filled_qty or p.qty, p.reason or "order",
                             p.partial, p.after_fill, p.decision_price, submitted_at=p.submitted_at,
-                            commission=order_fees(res), order_id=res.order_id)
+                            commission=order_fees(res), order_id=res.order_id, exit_time=when)
 
     def _on_unfilled(self, p: _Pending, res) -> None:
         """The broker finished an order without filling all of it - rejected,
@@ -1501,8 +1551,8 @@ class Executor(ProtectiveStops):
             if filled > 0:
                 px = res.avg_fill_price or (res.fills[-1].price if res.fills else (p.avg_seen or p.play.entry))
                 self._open_trade(p.play, px, filled, res.order_id, p.order_type, p.order_session,
-                                 context=p.context, submitted_at=p.submitted_at, decision=p.decision,
-                                 commission=order_fees(res))
+                                 context=p.context, submitted_at=_went_out_at(p), decision=p.decision,
+                                 commission=order_fees(res), entry_time=filled_at(res.fills, filled))
             else:
                 self._note(p.play, PlayStatus.CANCELED if res.status in ("CANCELED", "EXPIRED") else PlayStatus.ERROR,
                            {"status": res.status, "reason": reason,
@@ -1515,12 +1565,15 @@ class Executor(ProtectiveStops):
             # an exit that sold part of what it was sent for before it died: that part is out of the account, and
             # comes off the record now - left on it, the next exit would close the whole record at its own price.
             # (A scale-out's part gets the stop and target the rest was to have, as a resting target's part does)
-            px = (res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
-                  or (self._executed(p, res.order_id) or (0.0, 0.0))[1])
+            px = res.avg_fill_price or (res.fills[-1].price if res.fills else 0.0)
+            when = filled_at(res.fills, filled)
+            if not px:
+                executed = self._executions_of(p, res.order_id) or []
+                px, when = shares_and_price(executed)[1], filled_at(executed, filled)
             if px:
                 self._book_exit(res.symbol or p.play.symbol, p.trade_id, float(px), filled, p.reason or "order", True,
                                 p.after_fill if p.partial else None, p.decision_price, submitted_at=p.submitted_at,
-                                commission=order_fees(res), order_id=res.order_id)
+                                commission=order_fees(res), order_id=res.order_id, exit_time=when)
             else:
                 log.warning("the %s shares the %s exit order %s sold before it ended have no price on the broker's "
                             "report or in its executions - they are left to the position check",
@@ -1695,7 +1748,8 @@ class Executor(ProtectiveStops):
         reason = "target" if tag.endswith(":TP") else "stop"
         try:
             self._book_exit(t["symbol"], tid, float(px), abs(float(t["quantity"])), reason,
-                            commission=order_fees(o), order_id=str(o.order_id or ""))
+                            commission=order_fees(o), order_id=str(o.order_id or ""),
+                            exit_time=filled_at(o.fills, o.filled_qty))
         except BookingFailed:
             return                  # said as it failed: the order stays in the simulator's list for the next pass
         self._bracket_fills.add(o.order_id)
@@ -1737,11 +1791,15 @@ class Executor(ProtectiveStops):
                     order_type: str = "LIMIT", order_session: str = "REGULAR",
                     context: Optional[Dict[str, Any]] = None,
                     submitted_at: Optional[dt.datetime] = None,
-                    decision: Optional[Dict[str, Any]] = None, commission: float = 0.0) -> str:
+                    decision: Optional[Dict[str, Any]] = None, commission: float = 0.0,
+                    entry_time: Optional[dt.datetime] = None) -> str:
         """Book an entry fill as an open trade (``commission``: the fees the broker has reported for it so far - one
-        reported later is added by _top_up_fees). Raises BookingFailed when the database refuses it - the caller
-        keeps the order followed, and books it again on the next pass."""
+        reported later is added by _top_up_fees; ``entry_time``: when it filled - filled_at; None: now). Raises
+        BookingFailed when the database refuses it - the caller keeps the order followed, and books it again on the
+        next pass."""
         seen = {"decision": decision} if decision else {}
+        if entry_time is not None:
+            seen["entry_time"] = entry_time
         key = f"entry:{play.id}"
         try:
             tid = self.repo.open_trade(play, float(price), float(qty), self.venue, order_id,
@@ -1866,6 +1924,40 @@ def _play_from_row(row: dict) -> Play:
                 tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED)
 
 
+def _context_from_row(row: dict) -> Optional[Dict[str, Any]]:
+    """What an entry an earlier run sent was taken on, for its trade's record (entry_context): built from its play's row
+    in the play log as engine.approve_play built it when it sent it - the play's features then, how it was sized, and
+    who took it, by which Autopilot knows its own positions after a restart (AutoPilot._open_auto_trades). None for a
+    pair leg, which carries none: the desk's, its stop a placeholder. A row whose features can't be read says who took
+    it and no more: its shares must get their record either way."""
+    from ..research.features import play_features
+
+    if "pair-leg" in (row.get("tags") or []):
+        return None
+    at_entry = (row.get("evidence") or {}).get("at_entry") or {}
+    by = at_entry.get("by") or row.get("decided_by") or ""
+    try:
+        context = play_features(row, now=at_entry.get("at") or _decided_at(row), market=at_entry.get("market_regime"),
+                                at_entry=at_entry, by=by)
+    except Exception:  # noqa: BLE001
+        log.exception("what the entry of %s was taken on couldn't be read from the play log", row.get("id"))
+        return {"by": by}
+    context["sizing"] = at_entry.get("sizing")
+    return context
+
+
+def _decided_at(row: dict) -> Optional[dt.datetime]:
+    """When a play was decided on, from its row in the play log - its order went out a moment later."""
+    at = dt.datetime.fromisoformat(row["decided_at"]) if row.get("decided_at") else None
+    return at.replace(tzinfo=dt.timezone.utc) if at is not None and at.tzinfo is None else at
+
+
+def _went_out_at(p: _Pending) -> Optional[dt.datetime]:
+    """When an entry went out, for its trade's record: one taken over after a restart had its clock started again then
+    (for its time-out), so the play log says."""
+    return p.decided_at if p.adopted else p.submitted_at
+
+
 def _sized_at(play: Play) -> Tuple[float, float]:
     """The price an entry was sized at, and its risk per share there: the play's entry - or, for an entry the last
     look re-priced, its limit, where engine._repriced_check sized it again, leaving the play's entry as it was and
@@ -1884,6 +1976,11 @@ def _pair_leg(play: Play) -> bool:
 
 def _remaining(o: OrderResult) -> float:
     return max(0.0, float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
+
+
+def unwind_tag(symbol: str) -> str:
+    """The tag on the order closing shares of ``symbol`` held without a trade record (close_untracked)."""
+    return f"unwind:{symbol}"
 
 
 def exit_tag(trade_id: str) -> str:

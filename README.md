@@ -290,7 +290,8 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   exit manager only manages trades on the active venue, a manual **Exit** is
   refused for a position held elsewhere, and a platform or Paper/Live switch is
   refused while positions are open on the current venue — so an exit can never
-  be sent to an account that doesn't hold the shares.
+  be sent to an account that doesn't hold the shares — or while an entry order
+  still works there, which nothing would follow any more (wait for it, or cancel it).
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the
@@ -684,8 +685,13 @@ The app is built to be left running:
   positions and their resting stop and target orders are found again from the trade records and the
   order tags. An entry sent before the restart that filled while the app was off (its play still
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
-  read of them that fails is tried again), and gets its stop. A replay the restart cut short resumes
-  from its last finished job (see *The replay*).
+  read of them that fails is tried again), and gets its stop. Its record, like that of an entry still
+  working that the app takes over, says what it was taken on and who took it, from the play log: one
+  Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. An entry, and
+  what a resting stop or target filled meanwhile, are booked at the time they filled at IBKR, however
+  late the app hears of it: an entry that filled hours before the start has its time stop counted from
+  then - it may be due at once - and counts as that session's trade. A replay the restart cut short
+  resumes from its last finished job (see *The replay*).
 * **An open dashboard tab updates itself.** After the app is updated and restarted, a tab that was already
   open reconnects - and would go on running the scripts it loaded before. The server stamps the dashboard's
   files in its first message; a tab that started on another stamp reloads (or, with a dialog open, asks you to).
@@ -709,7 +715,7 @@ positions:
 |---|---|
 | **Paper** | working entry orders are cancelled, every open paper position is closed at the market, the simulator is reset to `account.paper_start_cash` (when trading on it), and the app shuts down |
 | **Live, positions open** | a dialog lists them: **Exit all & quit** closes every one and shuts down once they're out; **Cancel** keeps them open and the app running, so their exits stay managed |
-| **Live, nothing open** | the app shuts down |
+| **Live, nothing open** | the app shuts down - but asks first while an entry order is still working |
 | **IBKR (paper or live), swing positions with a stop at the broker** | the dialog also offers **Keep them open & quit**: those positions stay open, protected by their stop orders resting at IBKR, and the app picks them up again when it starts; day trades, pair legs and any position without a resting stop are closed first. Targets and trailing are not worked while the app is off |
 
 **After hours** an exit can't fill, so the app never sends one into a closed exchange - and never takes a
@@ -720,15 +726,24 @@ is refused while the market is closed; **Keep them open & quit** then keeps ever
 finish can be stopped from the banner (**Stop quitting**): the positions still open stay open and managed, and
 the app unlocks.
 
+**On IBKR a quit also waits for the entry orders it cancels.** An entry may have filled in part, or fill before
+the cancel arrives, so the app follows each one until IBKR says how it ended: shares it bought get their record and
+are closed like any other position. The banner names the stocks it waits for. When IBKR hasn't answered 90 seconds
+after the last position is out (IB Gateway is down, say), the app shuts down with a warning that names the order: it
+may still be live at the broker, so check it in TWS or IBKR Mobile and cancel it there.
+
 The Active orders tab has **Cancel working orders**: every working entry, exit and stray order is cancelled;
 the stops protecting open positions stay (close the position and its stop goes with it).
 
 While it closes out, a red banner shows what's left and the app is **locked**:
 routing, filters, strategies, scan settings, Autopilot, scanning and new entries
 are refused (the API says why) — only exits go through. Closes that haven't
-filled are re-sent every 30 s. If the app is stopped mid-quit, the quit resumes
-on the next start. Ctrl+C in live mode asks in the dashboard; press it again
-within 10 s to force-quit (positions then stay open and **unmanaged**).
+filled are re-sent every 30 s. Open positions that can't be read (the database is
+busy, say) are never taken for none: a quit is refused, or looks again a few
+seconds later. If the app is stopped mid-quit, the quit resumes
+on the next start - the entries it had cancelled are looked up at IBKR first, too.
+Ctrl+C in live mode asks in the dashboard; press it again within 10 s to
+force-quit (positions, and entry orders still working, are then left **unmanaged**).
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
@@ -1065,8 +1080,11 @@ Who decided and when are kept. The log keeps only the plays the board holds: a
 setup already acted on this session isn't offered again, so it isn't logged
 again, and a scan never overwrites a play that has been sent, filled or
 dismissed. A play dismissed before any scan logged it is logged when dismissed,
-and a play whose order has gone out can't be dismissed. Rows from before this
-change: `python scripts/repair_play_log.py` says which sent plays never filled
+and a play whose order has gone out, or is going out this moment, can't be
+dismissed. A play makes one trade: Execute refuses one that already has a trade
+record, or whose order the play log says is still out, whatever the table still
+shows. Rows from before what became of a play was saved:
+`python scripts/repair_play_log.py` says which sent plays never filled
 (`--apply` marks them CANCELED; an entry that filled while the app was off would
 match too, so check the untracked shares first).
 
@@ -1831,7 +1849,8 @@ ranking of the previous day's candles can't see them, and the report says so.
   feeling. The review measures entries on fills within 60 s; a limit entry that rested longer was
   waiting for its price, and is counted apart. Every exit counts, however slow - the app sends
   exits at market - and the ones over 60 s are counted. A stop or target resting at the broker has
-  no such time, nor an entry taken back after a restart (when it really went out isn't known);
+  no such time; an entry taken back after a restart is timed from the decision to take it, a moment
+  before it went out;
 * **lessons**, in plain sentences. **Rebuild the last session** writes it again on demand,
   the movers too: after a restart it first downloads the session's daily candles again - only
   while the market is closed, since the download shares IB Gateway with the orders. When it
@@ -1871,7 +1890,8 @@ both together within the buying power and the trading capital.
 
 **Safety** - both legs are market orders in the regular session. If the second can't be sent,
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
-half on. The legs carry no stop or target of their own, so the regular exit manager leaves them
+half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
+report comes, and closed then. The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. Live pairs need $25,000+ in a margin account.
 

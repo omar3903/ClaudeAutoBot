@@ -3,6 +3,7 @@ never left half on."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from types import SimpleNamespace
 
@@ -10,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autotradebot.brokers.base import OrderRejected
+from autotradebot.brokers.base import OrderOutcomeUnknown, OrderRejected
 from autotradebot.brokers.paper_adapter import PaperBroker
 from autotradebot.config import PairsCfg
 from autotradebot.core.enums import Side
@@ -136,6 +137,69 @@ def test_a_leg_that_cant_be_sent_unwinds_the_other(setup, repo):
     assert rec["status"] == "FAILED" and all(t["status"] == "CLOSED" for t in repo.trades_for_pair(rec["id"]))
     position = s.broker.get_account().position("PDG")
     assert position is None or abs(position.quantity) < 1e-9
+
+
+class _SlowBroker(_Broker):
+    """The simulator answering as IBKR does: a send comes back SUBMITTED, though a market order fills at once - the app
+    hears of the fill when it next asks about the order. ``fails``: what sending a stock's order raises."""
+
+    def __init__(self, prices, fails):
+        super().__init__(prices)
+        self.fails = dict(fails)
+
+    def place_order(self, req):
+        if req.is_entry and req.symbol in self.fails:
+            raise self.fails[req.symbol]
+        return dataclasses.replace(super().place_order(req), status="SUBMITTED", filled_qty=0.0, fills=[])
+
+
+@pytest.mark.parametrize("why", [OrderRejected("PXB can't be borrowed"), OrderOutcomeUnknown("no answer within 10 s")])
+def test_a_leg_the_app_hasnt_heard_filled_is_booked_and_closed_when_the_other_leg_cant_be_sent(setup, repo, why):
+    s = setup("PXA", "PXB")
+    broker = _SlowBroker(s.prices, {"PXB": why})
+    broker.connect()
+    s.executor.broker = s.broker = broker
+    out = s.enter()
+    assert not out["ok"]
+    assert _held(s, "PXA") > 0 and [w["symbol"] for w in s.executor.working_entries()][:1] == ["PXA"]   # still followed
+    for _ in range(3):                                                           # the app runs on
+        s.executor.sync_open_orders()
+        s.desk.sync(s.executor)
+        s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
+    assert abs(_held(s, "PXA")) < 1e-9
+    [rec] = [r for r in repo.pair_trades(limit=20) if r["pair"] == "PXA/PXB"]
+    [leg] = repo.trades_for_pair(rec["id"])
+    assert rec["status"] == "FAILED" and (leg["status"], leg["exit_reason"]) == ("CLOSED", "pair-unwind")
+    said = "PXB order got no answer (" if isinstance(why, OrderOutcomeUnknown) else "PXB order wasn't sent ("
+    assert said in rec["notes"] and rec["notes"].endswith("so the PXA leg is being closed again.")
+
+
+def test_a_leg_that_filled_in_part_is_booked_and_closed_when_the_legs_dont_both_fill_in_time(setup, repo, monkeypatch):
+    s = setup("PXC", "PXD")
+    broker = _SlowBroker(s.prices, {})
+    broker.connect()
+    s.executor.broker = s.broker = broker
+    ended, asked, told = set(), broker.get_order, broker.cancel_order
+    broker.cancel_order = lambda oid: (told(oid), ended.add(oid))
+
+    def part(oid):                                                               # both legs stop at 100 shares
+        res = asked(oid)
+        if res.submitted_qty <= 100:
+            return res                                                           # (the exits fill whole)
+        return dataclasses.replace(res, status="CANCELED" if oid in ended else "WORKING", filled_qty=100, fills=[])
+
+    broker.get_order = part
+    out = s.enter()
+    s.executor.sync_open_orders()
+    assert out["status"] == "ENTERING" and [w["filled"] for w in s.executor.working_entries()] == [100, 100]
+    monkeypatch.setattr(desk_module, "ENTRY_TIMEOUT_S", -1.0)                    # their time is up
+    s.desk.sync(s.executor)
+    s.executor.sync_open_orders()                                                # what filled is booked...
+    legs = repo.trades_for_pair(out["pair_trade_id"])
+    assert {t["symbol"]: t["quantity"] for t in legs} == {"PXC": 100, "PXD": 100}
+    s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)           # ...and closed: the pair is over
+    s.executor.sync_open_orders()
+    assert {t["status"] for t in repo.trades_for_pair(out["pair_trade_id"])} == {"CLOSED"}
 
 
 def test_an_error_after_a_leg_filled_leaves_no_shares_behind(setup, repo, monkeypatch):

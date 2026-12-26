@@ -25,6 +25,11 @@ the features they make (research/journal.py). The board
 carries these, and a last look that refused the entry (``last_look``, see
 engine.approve_play), on to the scans that find the setup again.
 
+A scan puts a new Play in the place of the one it finds again, so whoever decides
+on a play - an approval, which waits on the account and a live price before the
+order goes out, or a dismissal - holds it for that long (``claim``): a scan landing
+meanwhile leaves it as it is, and the board knows what became of it.
+
 Every change says why: a new setup was found, or a play left because its setup
 no longer shows on the latest candles, it expired, or a filter or strategy switch
 dropped it. The engine turns these into the dashboard's Autopilot notes.
@@ -39,8 +44,9 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Collection, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Callable, Collection, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -79,6 +85,7 @@ class PlayBoard:
     def __init__(self) -> None:
         self._plays: Dict[str, Play] = {}
         self._settled: Set[SetupKey] = set()      # setups acted on or dismissed this session
+        self._claimed: Set[SetupKey] = set()      # setups being decided on this moment (claim)
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
@@ -95,6 +102,28 @@ class PlayBoard:
         """``p`` itself is on the board - a scan's play replace() took, not one it left out."""
         with self._lock:
             return self._plays.get(p.id) is p
+
+    @contextmanager
+    def claim(self, play_id: str) -> Iterator[Optional[Play]]:
+        """Hold the play under ``play_id`` while the caller decides on it - sends it, dismisses it - and yield it. Until
+        then a scan that finds its setup again puts no new play in its place, and one that doesn't leaves it on the
+        board: the status the caller sets is the board's. Let go, a play no longer on offer settles its setup for the
+        session, whatever took it off the board meanwhile. Yields None when it isn't on the board, or when another
+        caller is deciding on it this moment (get() still has it then)."""
+        with self._lock:
+            p = self._plays.get(play_id)
+            if p is not None and setup_key(p) in self._claimed:
+                p = None
+            if p is not None:
+                self._claimed.add(setup_key(p))
+        try:
+            yield p
+        finally:
+            if p is not None:
+                with self._lock:
+                    self._claimed.discard(setup_key(p))
+                    if p.status is not PlayStatus.PROPOSED:
+                        self._settled.add(setup_key(p))
 
     def ranked(self) -> List[Play]:
         return sorted(self._plays.values(), key=lambda p: p.score, reverse=True)
@@ -121,12 +150,14 @@ class PlayBoard:
                 pid: p for pid, p in before.items()
                 if (p.symbol not in scanned or (keep is not None and keep(p)))
                 and (p.expires_at is None or p.expires_at > now)}
+            # one being decided on stays as it is, found again or not
+            kept.update({p.id: p for key, p in previous.items() if key in self._claimed})
             changes: List[BoardChange] = []
             for p in plays:
                 key, old = setup_key(p), previous.get(setup_key(p))
-                if key in self._settled:
+                if key in self._settled or key in self._claimed:
                     if old is not None:
-                        kept[old.id] = old                # still shown as executed / dismissed
+                        kept[old.id] = old                # still shown as executed / dismissed / being decided on
                     continue
                 if old is not None:
                     p.id, p.created_at = old.id, old.created_at

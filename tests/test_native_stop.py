@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_order_follow_up import VENUE, _AuditedRepo, _Broker, _executor, _refuses_once, _Repo, _trade
-from autotradebot.brokers.base import BrokerError
+from autotradebot.brokers.base import BrokerError, OrderOutcomeUnknown, OrderRejected
 from autotradebot.core.enums import OrderType, PlayStatus, Side, TimeInForce
 from autotradebot.core.models import Fill, OrderResult
 
@@ -1320,6 +1320,83 @@ def test_an_entry_an_earlier_run_sent_that_filled_while_the_app_was_off_is_booke
     assert until - since == dt.timedelta(hours=ex.ENTRY_LOOKBACK_H)
 
 
+def _day_trade_sent(repo, symbol):
+    """A day trade's play in the play log, sent by an earlier run. Its setup holds 90 minutes at most."""
+    from autotradebot.core.enums import StrategyKind, Timeframe
+    from autotradebot.core.models import Play
+
+    play = Play(symbol=symbol, side=Side.LONG, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                timeframe=Timeframe.INTRADAY, entry=100.0, stop=98.0, targets=[104.0, 108.0])
+    play.expected_hold_typical, play.expected_hold_max = 30.0, 90.0
+    repo.record_play(play)
+    repo.set_play_status(play.id, "SUBMITTED", "autopilot")
+    return play
+
+
+def _stamped(at):
+    """``at`` as a record keeps it: naive UTC."""
+    return at.replace(tzinfo=None).isoformat()
+
+
+def test_an_entry_that_filled_while_the_app_was_off_is_booked_at_its_own_time_and_its_time_stop_counts_from_it(repo):
+    from autotradebot.execution.exit_manager import ExitManager
+    from autotradebot.util import clock
+
+    play, day = _day_trade_sent(repo, "T07"), clock.prev_trading_day(clock.session_date())
+    first, last = (dt.datetime.combine(day, dt.time(10, minute), tzinfo=clock.NY).astimezone(dt.timezone.utc)
+                   for minute in (0, 1))
+    broker = _StopBroker({"T07": 10})
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="11", symbol="T07", side=Side.LONG, quantity=6, price=100.0, tag=play.id, ts=first),
+        Fill(order_id="11", symbol="T07", side=Side.LONG, quantity=4, price=100.0, tag=play.id, ts=last)]
+    ex = _executor(broker, repo)
+    ex.sync_open_orders()
+    [t] = [t for t in repo.open_trades() if t["symbol"] == "T07"]
+    try:
+        assert (t["entry_time"], t["session_date"]) == (_stamped(last), day.isoformat())
+        assert [f["ts"] for f in repo.trade_record(t["id"])["fills"]] == [_stamped(last)]
+        assert t["time_status"] == "overdue"                                # its 90 minutes are long over
+        em = ExitManager(repo, ex, lambda s: None, SimpleNamespace(enabled=True, intraday_time_stop=True))
+        assert em._time_exit(t) == "time-stop"
+    finally:
+        repo.delete_trade(t["id"])
+
+
+def test_a_target_and_a_stop_that_filled_while_the_app_was_off_are_booked_at_their_own_times(repo):
+    play, now = _day_trade_sent(repo, "T08"), dt.datetime.now(dt.timezone.utc)
+    tid = repo.open_trade(play, 100.0, 100, VENUE, "11", entry_time=now - dt.timedelta(hours=5))
+    part, rest = now - dt.timedelta(hours=4), now - dt.timedelta(hours=3)
+    working = [OrderResult(order_id=oid, status="SUBMITTED", symbol="T08", submitted_qty=qty, side=Side.SHORT,
+                           tag=f"{tag}:{tid}", order_type=kind, stop_price=98.0, limit_price=104.0)
+               for oid, tag, kind, qty in (("76", "tgt", "LIMIT", 40), ("77", "stop", "STOP", 100))]
+    broker = _StopBroker({}, working=working)
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="76", symbol="T08", side=Side.SHORT, quantity=40, price=104.0, tag=f"tgt:{tid}", ts=part),
+        Fill(order_id="77", symbol="T08", side=Side.SHORT, quantity=60, price=97.8, tag=f"stop:{tid}", ts=rest)]
+    try:
+        _executor(broker, repo).sync_open_orders()
+        record = repo.trade_record(tid)
+        assert [(f["quantity"], f["ts"]) for f in record["fills"] if f["leg"] == "EXIT"] == [
+            (40, _stamped(part)), (60, _stamped(rest))]
+        assert (record["trade"]["status"], record["trade"]["exit_time"]) == ("CLOSED", _stamped(rest))
+    finally:
+        repo.delete_trade(tid)
+
+
+def test_a_stop_booked_from_its_executions_or_the_brokers_report_carries_the_time_it_filled():
+    at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=25)
+    fill = Fill(order_id="1", symbol="AAA", side=Side.SHORT, quantity=10, price=97.95, tag="stop:t1", ts=at)
+    for report in (OrderResult(order_id="1", status="UNKNOWN", symbol="?", submitted_qty=0),
+                   OrderResult(order_id="1", status="FILLED", symbol="AAA", submitted_qty=10, filled_qty=10,
+                               avg_fill_price=97.95, fills=[fill])):
+        broker, repo, ex, _ = _setup()
+        ex.sync_open_orders()                                                  # the stop rests: order 1
+        broker.reports["1"], broker.get_fills = report, lambda symbol=None: [fill]
+        for _ in range(ex.LOST_AFTER_POLLS):
+            ex.sync_open_orders()
+        assert repo.filled == [("t1", "EXIT", at)], report.status
+
+
 def test_an_executions_read_that_fails_at_the_start_is_tried_again_and_the_entry_still_booked():
     broker = _StopBroker({"AAA": 10})
     repo, asked = _Repo([]), []
@@ -1479,6 +1556,62 @@ def test_closing_an_unbooked_entrys_shares_without_a_record_settles_it_so_no_rec
     assert repo.open_trades() == [] and broker.stops() == [] and len(broker.orders) == 2
 
 
+def _answer_closes_with(broker, error):
+    """The broker answers every order closing shares without a record with ``error``. Returns the ones it was sent."""
+    sent, place = [], broker.place_order
+
+    def place_order(req):
+        if req.client_tag.startswith("unwind:"):
+            sent.append(req)
+            raise error
+        return place(req)
+
+    broker.place_order = place_order
+    return sent
+
+
+def test_a_refused_close_of_shares_without_a_record_says_why_and_their_entry_is_still_booked():
+    from test_order_follow_up import _unbooked_entry
+
+    broker, repo = _StopBroker({"AAA": 10}), _AuditedRepo([])
+    ex, play, allow = _unbooked_entry(broker, repo)
+    sent = _answer_closes_with(broker, OrderRejected("AAA can't be sold right now"))
+    assert ex.close_untracked("AAA", "LONG", 10) == {"ok": False, "reason": "AAA can't be sold right now"}
+    row = repo.rows("PLACE")[-1]
+    assert (row["ok"], row["request"]["tag"], row["message"]) == (False, "unwind:AAA", "AAA can't be sold right now")
+    assert not ex.flatten_untracked("AAA", "LONG", 10) and len(sent) == 2      # refused, so it may be tried again
+    # nothing was sold, so the entry stays followed: with the database back its shares get their record and their stop
+    assert [w["unbooked"] for w in ex.working_entries()] == [True] and play.status is not PlayStatus.ERROR
+    allow()
+    ex.sync_open_orders()
+    [t] = repo.open_trades()
+    assert (t["symbol"], t["quantity"], play.status) == ("AAA", 10, PlayStatus.FILLED)
+    assert [s.quantity for s in broker.stops()] == [10]
+
+
+@pytest.mark.parametrize("error, why", [(OrderOutcomeUnknown("no answer within 10 s"), "no answer within 10 s"),
+                                        (TimeoutError(), "no answer from the broker in time")])
+def test_an_unanswered_close_of_shares_without_a_record_may_have_sold_them_so_their_entry_is_let_go(error, why):
+    from test_order_follow_up import _unbooked_entry
+
+    broker, repo = _StopBroker({"AAA": 10}), _AuditedRepo([])
+    ex, play, allow = _unbooked_entry(broker, repo)
+    sent = _answer_closes_with(broker, error)
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out == {"ok": False, "sent_unknown": True,
+                   "reason": f"{why}. Check the AAA position before closing it again."}
+    row = repo.rows("PLACE")[-1]
+    assert (row["ok"], row["message"], row["response"]["outcome"]) == (False, why, "unknown")
+    # it may have reached the broker: a record opened now would get a stop and an exit that sell those shares again
+    assert ex.working_entries() == [] and ex._unbooked == {} and play.status is PlayStatus.ERROR
+    allow()
+    ex.sync_open_orders()
+    assert repo.open_trades() == [] and broker.stops() == [] and len(sent) == 1    # nor is it sent again by itself
+    broker.positions["AAA"] = 0                                                # it had gone through
+    out = ex.close_untracked("AAA", "LONG", 10)                                # an Exit on a list not refreshed yet
+    assert not out["ok"] and "nothing sent" in out["reason"] and len(sent) == 1
+
+
 def test_shares_booked_since_they_were_listed_without_a_record_are_not_closed_again_by_that_exit():
     from test_order_follow_up import _unbooked_entry
 
@@ -1494,6 +1627,29 @@ def test_shares_booked_since_they_were_listed_without_a_record_are_not_closed_ag
     out = ex.close_untracked("AAA", "LONG", 15)
     assert out["ok"] and out["qty"] == 5 and broker.orders[-1].quantity == 5   # only those
     assert repo.get_trade(t["id"])["status"] == "OPEN"
+
+
+def test_shares_without_a_record_already_being_closed_are_not_closed_a_second_time():
+    def closing(qty, tag):
+        return OrderResult(order_id="c1", status="SUBMITTED", symbol="AAA", submitted_qty=qty, side=Side.SHORT, tag=tag,
+                           raw={"mine": True})
+
+    # ten without a record, their close waiting for the open: another Exit would leave the account ten short
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(10, "unwind:AAA")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert not out["ok"] and "already working" in out["reason"] and broker.orders == []
+    broker.working[:] = [closing(4, "unwind:AAA")]                             # four of them on their way: the other six
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and (out["qty"], broker.orders[-1].quantity) == (6, 6)
+
+    # one placed by hand may be selling any of the shares held: never more than are left beside it
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(15, "")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and broker.orders[-1].quantity == 5
+    # the record's own exit sells the record's shares, not these
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(10, "exit:t1")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and broker.orders[-1].quantity == 10
 
 
 def test_a_closing_order_working_at_the_broker_is_no_cover_for_a_stop_nor_room_for_an_exit():

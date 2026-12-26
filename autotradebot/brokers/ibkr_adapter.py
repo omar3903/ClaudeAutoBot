@@ -81,6 +81,8 @@ _MODIFY_REFUSED_WARNINGS = frozenset({105, 110, 321, 329, 434})
 # what ib_async takes for a warning on an order (with 2100-2199): the order works on, so it is none of the order's
 # errors the audit keeps (_note_order_error) - unless it refuses a modify
 _IB_WARNINGS = frozenset({105, 110, 165, 321, 329, 399, 404, 434, 492, 10167})
+# an execution whose report came this long after it was made is timed by IBKR's clock, not by when it came (_made_at)
+_LATE_REPORT = dt.timedelta(minutes=1)
 # the states ib_async counts as an order's end - it sends no change for an order in one
 _IB_DONE = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 
@@ -1199,7 +1201,9 @@ class IbkrBroker(BrokerAdapter):
         They book a record whose position was closed in TWS, or by an exit that filled while the
         app was down. [] only when IBKR answered with none: a read that fails (not connected, an
         error, no answer in time) raises BrokerError - "not known" is never "none", which would
-        let a record whose position is gone be deleted rather than booked."""
+        let a record whose position is gone be deleted rather than booked. The fee is the one on the
+        copy ib_async made when it first heard of the execution: IBKR's report comes a moment later
+        and goes on that one alone, so the answers to later requests carry none."""
         if not self.is_connected:
             raise BrokerError("IBKR is not connected - its executions can't be read")
         from ib_async import ExecutionFilter
@@ -1207,10 +1211,11 @@ class IbkrBroker(BrokerAdapter):
         wanted = ExecutionFilter(symbol=symbol or "", acctCode=self.account_id or "")
 
         async def run(ib):
-            return await ib.reqExecutionsAsync(wanted)
+            answer = await ib.reqExecutionsAsync(wanted) or []
+            return answer, {f.execution.execId: _commission(f.commissionReport) for f in ib.fills()}
 
         try:
-            reported = self._session.run_coro(run, timeout=timeout) or []
+            reported, fees = self._session.run_coro(run, timeout=timeout)
         except Exception as e:  # noqa: BLE001
             log.debug("executions for %s unavailable: %s", symbol or "the account", e)
             raise BrokerError(f"IBKR's executions for {symbol or 'the account'} couldn't be read: {e}") from e
@@ -1231,7 +1236,8 @@ class IbkrBroker(BrokerAdapter):
                             symbol=contract.symbol,
                             side=Side.LONG if str(getattr(execution, "side", "")).upper().startswith("B") else Side.SHORT,
                             quantity=shares, price=float(execution.price), ts=when,
-                            commission=_commission(getattr(item, "commissionReport", None)),
+                            commission=(_commission(getattr(item, "commissionReport", None))
+                                        or fees.get(getattr(execution, "execId", ""), 0.0)),
                             tag=str(getattr(execution, "orderRef", "") or "")))
         return sorted(out, key=lambda f: f.ts)
 
@@ -1618,7 +1624,7 @@ class IbkrBroker(BrokerAdapter):
         kind = getattr(o, "orderType", "") or ""
         side = Side.LONG if o.action == "BUY" else Side.SHORT
         fills = [Fill(order_id=oid, symbol=t.contract.symbol, side=side,
-                      quantity=float(f.execution.shares), price=float(f.execution.price),
+                      quantity=float(f.execution.shares), price=float(f.execution.price), ts=_made_at(f),
                       commission=_commission(getattr(f, "commissionReport", None)))
                  for f in (t.fills or [])]
         filled, avg = float(os_.filled or 0.0), float(os_.avgFillPrice or 0.0)
@@ -1652,6 +1658,24 @@ def _num(v: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return x if math.isfinite(x) else 0.0
+
+
+def _made_at(fill: Any) -> dt.datetime:
+    """When an execution was made, in UTC: the moment its report came in, by this computer's clock (ib_async's own time
+    on the fill) - the clock its order was sent by, so the seconds it took to fill are right. IBKR's time on it, in
+    whole seconds, when the report came _LATE_REPORT or more after it - one the Gateway passed on once its link to IBKR
+    was back, say. Now, for one that says neither."""
+    came, made = _utc(getattr(fill, "time", None)), _utc(getattr(getattr(fill, "execution", None), "time", None))
+    if came is None or (made is not None and came - made >= _LATE_REPORT):
+        came = made
+    return came or dt.datetime.now(dt.timezone.utc)
+
+
+def _utc(at: Any) -> Optional[dt.datetime]:
+    """A time IBKR gave, aware of its zone (one that names none is UTC); None for anything else."""
+    if not isinstance(at, dt.datetime):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
 
 
 def _commission(report: Any) -> float:

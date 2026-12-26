@@ -388,12 +388,13 @@ function handle(topic, p) {
       if (topic === "quit.started") { closeModal(); loadOpen(); }
       break;
     case "quit.done":
-      showShutdown(p.note);
+      showShutdown(p.note, p.warn);
       break;
     case "quit.cancelled":
       S.state.quit = null;
       renderLock();
-      toast(`Quit cancelled - ${p.left} position${p.left === 1 ? "" : "s"} stay open and managed`, "warn");
+      toast(p.left == null ? "Quit cancelled - every position still open stays open and managed"
+        : `Quit cancelled - ${p.left} position${p.left === 1 ? "" : "s"} stay open and managed`, "warn");
       refreshState();
       break;
 

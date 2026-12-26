@@ -145,6 +145,16 @@ def fees_of(fills: List[Any]) -> float:
     return sum(float(getattr(f, "commission", 0.0) or 0.0) for f in fills)
 
 
+def filled_at(fills: Optional[List[Any]], shares: float = 0.0) -> Optional[dt.datetime]:
+    """When the last of the executions in ``fills`` was made, in UTC: what a trade is entered or closed at, however
+    late the app hears of it. None for none - or when they add up to fewer than ``shares``, the count the broker
+    gives: the last of them isn't among them, so the fill is as good as now."""
+    fills = [f for f in fills or [] if isinstance(getattr(f, "ts", None), dt.datetime)]
+    if not fills or (shares and sum(float(f.quantity) for f in fills) < float(shares) - 1e-9):
+        return None
+    return max(f.ts if f.ts.tzinfo else f.ts.replace(tzinfo=dt.timezone.utc) for f in fills)
+
+
 def order_fees(res: Any) -> float:
     """The fees on what an order filled: the broker's figure for the order, else its fills' own."""
     return float(getattr(res, "commission", 0.0) or 0.0) or fees_of(getattr(res, "fills", None) or [])
@@ -378,7 +388,7 @@ class ProtectiveStops:
                     "show %s shares @ %.4f - booked", "STOP" if book is self._stops else "TARGET", o.symbol,
                     o.order_id, qty, price)
         fill(o, OrderResult(order_id=o.order_id, status="FILLED", symbol=o.symbol, submitted_qty=o.qty,
-                            filled_qty=qty, avg_fill_price=price, commission=fees_of(mine)))
+                            filled_qty=qty, avg_fill_price=price, commission=fees_of(mine), fills=mine))
         return True
 
     def _executions(self, symbol: Optional[str], timeout: Optional[float] = None) -> Optional[List[Any]]:
@@ -1068,10 +1078,10 @@ class ProtectiveStops:
     #  Booking what the broker filled                                    #
     # ------------------------------------------------------------------ #
     def _book_resting(self, book: Dict[str, _Stop], o: _Stop, *booking: Any, **paid: Any) -> None:
-        """Book what a resting order that is done filled (_book_exit with ``booking``, and ``paid``: its fees and order
-        id). A booking the database refuses puts the order back in its book, marked ``unbooked``, before BookingFailed
-        goes on: the next pass reads it again and books its fill then, and until it has, the trade is left as it is
-        (fill_unbooked)."""
+        """Book what a resting order that is done filled (_book_exit with ``booking``, and ``paid``: its fees, its order
+        id and when it filled). A booking the database refuses puts the order back in its book, marked ``unbooked``,
+        before BookingFailed goes on: the next pass reads it again and books its fill then, and until it has, the trade
+        is left as it is (fill_unbooked)."""
         try:
             self._book_exit(*booking, **paid)
         except BookingFailed:
@@ -1102,7 +1112,7 @@ class ProtectiveStops:
         log.warning("STOP AT BROKER FILLED  %s x%s @ %.4f (%s)", st.symbol, filled, price, reason)
         self._book_resting(self._stops, st, st.symbol, st.trade_id, price, filled, reason, partial,
                            {} if partial else None, st.price, commission=order_fees(res),
-                           order_id=res.order_id or st.order_id)
+                           order_id=res.order_id or st.order_id, exit_time=filled_at(res.fills, filled))
         if not partial:
             target = self._targets.pop(st.trade_id, None)       # the broker cancels it with the stop; make sure
             if target is not None:
@@ -1121,7 +1131,8 @@ class ProtectiveStops:
         partial = filled < abs(float(t["quantity"])) - 1e-9
         log.warning("TARGET AT BROKER FILLED  %s x%s @ %.4f (%s)", tg.symbol, filled, price,
                     "part of the position" if partial else "the whole position")
-        paid = {"commission": order_fees(res), "order_id": res.order_id or tg.order_id}
+        paid = {"commission": order_fees(res), "order_id": res.order_id or tg.order_id,
+                "exit_time": filled_at(res.fills, filled)}
         if partial:
             plan = scale_out_plan(t, getattr(self, "exit_cfg", None))
             self._book_resting(self._targets, tg, tg.symbol, tg.trade_id, price, filled, "target-1", True,
@@ -1172,7 +1183,7 @@ class ProtectiveStops:
             else:
                 price = float(o.avg_fill_price or 0.0) or float(o.stop_price or o.limit_price or 0.0)
                 fee = order_fees(o)
-            found.append((o, tag, qty, price, fee))
+            found.append((o, tag, qty, price, fee, filled_at(mine, qty)))
         if not found:
             return False
         held = self._held_quantity(symbol)
@@ -1182,7 +1193,7 @@ class ProtectiveStops:
                        if x["symbol"] == symbol and x["side"] == t["side"]
                        and (x.get("broker") or "paper") == self.venue)
         over = recorded - max(0.0, held if long else -held)       # shares on record that the account no longer holds
-        for o, tag, qty, price, fee in found:
+        for o, tag, qty, price, fee, when in found:
             fresh = self.repo.get_trade(tid)
             if not fresh or fresh.get("status") == "CLOSED":
                 break
@@ -1201,6 +1212,6 @@ class ProtectiveStops:
                         "STOP" if tag == stop_tag(tid) else "TARGET", symbol, take, price, reason)
             # the order's fees on the shares booked from it
             self._book_exit(symbol, tid, price, take, reason, partial, after if partial else None, decision,
-                            commission=fee * take / qty, order_id=o.order_id)
+                            commission=fee * take / qty, order_id=o.order_id, exit_time=when)
             over -= take
         return True

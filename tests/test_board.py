@@ -47,6 +47,41 @@ def test_a_setup_acted_on_isnt_offered_again_this_session():
     assert not board.plays                                 # ...and still not offered again
 
 
+def test_a_play_being_decided_on_keeps_its_place_whatever_a_scan_finds_meanwhile():
+    """An approval holds the play it is sending: a scan landing meanwhile puts no new play in its place, nor drops it,
+    and what became of it settles the setup - also when a filter took it off the board in between."""
+    board = PlayBoard()
+    first = _play()
+    board.replace([first], scanned={"AAA"})
+    with board.claim(first.id) as p:
+        assert p is first
+        board.replace([_play(entry=100.4)], scanned={"AAA"})                # found again...
+        assert board.get(first.id) is first
+        assert board.replace([], scanned={"AAA"}) == []                     # ...then not, then by a full scan
+        board.replace([_play()])
+        assert list(board.plays.values()) == [first]
+        with board.claim(first.id) as beside:                               # one caller at a time
+            assert beside is None and board.get(first.id) is first
+        board.drop(lambda p: False, "its strategy was switched off")
+        first.status = PlayStatus.SUBMITTED
+        board.replace([_play()], scanned={"AAA"})
+        assert not board.plays
+    board.replace([_play()], scanned={"AAA"})
+    assert not board.plays                                                  # sent: not offered again this session
+
+
+def test_a_play_let_go_undecided_is_the_scans_again():
+    board = PlayBoard()
+    first, again = _play(), _play(entry=100.4)
+    board.replace([first], scanned={"AAA"})
+    with board.claim(first.id):                                             # looked at, and refused by the last look
+        pass
+    board.replace([again], scanned={"AAA"})
+    assert board.get(first.id) is again and again.confirmations == 2
+    with board.claim("play_gone") as p:
+        assert p is None
+
+
 def test_opposite_setups_on_one_stock_are_both_flagged_until_one_goes():
     board = PlayBoard()
     board.replace([_play(), _play(side=Side.SHORT, strategy="gap_and_go")], scanned={"AAA"})

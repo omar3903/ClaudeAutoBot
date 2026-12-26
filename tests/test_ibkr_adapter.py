@@ -128,6 +128,9 @@ class FakeIB:
     def isConnected(self):
         return self._connected
 
+    def fills(self):
+        return []                                  # the executions of this connection, as ib_async keeps them
+
     async def connectAsync(self, host, port, clientId, timeout, readonly):
         self._connected = True
         self.client._reqIdSeq = 100                    # like ib_async's, request ids start again with the connection
@@ -868,6 +871,26 @@ def test_each_fill_carries_the_tag_of_the_order_it_filled(broker):
         assert broker.get_fills("AAPL")[0].commission == 0.0
 
 
+def test_a_fee_reported_late_is_read_from_the_copy_of_the_execution_ib_async_puts_it_on(broker):
+    """ib_async answers every request for the executions with copies that have no fee, and puts IBKR's commission
+    report, when it comes, on the one it made when it first heard of the execution."""
+    from ib_async import CommissionReport, Contract, Execution, Fill as IbFill
+
+    def copy(exec_id, fee=0.0):
+        when = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.timezone.utc)
+        return IbFill(Contract(symbol="AAPL"),
+                      Execution(execId=exec_id, orderId=7, side="BOT", shares=10.0, price=12.5, time=when),
+                      CommissionReport(execId=exec_id, commission=fee), when)
+
+    async def executions(wanted):
+        return [copy("x.1"), copy("x.2"), copy("x.3", fee=0.5)]
+
+    ib = broker._session.ib
+    ib.reqExecutionsAsync = executions
+    ib.fills = lambda: [copy("x.1", fee=1.25), copy("x.2")]                    # the second one's hasn't come yet
+    assert [f.commission for f in broker.get_fills("AAPL")] == [1.25, 0.0, 0.5]
+
+
 def test_executions_that_cant_be_read_raise_rather_than_read_as_none(broker):
     async def timed_out(wanted):
         raise asyncio.TimeoutError("no answer from IB Gateway")
@@ -1081,6 +1104,24 @@ def test_an_orders_fills_carry_the_commission_ibkr_reported_and_the_order_their_
     assert broker.get_order(res.order_id).commission == pytest.approx(1.0)
     del first.commissionReport, second.commissionReport                        # none yet: no fee, not an error
     assert broker.get_order(res.order_id).commission == 0.0
+
+
+def test_an_orders_fills_carry_the_time_they_were_made(broker):
+    orders = IbOrders(broker._session.ib)
+    res = _resting_stop(broker)
+    made = dt.datetime(2026, 9, 3, 15, 0, 7, tzinfo=dt.timezone.utc)
+    for _ in range(3):
+        orders.fill(1, 2.0, 98.4)
+    heard_live, heard_late, asked_for = orders.book[1].fills
+    for f in (heard_live, heard_late, asked_for):
+        f.execution.time = made                                                # IBKR's own, in whole seconds
+    heard_live.time = made + dt.timedelta(seconds=0.4)                         # ib_async's: when the report came in
+    heard_late.time = made + dt.timedelta(hours=2)                             # the Gateway was cut off meanwhile
+    asked_for.time = made
+    orders.fill(1, 4.0, 98.4)                                                  # one that says neither: read just now
+    got = [f.ts for f in broker.get_order(res.order_id).fills]
+    assert got[:3] == [heard_live.time, made, made]
+    assert (dt.datetime.now(dt.timezone.utc) - got[3]).total_seconds() < 60
 
 
 def test_a_refusal_naming_no_state_is_no_cancel_but_ibkrs_202_is(broker):

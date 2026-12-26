@@ -30,6 +30,30 @@ def test_expected_exit_times_recorded(repo):
     assert t["held_label"]
 
 
+def test_a_trade_booked_late_carries_the_times_of_its_fills(repo):
+    """Entered on one session and heard of on a later one: its session, its clock and its exit's are the fills'."""
+    import datetime as dt
+
+    entered = dt.datetime(2026, 3, 3, 15, 0, tzinfo=dt.timezone.utc)            # 10:00 in New York
+    p = _play(symbol="T21")
+    repo.record_play(p)
+    tid = repo.open_trade(p, 100.0, 10, "ibkr-paper", submitted_at=entered - dt.timedelta(seconds=4),
+                          entry_time=entered)
+    t = repo.get_trade(tid)
+    assert (t["entry_time"], t["session_date"]) == ("2026-03-03T15:00:00", "2026-03-03")
+    assert (t["expected_exit_at"], t["overwatch_at"]) == ("2026-03-03T16:00:00", "2026-03-03T17:00:00")
+    assert t["entry_latency_s"] == 4.0 and t["time_status"] == "overdue"
+    assert [x["id"] for x in repo.trades_opened_between(dt.date(2026, 3, 3), dt.date(2026, 3, 3))] == [tid]
+
+    out = repo.reduce_trade(tid, 4, 104.0, exit_time=entered + dt.timedelta(minutes=20))
+    assert out["is_day_trade"] is True                      # sold on the session it was entered, booked on another
+    out = repo.reduce_trade(tid, 6, 105.0, exit_reason="target", exit_time=entered + dt.timedelta(minutes=30))
+    assert (out["status"], out["exit_time"]) == ("CLOSED", "2026-03-03T15:30:00")
+    assert [f["ts"] for f in repo.trade_record(tid)["fills"]] == [
+        "2026-03-03T15:00:00", "2026-03-03T15:20:00", "2026-03-03T15:30:00"]
+    repo.delete_trade(tid)
+
+
 def test_trade_lifecycle_and_pnl(repo):
     before = repo.pnl_summary()                      # other tests share this database: count what this one adds
     p = _play()
