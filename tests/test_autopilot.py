@@ -425,7 +425,7 @@ def test_live_mode_paper_only_gate():
     assert eng2.approved_ids() == [p.id]
 
 
-def test_a_live_venue_needs_allow_live_whatever_the_mode_says():
+def test_a_live_venue_needs_allow_live_whatever_the_mode_says(session_open):
     # the gate follows where orders actually go: the live account is held to allow_live even if the mode says paper
     eng = FakeEngine()
     eng._venue = "ibkr-live"
@@ -765,7 +765,7 @@ def test_the_daily_loss_limit_stops_new_entries_for_the_session():
     assert len(_run(ap3, mkplay(sym="CCC"))) == 1
 
 
-def test_the_daily_loss_counts_only_the_venue_autopilot_trades_on():
+def test_the_daily_loss_counts_only_the_venue_autopilot_trades_on(session_open):
     eng = FakeEngine(equity=10_000.0)
     eng._venue = "ibkr-paper"
     eng.repo._closed = [_closed("AAA", -500.0, broker="paper"), _closed("BBB", -50.0, broker="ibkr-paper")]
@@ -1179,7 +1179,7 @@ def test_without_both_kinds_switched_on_nothing_is_divided():
     assert len(eng.approved) == 6
 
 
-def test_after_a_restart_autopilot_still_knows_the_positions_it_opened():
+def test_after_a_restart_autopilot_still_knows_the_positions_it_opened(session_open):
     eng, ap = _split_pilot(70.0)
     eng._venue = "ibkr-paper"
     mine = {"strategy": "s", "timeframe": "SWING", "entry_price": 100.0, "initial_stop_price": 95.0, "quantity": 10,
@@ -2232,7 +2232,7 @@ class _NotedRepo(FakeRepo):
         self.writes.append(sorted(notes))
         settled = [pid for pid in notes if pid not in self.unlogged]
         for pid in settled:
-            if self.notes.get(pid, {}).get("gate") in (None, "unconfirmed"):
+            if self.notes.get(pid, {}).get("gate") in (None, "unconfirmed", "session"):
                 self.notes[pid] = notes[pid]
         return settled
 
@@ -2322,6 +2322,51 @@ def test_a_day_play_still_waiting_to_be_confirmed_is_noted_for_the_check_that_th
         p.confirmations = 1                                # its count starts again: the verdict it met first stands
         _run(ap, p)
         assert eng.repo.notes[p.id]["gate"] == gate and len(eng.repo.writes) == 2
+
+
+def test_on_ibkr_autopilot_enters_nothing_outside_the_regular_session(monkeypatch):
+    session = {"now": clock.Session.PRE}
+    monkeypatch.setattr(clock, "current_session", lambda ts=None: session["now"])
+    for outside in (clock.Session.PRE, clock.Session.POST, clock.Session.CLOSED):
+        for venue in ("ibkr-paper", "ibkr-live"):
+            session["now"] = outside
+            eng, ap = _noting(trade_types=["INTRADAY", "SWING"], allow_live=True)
+            eng._venue = venue
+            swing, day, weak = mkplay(sym="GDA", tf=Timeframe.SWING), mkplay(sym="GDB"), mkplay(sym="WKA", conf=0.4)
+            assert _run(ap, swing, day, weak) == [] and eng.assess_calls == []
+            assert {p.symbol: eng.repo.notes[p.id]["gate"] for p in (swing, day, weak)} == {
+                "GDA": "session", "GDB": "session", "WKA": "confidence"}        # its own checks come first
+            assert "no stop can act there" in ap.verdict(swing)
+            tag = ap.decorate_play({"id": swing.id, "timeframe": "SWING"}, swing)["autopilot"]
+            assert tag["eligible"] and "outside the regular session" in tag["waiting"] and not tag["acted"]
+            h = _headline(ap)
+            assert h["state"] == "closed" and "swing trades wait for the open" in h["text"]
+            session["now"] = clock.Session.REGULAR                              # the open: neither was dropped
+            assert [a["symbol"] for a in _run(ap, swing, day)] == ["GDA", "GDB"]
+
+
+def test_on_the_simulator_a_swing_trade_is_still_entered_outside_the_regular_session(monkeypatch):
+    monkeypatch.setattr(clock, "current_session", lambda ts=None: clock.Session.PRE)
+    for venue in ("paper", None):
+        eng = FakeEngine()
+        eng._venue = venue
+        ap = AutoPilot(eng, _cfg(trade_types=["SWING"]), bus=SILENT)
+        assert _headline(ap)["state"] == "taking"
+        assert [a["symbol"] for a in _run(ap, mkplay(sym="GDA", tf=Timeframe.SWING))] == ["GDA"]
+
+
+def test_a_play_that_waited_for_the_session_is_noted_for_the_check_that_then_turns_it_away(monkeypatch):
+    session = {"now": clock.Session.PRE}
+    monkeypatch.setattr(clock, "current_session", lambda ts=None: session["now"])
+    eng, ap = _noting(trade_types=["SWING"], max_auto_positions=0)
+    eng._venue = "ibkr-paper"
+    p = mkplay(sym="GDA", tf=Timeframe.SWING)
+    _run(ap, p)
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "session" and len(eng.repo.writes) == 1
+    session["now"] = clock.Session.REGULAR
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "positions_full"
 
 
 def test_a_day_play_that_never_confirms_stays_noted_as_unconfirmed():

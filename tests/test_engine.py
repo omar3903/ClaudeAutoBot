@@ -931,6 +931,26 @@ def test_the_practice_position_share_is_held_to_its_range():
     assert RiskCfg(practice_position_pct=400).practice_position_pct == 100.0
 
 
+def test_before_the_open_on_ibkr_a_swing_play_can_be_clicked_and_autopilot_waits(engine, port, monkeypatch):
+    session = {"now": clock.Session.PRE}
+    monkeypatch.setattr(clock, "current_session", lambda ts=None: session["now"])
+    _on_ibkr(engine)
+    _connect(engine, port)
+    engine.set_filters(timeframes=["INTRADAY", "SWING"])
+    engine.autopilot.configure(enabled=True, trade_types=["SWING"], require_proven=False)
+    p = _play("T05")
+    p.extended_hours_ok, p.confidence = True, 0.9                               # what every swing setup gets
+    engine.board.replace([p], None)
+    pre = engine.assess_play(p.id)
+    assert pre["can_execute"] and "No stop can act before 09:30" in pre["order_preview"]["note"]
+    sent = []
+    monkeypatch.setattr(engine, "approve_play", lambda pid, operator="operator": sent.append(pid) or {"ok": True})
+    assert engine.autopilot.consider(engine.board.plays) == [] and sent == []
+    session["now"] = clock.Session.REGULAR
+    assert engine.assess_play(p.id)["order_preview"]["note"] == ""
+    assert [a["symbol"] for a in engine.autopilot.consider(engine.board.plays)] == ["T05"] and sent == [p.id]
+
+
 def test_the_max_position_note_names_the_caps_that_still_hold_it_down(engine, port, monkeypatch):
     _on_ibkr(engine)
     _connect(engine, port)

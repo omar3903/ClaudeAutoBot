@@ -31,7 +31,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..core.eventbus import BUS
-from ..persistence.repository import UNCONFIRMED
+from ..persistence.repository import SESSION_WAIT, UNCONFIRMED, WAITING_GATES
 from ..scanner.noise import LABELS as NOISE_LABELS
 from ..research.journal import DRIFT_R, MIN_LIVE
 from ..research.significance import SPEED_LIMIT
@@ -233,7 +233,8 @@ class AutoPilot:
         self._first_pending: Dict[str, Dict[str, Any]] = {}
         self._first_tries: Dict[str, int] = {}
         self._first_noted: set[str] = set()
-        #: the plays noted only as not confirmed yet: they are waiting, so the first other refusal takes the place
+        #: the plays noted only as not confirmed yet, or as waiting for the regular session: the first other refusal
+        #: takes the place
         self._first_waiting: set[str] = set()
         self._peak_realized: float = 0.0        # the best the day trades' realized P/L has been today
         self._realized: tuple = (float("-inf"), 0.0)   # (monotonic time read, realized P/L today)
@@ -773,8 +774,9 @@ class AutoPilot:
         """What Autopilot is doing right now and why, in one line. The first state that holds wins: off;
         blocked (paper-only in Live); blind (no prices); stopped (the daily loss or give-back rule); done
         (the day's entries used); ceiling (the orders sent); full (every position taken); then, for each
-        kind of trade it takes, closed (day trades wait for the open), kind-full (the kind's share of the
-        day / swing split) or late (the last minutes before the close) - and while a kind is free, pacing
+        kind of trade it takes, closed (day trades wait for the open; on IBKR swing trades do too), kind-full
+        (the kind's share of the day / swing split) or late (the last minutes before the close) - and while a
+        kind is free, pacing
         (the per-cycle cap, with the seconds to the next entry) or taking. It only reads: status() runs on
         the web threads as well as the scan thread, which writes the counts and the entry times."""
         practice = not self.proof_required
@@ -821,6 +823,8 @@ class AutoPilot:
             full = self._kind_full(tf, opens)
             if tf == DAY and not clock.is_market_open():
                 waiting.append(("closed", "day trades wait for the open"))
+            elif self._session_wait():
+                waiting.append(("closed", "swing trades wait for the open - on IBKR no stop can act before it"))
             elif full:
                 waiting.append(("kind-full", full))
             elif tf == DAY and self.min_minutes_to_close > 0 and clock.minutes_to_close() < self.min_minutes_to_close:
@@ -1209,7 +1213,7 @@ class AutoPilot:
         pacing, no prices) - the play's own checks are asked first, so a play that fails one is noted for that
         and not for a pause it happened to arrive in. A day trade not seen often enough in a row yet is waiting,
         not turned away - every one of them starts there - so its note stands only until another check, cap or stop
-        refuses it."""
+        refuses it; the note of a play that waits for the regular session (_session_wait) gives way the same."""
         self._last_reason[p.id] = reason
         if p.id in self._first_noted:
             return
@@ -1219,7 +1223,7 @@ class AutoPilot:
                 failed = self._play_gate(*self._facts(p), board=True)
                 if failed is not None:
                     gate, reason = failed
-            if gate == UNCONFIRMED:
+            if gate in WAITING_GATES:
                 self._first_noted.discard(p.id)            # the first refusal by anything else is still to be noted
                 if p.id in self._first_waiting:
                     return
@@ -1584,7 +1588,21 @@ class AutoPilot:
                 log.debug("could not read today's trades for the cooling off", exc_info=True)
                 return "unread", (f"could not check whether {p.symbol} already stopped out today - today's trades "
                                   "could not be read")
-        return None
+        # last, so a play that fails a check of its own is refused for that; one that only waits is asked again at
+        # the open rather than dropped for the day by an assessment before it
+        waits = self._session_wait()
+        return (SESSION_WAIT, waits) if waits else None
+
+    def _session_wait(self) -> str:
+        """Why Autopilot sends no entry at this hour, or "": orders go to IBKR and the regular session isn't open. A
+        swing setup's limit order can fill before the open and after the close, but nothing acts on its stop then:
+        IBKR's stop orders trigger in the regular session only, and the app sends it no exit outside that. A click
+        can still send one - the order preview says so (order_builder.plan_order). The simulator works its stops in
+        any session, so nothing waits there."""
+        if clock.is_market_open() or not str(getattr(self.engine, "_venue", None) or "").startswith("ibkr"):
+            return ""
+        return ("no entries on IBKR outside the regular session - no stop can act there before 09:30, neither IBKR's "
+                "own nor the app's")
 
     def exposure_ceiling(self, equity: float) -> float:
         """The most Autopilot lets the positions hold together, in US dollars: max_gross_exposure_pct of the trading
@@ -1795,7 +1813,7 @@ class AutoPilot:
             "eligible": why_not is None,
             # the first of Autopilot's checks the play fails (_play_check) - None when it passes them all
             "why_not": why_not,
-            # it passes Autopilot's checks, but a cap has no room for it right now
+            # it passes Autopilot's checks, but a cap has no room for it right now, or it waits for the open
             "waiting": waiting,
             "acted": pid in self._acted,
             # it tried the play and the engine's assessment or the order was refused (autopilot.skipped) -
@@ -1831,7 +1849,10 @@ class AutoPilot:
 
     def _waiting_for(self, timeframe: str, strategy: str) -> Optional[str]:
         """Which cap keeps Autopilot from taking a play that passes its checks, right now: the day's
-        entries, the open positions, the day / swing slots, the setup's own. None when there is room."""
+        entries, the open positions, the day / swing slots, the setup's own - or the hour, on IBKR
+        (_session_wait). None when there is room."""
+        if self._session_wait():
+            return self._session_wait()
         now = time.monotonic()
         cached = getattr(self, "_room_cache", None)
         if cached is None or now - cached[0] > self.ROOM_CACHE_S:

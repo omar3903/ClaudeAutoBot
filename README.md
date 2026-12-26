@@ -1020,7 +1020,11 @@ shown so you can see where live would stop you.
   than its limit. An order type the IBKR adapter can't send is refused, never
   sent as some other order.
 * **Pre-market / after-hours** → **limit only**, and only for setups flagged
-  extended-hours-eligible (all swing/valuation setups, plus `gap_and_go`).
+  extended-hours-eligible (all swing/valuation setups, plus `gap_and_go`). On IBKR
+  no stop acts there: its own stop orders and the app's exits both wait for 09:30, so
+  a price that goes through the stop before then is held until the open, however far
+  it goes. The order card says so, a click can still send the order, and Autopilot
+  waits for the regular session. The simulator works its stops in any session.
 * **Closed** (overnight / weekend / holiday) → execution is blocked; the
   dashboard shows the reason and when the market next opens.
 
@@ -1298,6 +1302,7 @@ day / day+swing**, plus ⚙). Defaults live in `config/config.yaml → autopilot
 | **stop until re-armed** once the trades closed over the last sessions have lost this % of equity | 1.5 % over 5 sessions | `rolling_loss_pct`, `rolling_loss_sessions` (today's session included; closed trades only; 0 = off). The daily stop starts every session clean, so a run of losing days would never stop anything. This one holds across sessions and restarts until you press **Re-arm** on Autopilot's strip; re-armed on the day it stopped, entries resume with the next session, and the stop then counts afresh from there; re-armed on a later day, they resume at once and it counts only what closes after you pressed it, so a loss closed earlier that day can't stop it again (the stop for the day still counts that one). At these defaults it is tighter than the 2 % daily stop, so one day down 1.5 % already needs a re-arm. Both stops hold Autopilot's pair entries back as well |
 | **the limits have ceilings** the dashboard can't pass | 10 positions, 20 entries a day, 10 per setup, 10 per cycle, 5 % daily stop, 5 % over 20 sessions | `autopilot.ceilings` in `config.yaml` only. The server holds every save to its range whatever the form sends, a saved value above a ceiling is brought down to it at the start (the log says so, and so do the dashboard when it opens and the settings dialog, until you save that limit again), and with a ceiling a loss stop can't be switched off from the dashboard (a ceiling of 0 lifts that). A limit's own value in `config.yaml` is always allowed |
 | **no new day trades** in the last minutes of the session | 30 | `min_minutes_to_close` (Aziz keeps the last half hour for closing; the exit manager flattens day trades 10 minutes before the bell; 0 = off) |
+| **nothing outside the regular session on IBKR**, swing trades included | always | no stop can act there before 09:30 (see *Market sessions* above), so a play that passes every other check waits for the open; the simulator works its stops in any session, so Autopilot still enters swing trades there |
 | require a catalyst / dry-run | off | `require_catalyst`, `dry_run` |
 
 The filters and the Strategies panel apply to Autopilot too, and it takes no
@@ -1307,7 +1312,8 @@ are never auto-traded. Eligible plays get a **🤖** marker and a coloured bar a
 the left of the row: **green** — Autopilot would take it on its next pass (it
 passes every check and a cap has room); **amber** — it passes the checks but a
 cap is full (the day's entries, the open positions, the day / swing slots, or
-the setup's own), and hovering the robot says which. A dim robot means it has
+the setup's own) or, on IBKR, the regular session isn't open, and hovering the
+robot says which. A dim robot means it has
 already acted on the play; on one still on offer hovering it says why. While
 Autopilot is on, a play it won't take gets a faded grey robot: hovering it gives
 the first check the play fails, in the words the entry gate itself uses (the
@@ -1325,7 +1331,7 @@ with the play's confidence, reward:risk, confirmations and noise flags then.
 passes a play over - whatever the reason: one of its own checks, a cap that is
 full, the pacing, a loss stop - the play's row keeps it
 (`evidence.autopilot_first_refusal`): a short gate key (`confidence`,
-`reward_risk`, `noise`, `unconfirmed`, `unproven`, `replay_loser`,
+`reward_risk`, `noise`, `unconfirmed`, `session`, `unproven`, `replay_loser`,
 `setup_not_ticked`, `trade_type_off`, `late`, `model`, `already_held`,
 `cooloff`, `pacing`, `day_cap`, `sent_ceiling`, `positions_full`, `kind_full`,
 `setup_cap`, `open_risk`, `exposure`, `assessment`, `last_look`, `daily_stop`,
@@ -1335,13 +1341,14 @@ arrives while Autopilot is pausing (a stop, the pacing, no prices) is noted for
 the check of its own it fails, if it fails one. Every day trade starts out short
 of its confirmations, so `unconfirmed` is only a waiting mark: the first refusal
 by anything else takes its place, and it stays only on a play that never got
-past it. So the plays each gate turned away can be counted, and set beside what
+past it. `session` - a play waiting for the regular session on IBKR - gives way
+the same. So the plays each gate turned away can be counted, and set beside what
 they went on to do.
 
 **The strip under the header** says what Autopilot is doing now and why, in one
 line: off, paper-only, no prices, stopped for the day, done (the day's entries
 used, and how many more bought nothing), the orders-sent ceiling, every position
-taken, then per kind - day trades waiting for the open or in the last minutes
+taken, then per kind - trades waiting for the open or day trades in the last minutes
 before the close, a kind holding its share of the day / swing split - and while
 a kind has room, pacing (with a countdown to the next entry) or taking, with how
 many plays pass every check. It adds when unproven setups trade at practice

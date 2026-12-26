@@ -115,6 +115,13 @@ def test_a_saved_first_refusal_of_a_play_that_was_only_waiting_gives_way_to_the_
     for later in (waiting, {**full, "gate": "day_cap"}):                        # the first verdict stands
         assert repo.note_first_refusals({p.id: later}) == [p.id] and kept() == full
 
+    swing = _play(symbol="RFS")                                                 # one that waited for the open instead
+    repo.record_play(swing)
+    closed = {**waiting, "at": "2026-03-02T08:45:00-05:00", "gate": "session"}
+    for note, stands in ((closed, closed), (waiting, closed), (full, full), (closed, full)):
+        repo.note_first_refusals({swing.id: note})
+        assert repo.get_play(swing.id)["evidence"]["autopilot_first_refusal"] == stands
+
 
 def test_closed_trades_are_counted_by_type_as_a_profit_a_loss_or_even(repo):
     before = repo.pnl_summary()["by_type"]          # other tests share this database: count what this one adds

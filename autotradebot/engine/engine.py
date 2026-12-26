@@ -2617,7 +2617,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                                   self._risk_used(open_risk, sized_on))
         decision = self.pdt.assess(acc, p)
         session = clock.current_session()
-        plan = plan_order(p, session, cfg.execution)
+        plan = plan_order(p, session, cfg.execution, venue=self._venue)
 
         reasons: List[str] = []
         # a refusal that clears by itself - room under the open-risk ceiling frees as trades close, a read that
