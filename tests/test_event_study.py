@@ -289,8 +289,37 @@ def test_too_few_events_is_cannot_say_and_every_earlier_test_lowers_the_bar():
     fortieth = es.verdict(table, es.Decides("news", "control"), FAST, tests=40)
     assert 0.05 / 40 < first["chance_of_luck"] <= 0.05                   # good enough once, not after 40 tries
     assert first["marks"]["1 more than luck"] and not fortieth["marks"]["1 more than luck"]
-    assert fortieth["verdict"] == es.FAIL and first["chance_of_luck"] == fortieth["chance_of_luck"]
+    assert fortieth["verdict"] == es.FAIL                                # the same luck, from more resamples
+    assert fortieth["chance_of_luck"] == pytest.approx(first["chance_of_luck"], abs=0.01)
     assert fortieth["bar"] == pytest.approx(0.05 / 40) and fortieth["tests_on_these_sessions"] == 40
+
+
+@pytest.mark.parametrize("tests", [1, 501, 1201])
+def test_a_plain_edge_can_pass_however_many_tests_came_before(tests):
+    """2,000 resamples can't report a chance of luck under 1 in 2,001, which is above the bar from the 101st test on."""
+    table = pd.concat([_outcomes(27, edge=0.05), _outcomes(28, edge=0.0, tag="control")])
+    result = es.verdict(table, es.Decides("news", "control"), FAST, tests=tests)
+    assert result["verdict"] == es.PASS and result["chance_of_luck"] <= result["bar"] == 0.05 / tests
+    assert result["resamples"] >= 20 / result["bar"] and result["resamples"] >= FAST.draws
+    alone = es.verdict(table[table["tag"] == "news"], es.Decides("news"), FAST, tests=tests)
+    assert alone["verdict"] == es.PASS and alone["chance_of_luck"] <= alone["bar"]
+
+
+def test_a_test_no_result_could_pass_is_cannot_say_and_not_a_fail():
+    control = _outcomes(28, edge=0.0, tag="control")
+    table = pd.concat([_outcomes(27, edge=0.05), control])
+    hopeless = es.verdict(table, es.Decides("news", "control"), FAST, tests=1_000_000)
+    assert hopeless["verdict"] == es.CANNOT_SAY and "no result could pass" in hopeless["note"]
+    table["size"] = np.where(table["tag"] == "news", "big", "small")     # no control event is like any news event
+    apart = es.verdict(table, es.Decides("news", "control", strata=("size",)), FAST)
+    assert apart["verdict"] == es.CANNOT_SAY and "share" in apart["note"]
+    one_name = pd.concat([_outcomes(27, stocks=1, edge=0.05), control])  # nothing is left without its best stock
+    single = es.verdict(one_name, es.Decides("news", "control"), FAST)
+    assert single["verdict"] == es.CANNOT_SAY and "best stock" in single["note"]
+
+
+def test_the_chance_of_luck_is_compared_as_it_came_out_and_not_rounded():
+    assert es._chance(np.r_[np.full(13, -1.0), np.ones(99_987)]) == 14 / 100_001        # 0.00014, not 0.0001
 
 
 def test_without_a_control_the_group_has_to_beat_zero():

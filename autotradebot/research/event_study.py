@@ -45,6 +45,7 @@ COLUMNS = ("symbol", "known_at", "side", "tag")
 SIDES = {1: 1, -1: -1, "long": 1, "short": -1}
 PASS, FAIL, CANNOT_SAY = "PASS", "FAIL", "CANNOT SAY"
 _CHUNK = 1000                               # resamples worked out at a time, to stay small in memory
+_MOST_DRAWS = 2_000_000                     # the most resamples made for a bar that many earlier tests have lowered
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ class Settings:
     block_weeks: int = 4                    # ...in runs of this many weeks in a row: a trade runs on into the next week
     shuffles: int = 1_000                   # reshuffles of the tags, for the "not something else" mark
     seed: int = SEED
-    alpha: float = 0.05                     # the chance of luck allowed, shared by every test on the same sessions
+    alpha: float = 0.05                     # the chance of luck a first test may have; the k-th test's is alpha / k
 
 
 @dataclass(frozen=True)
@@ -251,9 +252,10 @@ def _resampled(groups: Sequence[pd.DataFrame], column: str, settings: Settings) 
 
 
 def _chance(draws: np.ndarray) -> float:
-    """The share of resamples that were not above zero - how often luck alone would leave nothing."""
+    """The share of resamples that were not above zero - how often luck alone would leave nothing.
+    Not rounded: after many tests the bar it is held against is smaller than a rounding step."""
     draws = draws[np.isfinite(draws)]
-    return round(float((np.sum(draws <= 0) + 1) / (len(draws) + 1)), 4)
+    return float((np.sum(draws <= 0) + 1) / (len(draws) + 1))
 
 
 def _range(draws: np.ndarray) -> List[float]:
@@ -330,27 +332,37 @@ def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings
     1. **More than luck**: the group beats its control (or zero, without one), and the chance of
        luck is no more than ``alpha`` divided by ``tests`` - every test already made on the same
        sessions lowers the bar, because the more rules are tried the luckier the best one looks.
+       That is this test's own bar, not a share of one ``alpha`` for all of them: the allowances of
+       ten tests add up to 15%, and the chance that one of ten worthless rules meets it is 14%.
     2. **Makes money**: the group's own average is above zero after costs.
     3. **Not something else** (with a control): the gap beats 95% of reshuffles of the tags within
        the same week and strata.
     4. **Not one stock or week**: still above zero without its best stock and its best week.
 
-    Too few events in a group, or events in too few weeks, is "cannot say", which is not a pass."""
+    Too few events in a group, or events in too few weeks, is "cannot say", which is not a pass. So is
+    a test no result could have passed: ``note`` then says why. A bar that many tests have lowered
+    is met with more resamples than ``draws``, so that a real edge can still get under it."""
     column = f"edge_{decides.horizon}"
     if column not in table.columns:
         raise ValueError(f"no exit after {decides.horizon} sessions in these outcomes")
     group = table[table["tag"] == decides.tag]
     control = table[table["tag"] == decides.control] if decides.control is not None else None
     bar = settings.alpha / max(1, int(tests))
-    own = describe(group, column, settings)
+    # enough resamples for the bar to be worth twenty of them, or the chance of luck is too coarse to be held against it
+    finer = dataclasses.replace(settings, draws=max(settings.draws, min(int(np.ceil(20 / bar)), _MOST_DRAWS)))
+    own = describe(group, column, settings if control is not None else finer)
     out: Dict[str, Any] = {"decided_on": column, "tag": decides.tag, "control": decides.control, "group": own,
-                           "tests_on_these_sessions": int(tests), "bar": bar}
+                           "tests_on_these_sessions": int(tests), "bar": bar, "resamples": finer.draws}
     sizes = [len(group)] + ([len(control)] if control is not None else [])
     if min(sizes) == 0:
         return {**out, "note": "a group is empty", "enough_events": False, "verdict": CANNOT_SAY}
     marks: Dict[str, bool] = {}
+    cannot: List[str] = []
+    if 1.0 / (finer.draws + 1) > bar:
+        cannot.append(f"no result could pass after {tests:,} tests on these sessions: the bar is below the smallest "
+                      f"chance of luck that {finer.draws:,} resamples can show")
     if control is not None:
-        gap = compare(group, control, column, settings)
+        gap = compare(group, control, column, finer)
         shuffled = shuffled_gaps(group, control, column, decides.strata, settings)
         beat = float(np.percentile(shuffled, 95))
         out.update(control_group=describe(control, column, settings), gap=gap, chance_of_luck=gap["chance_of_luck"],
@@ -359,6 +371,8 @@ def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings
         marks["1 more than luck"] = bool(gap["gap"] > 0 and gap["chance_of_luck"] <= bar)
         marks["2 makes money after costs"] = bool(own["average"] > 0)
         marks["3 not something else"] = bool(gap["gap"] > beat)
+        if pd.concat([group, control]).groupby(["week", *decides.strata])["tag"].nunique().max() < 2:
+            cannot.append("the two groups share no week and stratum, so the tags cannot be dealt out again")
     else:
         out["chance_of_luck"] = own["chance_of_luck"]
         marks["1 more than luck"] = bool(own["average"] > 0 and own["chance_of_luck"] <= bar)
@@ -367,11 +381,12 @@ def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings
     marks["4 not one stock or week"] = bool(rest["events"] > 0 and rest["average"] > 0)
     weeks = min(own["weeks"], out["control_group"]["weeks"] if control is not None else own["weeks"])
     enough = bool(min(sizes) >= decides.min_events)
-    cannot = []
     if not enough:
         cannot.append(f"a group has {min(sizes)} events, fewer than the {decides.min_events} asked for")
     if weeks < decides.min_weeks:
         cannot.append(f"a group has events in {weeks} weeks, fewer than the {decides.min_weeks} asked for")
+    if not rest["events"]:
+        cannot.append("nothing is left of the group without its best stock and its best week")
     if cannot:
         out["note"] = "; ".join(cannot)
     out.update(without_the_best=rest, marks=marks, enough_events=enough,

@@ -1761,9 +1761,11 @@ Nothing runs unless it was written down first. `research/ledger.py` keeps
 question in plain words, a hash of the rule's code and settings, the sessions and stocks, and how
 many tests those sessions have carried so far) and a line with the result once it has run.
 `event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or the
-settings is a new rule - and a rule that already has its result. Every earlier test on the same
-sessions divides the 5% allowance for luck, because the more rules are tried the luckier the best
-one looks. Each line carries the hash of the line before, so an edited or deleted line stops the
+settings is a new rule - and a rule that already has its result. A first test may have a 5% chance
+of luck, and the k-th on the same sessions 5% divided by k, because the more rules are tried the
+luckier the best one looks. That is each test's own bar, not one 5% for all of them together: one
+of ten worthless rules still gets past this mark 14% of the time. A bar too low for any result to
+meet is "cannot say", never a fail. Each line carries the hash of the line before, so an edited or deleted line stops the
 ledger until someone has looked.
 
 ```python
