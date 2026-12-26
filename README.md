@@ -1908,6 +1908,69 @@ follows every play the way the automatic exits would. Its settings are in
 * Every run is summarised in `data/research/replay_runs.jsonl`, so the records
   can be followed from one run to the next.
 
+### The event-study bench and the ledger of tests
+
+The replay can only re-test the chart setups. A question of another kind - *what does a stock do
+over the days after something became known?* - goes to `research/event_study.py`. It takes a table
+of events (a stock, the moment the information was public, a side, a tag) and treats every one alike:
+
+* **Entry** at the open of the first session that opens after the information was public, never the
+  session it came out in. The bench goes by the time it is given: one that is too late puts an event
+  on a later day, but one that is too early lets a test trade before the market knew. SEC's list
+  shows new filings four or five hours early: read filing times through `signals/accepted.py`, or
+  set `lead_minutes` to the most they can be early by. SPY's candles are the calendar and have to
+  begin before the first event: older news is left out, not entered on the first day on file.
+* **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
+  that is halted over an exit is left at its next close, and one that never trades again at its
+  last. The result counts these, and the events that could not be entered, for each group.
+* **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
+* **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings. The candles are on
+  today's split scale, so a stock that has since put many shares into one looks dearer than it was:
+  a `price_then` column with the price of the day gives the right commission, and a rule with a
+  price floor needs that price too.
+* **Ranges from runs of whole weeks**: events bunch in earnings seasons and on days the whole
+  market moves, and a trade held five sessions is mostly still open the week after. So every range
+  and chance of luck comes from resampling runs of four calendar weeks in a row, not single trades
+  or single weeks, which would make the ranges too narrow.
+
+A test passes four marks or it doesn't: its group beats the control by more than luck; the group
+itself makes money after costs; the gap survives dealing the tags out again within the same week
+and stratum (so the tag isn't standing in for, say, a bigger move); and it is still above zero
+without its best stock and its best week. Too few events (300 in a group unless the test says
+otherwise), or events in too few weeks (40), is "cannot say".
+
+Nothing runs unless it was written down first. `research/ledger.py` keeps
+`data/research/ledger.jsonl`, a file that only grows: a line when a rule is written down (the
+question in plain words, a hash of the rule's code and settings, the sessions and stocks, a hash of
+the events and prices it will be run on, and how many tests those sessions have carried so far) and
+a line with the result once it has run. `event_study.register` is given the same events and candles
+as the run. Before it writes anything it tries the rule from end to end on made-up prices, so a slip
+that would stop the run, or a test that could only answer "cannot say", is found before it counts
+as a test. `event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or
+the settings is a new rule - a rule that already has its result, and events or prices other than
+the registered ones.
+
+A first test may have a 5% chance of luck, and the k-th on the same sessions 5% divided by k,
+because the more rules are tried the luckier the best one looks. That is each test's own bar, not
+one 5% for all of them together: the chance that at least one of ten worthless rules gets past this
+mark is still 14%. A bar too low for any result to meet is "cannot say", never a fail.
+
+Each line carries the hash of the line before, and `ledger.head` beside the file says how many lines
+there are and holds the hash of the last. An edited or deleted line, the newest included, or an older
+copy put back stops the ledger until someone has looked. This catches accidents, not someone set on
+changing both files. Keep the two together when you copy them.
+
+```python
+from autotradebot.research import event_study as es
+from autotradebot.research.ledger import Ledger
+
+test = es.EventTest(question="Do stocks keep going for five sessions after ...?",
+                    sources=("path/to/the_rule.py",), first_session=first, last_session=last,
+                    stocks=tuple(symbols), decides=es.Decides("news", "control", horizon=5))
+es.register(test, Ledger(), events, candles, spy)               # write the rule down; no result is worked out
+line, outcomes = es.run(test, Ledger(), events, candles, spy)   # once
+```
+
 ## Reports — every session, the market and the bot
 
 At `journal.review_at` (16:15 ET) the bot writes a report on the session, kept in
@@ -2201,7 +2264,8 @@ autotradebot/
                            + insider + statistical (Chan's gap and earnings setups)
   quant/                   the books' models in numpy: stationarity, cointegration, volatility, regime, sizing, bands, readings
   research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report,
-                           and results.py: the Results page's arithmetic (commissions, estimates, yardsticks)
+                           results.py: the Results page's arithmetic (commissions, estimates, yardsticks), and
+                           the event-study bench on daily candles and the ledger of tests
   signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, the signal book
   pairs/                   pairs trading: the model, the finder, the backtest and the desk that trades both legs
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans
