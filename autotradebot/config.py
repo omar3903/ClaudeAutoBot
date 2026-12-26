@@ -36,6 +36,15 @@ RUNTIME_PATH = Path(os.getenv("ATB_RUNTIME_PATH") or (DATA_DIR / "runtime.json")
 load_dotenv(ENV_PATH)
 
 
+def absolute_sqlite_url(url: str) -> str:
+    """``url`` with a relative SQLite path read from the project folder. SQLite reads one from the folder the
+    program was started in, so the same setting would open another database - a new, empty one - elsewhere."""
+    prefix, path = "sqlite:///", url[len("sqlite:///"):]
+    if not url.startswith(prefix) or not path or path.startswith((":memory:", "file:")) or Path(path).is_absolute():
+        return url
+    return prefix + (PROJECT_ROOT / path).as_posix()
+
+
 class Secrets(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(ENV_PATH), env_file_encoding="utf-8",
                                       extra="ignore", case_sensitive=False)
@@ -89,7 +98,7 @@ class Secrets(BaseSettings):
 
     def resolved_database_url(self) -> str:
         if self.database_url:
-            return self.database_url
+            return absolute_sqlite_url(self.database_url)
         pw = f":{self.db_password}" if self.db_password else ""
         return (f"mysql+pymysql://{self.db_user}{pw}@{self.db_host}:{self.db_port}/{self.db_name}"
                 "?charset=utf8mb4")

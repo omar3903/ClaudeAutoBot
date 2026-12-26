@@ -204,7 +204,7 @@ class JournalOps:
         listing and contract lookups for the whole market share IB Gateway with the orders."""
         if self._movers_ready(day):
             return True
-        if self.settings.config.journal.movers <= 0 or not self.md.attached or clock.is_market_open():
+        if self.settings.config.journal.movers <= 0 or not self.md.connected or clock.is_market_open():
             return False
         try:
             self.scanner.update_market_daily(day)

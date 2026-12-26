@@ -32,6 +32,14 @@ def _connect_args(url: str) -> dict:
     return {"timeout": SQLITE_BUSY_S} if make_url(url).get_backend_name() == "sqlite" else {}
 
 
+def _shown(url: str) -> str:
+    """``url`` for the log: without its password."""
+    try:
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:  # noqa: BLE001 - a url nothing can read isn't printed: it may hold the password
+        return "in DATABASE_URL"
+
+
 class _DB:
     def __init__(self) -> None:
         self.engine: Optional[Engine] = None
@@ -56,7 +64,8 @@ class _DB:
         except Exception as e:  # noqa: BLE001
             if url is None and s.secrets.db_allow_sqlite_fallback:
                 fb = s.secrets.sqlite_fallback_url()
-                log.warning("MySQL unavailable (%s) - falling back to %s", e, fb)
+                log.warning("the database %s could not be opened (%s) - falling back to %s",
+                            _shown(want), e, fb)
                 self.engine = create_engine(fb, echo=echo, future=True, connect_args=_connect_args(fb))
                 self.url = fb
             else:
@@ -80,7 +89,7 @@ class _DB:
             self.init()
         Base.metadata.create_all(self.engine)
         self._add_missing_columns()
-        log.info("schema ensured on %s", self.dialect or self.url)
+        log.info("schema ensured on %s", _shown(self.url))
 
     def _add_missing_columns(self) -> None:
         """Lightweight forward-only migration: ADD COLUMN for any mapped column

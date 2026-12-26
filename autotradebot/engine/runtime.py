@@ -2,8 +2,11 @@
 
 Mode, paper platform, filters, strategies, trading capital, scan settings,
 Autopilot and an unfinished quit are saved here whenever they change, and win
-over config.yaml on the next start. Anything unreadable falls back to the
-defaults rather than stopping the app.
+over config.yaml on the next start. A value that makes no sense falls back to its
+default rather than stopping the app. A file that can't be read at all is not
+passed over: the copy kept beside it (``runtime.json.bak``) is used instead and
+the log says so. With no copy either, or when the file was deleted, the app starts
+on config.yaml's settings with Autopilot off.
 """
 
 from __future__ import annotations
@@ -11,8 +14,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import shutil
+import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 from ..scanner.filters import TradeFilters
 from ..strategies.registry import REGISTRY
@@ -21,22 +26,77 @@ log = logging.getLogger(__name__)
 
 
 class RuntimeFile:
+    #: another program (a backup, a sync) can hold the file for a moment: how often it is tried, and how far apart
+    READ_TRIES = 3
+    READ_WAIT_S = 0.2
+
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.backup = path.with_name(path.name + ".bak")
+        #: there were saved settings and the last read came back without them
+        self.lost = False
 
     def read(self) -> Dict[str, Any]:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        """The saved settings; {} when nothing was ever saved. A file that can't be read is kept aside under
+        another name - the next save would write over it - and its copy is read in its place."""
+        self.lost = False
+        found, why = self._load(self.path)
+        if found is not None:
+            return found
+        if not why:
+            if self.backup.exists():                     # deleted, to start over or by mistake: either way, said
+                self.lost = True
+                log.warning("your saved settings (%s) are gone. The app starts on config.yaml's settings with "
+                            "Autopilot off - check them before you switch it on%s", self.path,
+                            self._set_aside(self.backup, "The last ones saved are"))
             return {}
-        return data if isinstance(data, dict) else {}
+        aside = self._set_aside(self.path, "The unreadable file is")
+        found, _ = self._load(self.backup)
+        if found is not None:
+            log.error("your saved settings (%s) could not be read: %s. The copy saved with them is used instead%s",
+                      self.path, why, aside)
+            return found
+        self.lost = True
+        log.error("your saved settings (%s) could not be read: %s, and there is no readable copy. The app starts on "
+                  "config.yaml's settings with Autopilot off - check them before you switch it on%s", self.path, why,
+                  aside)
+        return {}
+
+    def _load(self, path: Path) -> Tuple[Optional[Dict[str, Any]], str]:
+        """The settings in ``path``, or None and why not ("" when there is no such file)."""
+        why = ""
+        for attempt in range(self.READ_TRIES):
+            if attempt:
+                time.sleep(self.READ_WAIT_S)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return None, ""
+            except OSError as e:
+                why = str(e)                             # held by another program: tried again
+                continue
+            except ValueError as e:
+                return None, f"not valid JSON ({e})"
+            return (data, "") if isinstance(data, dict) else (None, "it holds no settings")
+        return None, why
+
+    def _set_aside(self, path: Path, what: str) -> str:
+        """Copy ``path`` to a name no save writes over. What to add to the message about it."""
+        kept = self.path.with_name(f"{self.path.stem}-kept-{time.strftime('%Y%m%d-%H%M%S')}.json")
+        try:
+            shutil.copy2(path, kept)
+        except OSError:
+            return ""
+        return f". {what} kept as {kept.name}"
 
     def write(self, payload: Dict[str, Any]) -> None:
+        text = json.dumps(payload, indent=2)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp.replace(self.path)
+            for path in (self.path, self.backup):
+                tmp = path.with_name(path.name + ".tmp")
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(path)
         except OSError:
             log.warning("could not save %s", self.path, exc_info=True)
 

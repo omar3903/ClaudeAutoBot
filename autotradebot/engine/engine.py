@@ -112,6 +112,8 @@ from .runtime import (RuntimeFile, load_capital, load_capital_mode, load_day_tra
 
 from .support import _ACTED_ON, duration
 log = logging.getLogger(__name__)
+#: a scan that can't run is tried again every minute: its line is written once a quarter of an hour (RepeatFilter)
+SKIPPED = logging.getLogger("autotradebot.engine.scan_skipped")
 
 #: how often the orders working at the broker are re-checked for the dashboard
 ORDERS_POLL_S = 5.0
@@ -311,6 +313,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         # hands-off entry (exits are always automatic)
         self.autopilot = AutoPilot(self, cfg.autopilot, bus=BUS, persist=self._save_runtime)
         self.autopilot.load_runtime(saved.get("autopilot", {}))
+        if self.runtime.lost:
+            self.autopilot.enabled = False          # its limits and its list of setups are gone: the user's to check
 
         self._scan_lock = threading.Lock()
         self._scan_request: Optional[str] = None
@@ -1484,7 +1488,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             elif kind == "close":                        # no back-off: the fast cycle and the next close go on
                 log.warning("the candle-close check failed: %s", e)
             else:
-                log.exception("%s scan failed", kind)
+                if self.md.connected:                    # with the Gateway away the reason says it all
+                    log.exception("%s scan failed", kind)
                 self._scan_failed(kind, f"The {kind} scan failed: {e}")
             return
         finally:
@@ -1662,7 +1667,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def _scan_failed(self, kind: str, reason: str) -> None:
         self._scan_retry_at = time.monotonic() + self.SCAN_RETRY_S
-        log.warning("%s scan skipped: %s", kind, reason)
+        SKIPPED.warning("%s scan skipped: %s", kind, reason)
         self._publish("scan.failed", kind=kind, reason=reason)
 
     def request_scan(self, kind: str = "cycle") -> Dict[str, Any]:
@@ -3246,7 +3251,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def _pnl(self) -> Dict[str, Any]:
         try:
             return self.pnl_summary()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - the dashboard shows a dash, never a zero nobody measured
+            log.warning("could not read today's profit and loss", exc_info=True)
             return {}
 
     def snapshot(self) -> Dict[str, Any]:

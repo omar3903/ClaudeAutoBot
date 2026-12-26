@@ -1962,7 +1962,7 @@ taking precedence, cached for a week. Companies that don't file US-GAAP figures
 | exchange rates | IB Gateway, else ECB reference rates | memory (6 hours) |
 | the day's hot list, buffers, decisions | the full scan and cycles | `data/watchlists/` (last 5 days) |
 | the day so far: the board's plays, settled setups, the gap check's levels, the last scans | the scans | `data/day_state.bin` (the current session) |
-| your dashboard choices | you | `data/runtime.json` |
+| your dashboard choices | you | `data/runtime.json` (and a copy, `runtime.json.bak`: read if the first is damaged; delete the first to start over, with Autopilot off) |
 | the simulator's balance and positions | the simulator | `data/paper_state.json` |
 
 `data/` is git-ignored. Deleting any of it is safe; it's rebuilt on the next scan.

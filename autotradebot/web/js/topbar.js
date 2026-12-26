@@ -188,9 +188,9 @@ function renderBalances(s) {
   const dt = $("#a-dt");
   dt.textContent = live ? `${used} / ${limit}` : `${used}`;
   dt.style.color = live && used >= limit ? "var(--short)" : live && used >= limit - 1 ? "var(--warn)" : "var(--fg)";
-  const today = (s.pnl || {}).realized_today ?? 0, pnl = $("#a-pnl-today");
-  pnl.textContent = foreign ? money(today, "USD") : usd(today);
-  pnl.title = foreign ? "Trades are in US dollars" : "";
+  const today = (s.pnl || {}).realized_today ?? null, pnl = $("#a-pnl-today");
+  pnl.textContent = today == null ? "–" : foreign ? money(today, "USD") : usd(today);
+  pnl.title = today == null ? "Today's closed trades couldn't be read - see the log" : foreign ? "Trades are in US dollars" : "";
   pnl.style.color = today > 0 ? "var(--long)" : today < 0 ? "var(--short)" : "var(--fg)";
   renderOpenPL(s);
 }
