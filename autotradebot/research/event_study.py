@@ -50,6 +50,7 @@ NY = "America/New_York"
 COLUMNS = ("symbol", "known_at", "side", "tag")
 SIDES = {1: 1, -1: -1, "long": 1, "short": -1}
 PASS, FAIL, CANNOT_SAY = "PASS", "FAIL", "CANNOT SAY"
+_LONGEST_WAIT = 5                           # calendar days from the news to the entry; a holiday weekend takes four
 _CHUNK = 1000                               # resamples worked out at a time, to stay small in memory
 _MOST_DRAWS = 2_000_000                     # the most resamples made for a bar that many earlier tests have lowered
 
@@ -157,6 +158,10 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     * ``net_h``    ``raw_h`` less costs;
     * ``edge_h``   ``raw_h`` less the market, less costs - the figure tests are judged on.
 
+    ``market``'s candles are the calendar, so they have to begin before the first event. One that
+    was public before they do is left out, as is one whose next session on file is more than
+    ``_LONGEST_WAIT`` days off (a hole in them): it would be entered long after the news.
+
     An event that was entered has every exit, so all of them describe the same trades. When its
     stock has no close on the session an exit is due, it is left at the next close there is, or at
     the last one if it never trades again; ``exit_moved`` then says "left late" or "ended early".
@@ -179,6 +184,7 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     if bad_side:
         raise ValueError(f"side is 1 / -1 or 'long' / 'short', not {bad_side[:3]}")
     known_ns = known.asi8 + int(settings.lead_minutes * 60 * 1e9)
+    known_days = known.tz_convert(NY).date
 
     days: List[dt.date] = list(market.index.date)
     opens_ns = np.array([pd.Timestamp(dt.datetime.combine(d, clock.OPEN), tz=NY).value for d in days], dtype="int64")
@@ -201,6 +207,13 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
         if start + horizons[-1] - 1 >= len(days):
             drop("the last exit is after the last session")
             continue
+        entry_day = days[start]
+        if start == 0:
+            drop("public before the first session on file")
+            continue
+        if (entry_day - known_days[n]).days > _LONGEST_WAIT:
+            drop("no session on file within five days of it")
+            continue
         symbol = record["symbol"]
         if symbol not in books:
             frame = candles.get(symbol)
@@ -208,7 +221,6 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
             books[symbol] = at, opens, closes, sorted(
                 d for d, i in at.items() if _good(closes[i]) and d in market_at and _good(market_close[market_at[d]]))
         at, opens, closes, closing = books[symbol]
-        entry_day = days[start]
         if entry_day not in at or not _good(opens[at[entry_day]]) or not _good(market_open[market_at[entry_day]]):
             drop("no candle on the entry session")
             continue

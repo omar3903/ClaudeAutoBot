@@ -121,6 +121,25 @@ def test_an_event_that_cannot_be_entered_is_left_out_and_counted_by_group_and_re
     assert not table.filter(like="edge_").isna().any().any()
 
 
+def test_news_older_than_the_markets_candles_is_not_entered_on_the_first_of_them():
+    events = _events(("AAA", _at(dt.date(2019, 5, 6), "16:05"), 1, "old"),            # two years before the candles begin
+                     ("AAA", _at(DAYS[0], "08:00"), 1, "old"),                        # how old can't be told either
+                     ("AAA", _at(DAYS[0], "16:05"), 1, "fresh"))
+    table, dropped = es.outcomes(events, {"AAA": AAA}, FLAT, NO_COSTS)
+    assert list(table["tag"]) == ["fresh"] and table.iloc[0]["entry_day"] == DAYS[1]
+    assert dropped == {"old": {"public before the first session on file": 2}}
+
+
+def test_a_hole_in_the_markets_candles_does_not_enter_a_trade_a_week_late():
+    days = [d for d in _sessions(dt.date(2021, 3, 1), 33) if d != dt.date(2021, 4, 2)]     # Good Friday is no session
+    market, stock = _candles(days, [400.0] * 32, [400.0] * 32), _candles(days, [50.0] * 32, [51.0] * 32)
+    events = _events(("AAA", _at(days[3], "16:05"), 1, "in the hole"),    # a Thursday, and the next four are missing
+                     ("AAA", _at(dt.date(2021, 4, 1), "10:00"), 1, "a long weekend"))      # from Thursday to Monday
+    table, dropped = es.outcomes(events, {"AAA": stock}, market.drop(market.index[4:8]), NO_COSTS)
+    assert list(table["entry_day"]) == [dt.date(2021, 4, 5)]
+    assert dropped == {"in the hole": {"no session on file within five days of it": 1}}
+
+
 def test_a_trade_that_was_entered_is_kept_whatever_happens_to_the_stock_afterwards():
     rising = _candles(DAYS, np.linspace(400, 411, 12), np.linspace(401, 412, 12))
     taken_over = AAA.iloc[:4]                                            # its candles end on session 3
