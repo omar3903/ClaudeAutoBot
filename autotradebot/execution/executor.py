@@ -889,9 +889,11 @@ class Executor(ProtectiveStops):
             # taken over, too: an exit of the app's own beside it would sell the same shares twice
             return {"ok": False, "wait": True,
                     "reason": "The target resting at the broker takes this part off - it is left to the target."}
-        # the stop resting at the broker first: two exits on one position must never both fill
-        if partial:
-            if not self._shrink_stop(trade_id, wanted - float(qty)):
+        # the stop resting at the broker first: two exits on one position must never both fill. (One cut to the fewer
+        # shares the account holds gives up the part coming off from what it does cover - all of it, stood down below)
+        covered = self._covered(trade_id, wanted)
+        if partial and covered - float(qty) > 1e-9:
+            if not self._shrink_stop(trade_id, covered - float(qty)):
                 return {"ok": False, "wait": True,
                         "reason": "The stop at the broker couldn't be resized for the part coming off - "
                                   "trying again shortly."}
