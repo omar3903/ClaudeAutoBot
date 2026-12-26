@@ -342,6 +342,20 @@ def test_day_trades_are_counted_for_the_venue_asked_for(repo):
         assert row.day_trades_5d != repo.count_day_trades(5)
 
 
+def test_an_account_snapshot_counts_no_loss_for_a_position_without_a_price(repo):
+    from sqlalchemy import select
+
+    from autotradebot.core.models import Account, Position
+    from autotradebot.persistence.db import session_scope
+    from autotradebot.persistence.models_orm import AccountSnapshot
+
+    held = [Position("T08", 10, 50.0, market_price=51.0), Position("AAA", 1000, 50.0, market_price=0.0)]
+    repo.snapshot_account(Account(account_id="t", equity=5000.0, positions=held), "ibkr-live")
+    with session_scope() as s:
+        row = s.execute(select(AccountSnapshot).order_by(AccountSnapshot.id.desc())).scalars().first()
+        assert (row.open_positions, float(row.unrealized_pl)) == (2, 10.0)
+
+
 def test_todays_and_the_weeks_pl_are_the_trades_closed_then_on_the_venue_asked_for(repo):
     import datetime as dt
 

@@ -38,14 +38,16 @@ def account(acc: Account, cfg: Any, paper: bool) -> Dict[str, Any]:
 def positions(acc: Optional[Account], marks: Optional[Mapping[str, Tuple[float, str]]] = None) -> List[Dict[str, Any]]:
     """The positions the broker holds. ``marks``: the app's own fresher price per stock (the one the exit
     manager acts on), with when it's from - used over the broker's mark, which IBKR updates only every
-    few minutes."""
+    few minutes. With no price from either, the price and the unrealized are None: IBKR sends 0 for a stock it
+    can't price just then, which would read as the whole cost lost."""
     out = []
     for p in (acc.positions if acc else []):
         mark = (marks or {}).get(p.symbol)
         price, at = mark if mark else (p.market_price, None)
-        unrealized = (price - p.avg_price) * p.quantity if mark else p.unrealized_pl
+        unrealized = (price - p.avg_price) * p.quantity if price > 0 else None
         out.append({"symbol": p.symbol, "qty": p.quantity, "avg_price": round(p.avg_price, 4),
-                    "market_price": round(price, 4), "price_at": at, "unrealized_pl": round(unrealized, 2)})
+                    "market_price": round(price, 4) if price > 0 else None, "price_at": at,
+                    "unrealized_pl": None if unrealized is None else round(unrealized, 2)})
     return out
 
 

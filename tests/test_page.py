@@ -1,0 +1,172 @@
+"""The dashboard's own scripts, run in node on a stand-in for the browser (page_stand_in.mjs): what the page posts
+for a click, and what its panels show after a push. Skipped where node isn't installed."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import autotradebot
+
+NODE = shutil.which("node")
+SCRIPTS = Path(autotradebot.__file__).resolve().parent / "web" / "js"
+pytestmark = pytest.mark.skipif(NODE is None, reason="node isn't installed")
+
+
+@pytest.fixture
+def page(tmp_path):
+    """Runs a scenario - the body of an async script, with the stand-in's names and ``load`` for a page script - and
+    returns what it returns."""
+    shutil.copytree(SCRIPTS, tmp_path / "js")
+    shutil.copy(Path(__file__).with_name("page_stand_in.mjs"), tmp_path)
+    (tmp_path / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+
+    def run(scenario: str):
+        (tmp_path / "scenario.js").write_text(
+            'import { answers, el, posted, settle, toasts } from "./page_stand_in.mjs";\n'
+            "const load = name => import(`./js/${name}`);\n"
+            f"const result = await (async () => {{\n{scenario}\n}})();\n"
+            "process.stdout.write(JSON.stringify(result), () => process.exit(0));\n", encoding="utf-8")
+        done = subprocess.run([NODE, "scenario.js"], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8",
+                              timeout=60)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    return run
+
+
+# ---- the detail panel and Execute --------------------------------------------------------------- #
+#: a play on the board, its panel opened: ``assessed`` is the play as the app has it, ``order()`` what the panel shows
+OPENED = """
+const { S } = await load("state.js"), { renderPlays, selectPlay } = await load("plays.js");
+const play = { id: "ply_1", symbol: "AAA", side: "LONG", strategy: "abcd_pattern", timeframe: "INTRADAY", entry: 50,
+  stop: 48, targets: [56, 60], status: "PROPOSED", suggested_qty: 100, dollar_risk: 200, evidence: {} };
+let assessed = play;
+const push = p => { S.plays = [{ ...p }]; renderPlays(); };                      // what plays.updated does
+answers["/api/plays/ply_1/assess"] = () => ({ ok: true, can_execute: true, play: assessed, reasons: [],
+  session: "REGULAR", order_preview: { side: "BUY", qty: assessed.suggested_qty, order_type: "LIMIT",
+    limit_price: assessed.entry, est_cost: assessed.suggested_qty * assessed.entry, est_risk: assessed.dollar_risk,
+    stop_loss: assessed.stop, take_profit: assessed.targets[0], routes_to: "SIM" } });
+const order = () => {
+  const html = el("#detail-body").innerHTML, find = re => (html.match(re) || [])[1];
+  return { shares: find(/BUY (\\d+) AAA/), stop: find(/>Stop<\\/span><span>([\\d.]+)/), risk: find(/Est\\. risk<\\/span><span>([^<]+)/) };
+};
+const asked = path => posted.filter(([url]) => url.endsWith(path)).length;
+S.state = { mode: "paper", autopilot: {}, exit_manager: { enabled: false } };
+push(play);
+await selectPlay("ply_1"); await settle();
+const moved = { ...play, stop: 46, targets: [62, 70], suggested_qty: 120, dollar_risk: 480 };
+"""
+
+
+def test_the_open_panel_shows_the_new_order_when_a_scan_changes_the_play(page):
+    out = page(OPENED + """
+        const first = order();
+        assessed = moved; push(moved); await settle();
+        const second = order(), times = asked("/assess");
+        push(moved); push({ ...moved, last_price: 51, stop: 46.001 }); await settle();
+        return { first, second, times, later: asked("/assess"), toasts };
+    """)
+    assert out["first"] == {"shares": "100", "stop": "48.00", "risk": "$200"}
+    assert out["second"] == {"shares": "120", "stop": "46.00", "risk": "$480"} and out["times"] == 2
+    assert out["toasts"] == ["A scan changed the AAA setup - the panel now shows the new order"]
+    assert out["later"] == 2                        # a push that moves nothing the panel shows asks nothing
+
+
+def test_a_push_that_lags_the_assessment_doesnt_ask_again_and_again(page):
+    out = page(OPENED + """
+        assessed = moved; await selectPlay("ply_1"); await settle();       // the app is ahead of the table's row
+        push(play); push({ ...play, last_price: 51 }); await settle();
+        const ahead = asked("/assess");
+        push(moved); await settle();                                       // the row catches up: already on screen
+        return { ahead, after: asked("/assess"), order: order(), toasts };
+    """)
+    assert out == {"ahead": 2, "after": 2, "order": {"shares": "120", "stop": "46.00", "risk": "$480"}, "toasts": []}
+
+
+def test_a_push_during_the_assessment_is_not_missed(page):
+    out = page(OPENED + """
+        const old = answers["/api/plays/ply_1/assess"]();
+        let answer;
+        const now = answers["/api/plays/ply_1/assess"];
+        answers["/api/plays/ply_1/assess"] = () => new Promise(done => { answer = done; });
+        const opening = selectPlay("ply_1"); await settle();
+        assessed = moved; push(moved);                                     // the scan's push overtakes the answer
+        answers["/api/plays/ply_1/assess"] = now;
+        answer(old); await opening; await settle();
+        return order();
+    """)
+    assert out == {"shares": "120", "stop": "46.00", "risk": "$480"}
+
+
+def test_execute_sends_the_order_the_panel_drew(page):
+    out = page(OPENED + """
+        answers["/api/plays/ply_1/approve"] = { ok: true, status: "SUBMITTED", qty: 100 };
+        await el("#btn-approve").onclick(); await settle();
+        return posted.filter(([url]) => url.endsWith("/approve"));
+    """)
+    assert out == [["/api/plays/ply_1/approve", {"entry": 50, "stop": 48, "target": 56, "qty": 100}]]
+
+
+def test_execute_refused_because_the_order_changed_shows_the_new_one(page):
+    out = page(OPENED + """
+        answers["/api/plays/ply_1/approve"] = () => {
+          assessed = moved;                                                // the board has moved; no push came yet
+          return { ok: false, changed: true, reason: "the setup changed since you opened it" };
+        };
+        await el("#btn-approve").onclick(); await settle();
+        const refused = order();
+        answers["/api/plays/ply_1/approve"] = { ok: true, status: "SUBMITTED", qty: 120 };
+        await el("#btn-approve").onclick(); await settle();
+        return { refused, toasts, sent: posted.filter(([url]) => url.endsWith("/approve")).at(-1)[1] };
+    """)
+    assert out["refused"] == {"shares": "120", "stop": "46.00", "risk": "$480"}
+    assert out["toasts"][0] == "Not sent: the setup changed since you opened it"
+    assert out["sent"] == {"entry": 50, "stop": 46, "target": 62, "qty": 120}
+
+
+# ---- the header --------------------------------------------------------------------------------- #
+def test_the_headers_unrealized_leaves_out_a_position_with_no_price_and_says_so(page):
+    out = page("""
+        const { S } = await load("state.js"), { renderOpenPL } = await load("topbar.js");
+        const shown = positions => {
+          S.state = { positions };
+          renderOpenPL();
+          return [el("#a-pnl-open").textContent, el("#a-pnl-open").title];
+        };
+        const priced = { symbol: "AAA", qty: 10, market_price: 51, unrealized_pl: 10 };
+        const blank = { symbol: "T07", qty: 1000, market_price: null, unrealized_pl: null };
+        return { both: shown([priced, blank]), none: shown([blank, blank]), all: shown([priced]) };
+    """)
+    text, title = out["both"]
+    assert text == "$10" and title.endswith("1 of them has no price right now and isn't counted")
+    text, title = out["none"]
+    assert text == "–" and title.endswith("2 of them have no price right now and aren't counted")
+    assert out["all"][0] == "$10" and "no price" not in out["all"][1]
+
+
+# ---- trading capital ---------------------------------------------------------------------------- #
+def test_the_amount_the_capital_dialog_suggests_can_be_saved(page):
+    """The box is filled in with the account's value in whole dollars: rounded up, it was more than the account holds."""
+    out = page("""
+        const { initTopbar } = await load("topbar.js");
+        initTopbar();
+        const suggested = [];
+        for (const account_value of [1234567.89, 1234567.12]) {
+          answers["/api/capital"] = { ok: true, capital: { account_value, buying_power: 4e6, currency: "CAD", limit: null,
+            mode: "margin", effective: account_value, available: account_value, venue_label: "the account" } };
+          await el("#btn-capital").onclick();
+          const box = el("#modal-body").innerHTML.match(/id="cap-amt"[^>]*value="([^"]+)"/)[1];
+          el("input[name=cap-mode]:checked").value = "amount";
+          el("#cap-amt").value = box;
+          suggested.push(box);
+          await el("#modal-ok").onclick(); await settle();
+        }
+        return { suggested, sent: posted.filter(([url]) => url === "/api/capital").map(([, body]) => body.amount), toasts };
+    """)
+    assert out["suggested"] == ["1234567", "1234567"]
+    assert out["sent"] == [1234567, 1234567] and not any("more than the account" in t for t in out["toasts"])

@@ -36,9 +36,9 @@ def _txt(cik, accession):
     return f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession.replace('-', '')}/{accession}.txt"
 
 
-def _atom(*filings):
+def _atom(*filings, form="4"):
     entries = "".join(
-        f"<entry><title>4 - Insider (Reporting)</title><link href=\"https://www.sec.gov/Archives/edgar/data/{cik}/"
+        f"<entry><title>{form} - Insider (Reporting)</title><link href=\"https://www.sec.gov/Archives/edgar/data/{cik}/"
         f"{acc.replace('-', '')}/{acc}-index.htm\"/><updated>2026-09-15T09:00:00-04:00</updated></entry>"
         for cik, acc in filings)
     return f"<feed xmlns=\"http://www.w3.org/2005/Atom\">{entries}</feed>".encode()
@@ -106,6 +106,35 @@ def test_insider_filings_are_read_once_and_unusual_buying_reaches_the_book(tmp_p
     detail = service.symbol_state("SVCA")
     assert len(detail["filings"]) == 3 and detail["signals"]["buying"]["unusual"]
     assert service.symbol_state("NONE")["signals"] is None
+
+
+def test_the_feeds_other_forms_that_start_with_a_4_are_never_downloaded(tmp_path):
+    """SEC answers type=4 with every form whose name starts with 4: prospectuses, fund documents and amended Form 4s,
+    none of which holds a trade to keep."""
+    def page(*parts):                                    # one page of the feed, its entries of several forms
+        return b"".join(_atom(*filings, form=form) for form, *filings in parts).replace(
+            b"</feed><feed xmlns=\"http://www.w3.org/2005/Atom\">", b"")
+
+    feed = lambda n: LATEST_URL.format(form="4", start=n * 100)
+    sec = FakeSec({
+        feed(0): page(("424B2", (901, "0000000901-26-000001")), ("4", (741, "0000000741-26-000001")),
+                      ("497K", (902, "0000000902-26-000001")), ("4/A", (742, "0000000742-26-000001"))),
+        feed(1): page(("424B2", (901, "0000000901-26-000002")), ("485BPOS", (902, "0000000902-26-000002"))),
+        feed(2): page(("4", (743, "0000000743-26-000001"))),
+        feed(3): _atom(),
+        _txt(741, "0000000741-26-000001"): _form4("SVCF", 741, 641, "Director", "S", 100, "20.00", 900, "2026-09-15"),
+        _txt(743, "0000000743-26-000001"): _form4("SVCF", 743, 641, "Director", "S", 200, "20.00", 800, "2026-09-15"),
+    })
+    service = _service(sec, tmp_path, SignalBook())
+    service.poll_insiders()
+    # a page without a Form 4 doesn't end the walk: the one behind it is found too
+    assert sorted(u for u in sec.asked if u.endswith(".txt")) == [_txt(741, "0000000741-26-000001"),
+                                                                  _txt(743, "0000000743-26-000001")]
+    assert service.report["insiders"]["filings_read"] == 2
+
+    sec.asked.clear()
+    service.poll_insiders()                              # the first page has a Form 4 read before: the walk ends there
+    assert [u for u in sec.asked if u.startswith("https://www.sec.gov/cgi-bin")] == [feed(0)]
 
 
 def test_a_buyers_history_is_read_on_a_later_pass_when_it_couldnt_be_at_first(tmp_path):

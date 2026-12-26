@@ -127,6 +127,8 @@ SESSION_WORDS = {clock.Session.PRE: "pre-market", clock.Session.REGULAR: "regula
                  clock.Session.POST: "after-hours", clock.Session.CLOSED: "closed"}
 #: why a click on a play another click or Autopilot is deciding on is refused (PlayBoard.claim)
 DECIDING = "this play is being decided on this moment - try again in a few seconds"
+#: how much more an entry may risk than the screen showed when it was clicked, as a share of that (approve_play)
+MAX_RISK_OVER_SHOWN = 0.10
 #: why an entry is refused while the open trades can't be read (open_risk_usd)
 OPEN_RISK_UNREAD = ("the open trades couldn't be read, so the risk already open is unknown - nothing is sized "
                     "until they can be")
@@ -1789,7 +1791,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return {"ok": False, "reason": locked}
         try:
             new = self.scan_settings.changed(**changes)
-        except (TypeError, ValueError) as e:
+        except (TypeError, ValueError, OverflowError) as e:            # an infinite number overflows
             return {"ok": False, "reason": str(e)}
         old = self.scan_settings
         if new == old:
@@ -2828,7 +2830,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "size_factor": float(self.size_factor), "decided_by": sizing.decided_by,
                 "caps": list(sizing.caps_hit), "limits": dict(sizing.limits)}
 
-    def approve_play(self, play_id: str, operator: str = "operator") -> Dict[str, Any]:
+    def approve_play(self, play_id: str, operator: str = "operator",
+                     shown: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Send a play's entry. ``shown``: the order as the screen drew it when it was clicked (entry, stop, target,
+        qty) - refused when it is no longer that order (_changed_since_shown). Autopilot shows nothing."""
         # the play is held on the board until this is over: a scan that finds its setup again while the account and the
         # price are read would put a new play in its place, still on offer once this one is sent
         with self._switch_lock, self.board.claim(play_id) as p:
@@ -2847,6 +2852,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             pre = self.assess_play(play_id)
             if not pre.get("ok"):
                 return pre
+            changed = self._changed_since_shown(p, shown)     # after the assessment: it sizes the play as it is now
+            if changed:
+                return {"ok": False, "changed": True, "reason": changed}
             if not pre["can_execute"]:
                 return {"ok": False, "reason": "; ".join(pre["reasons"]) or "not executable"}
             seen: Dict[str, Any] = {}
@@ -2907,6 +2915,31 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if status in {s.value for s in _ACTED_ON}:
             log.warning("%s (play %s) was sent before - it isn't offered or sent again", p.symbol, p.id)
             p.status, p.trade_id = PlayStatus(status), trade["id"] if trade else p.trade_id
+
+    @staticmethod
+    def _changed_since_shown(p: Play, shown: Optional[Mapping[str, Any]]) -> Optional[str]:
+        """Why a click is refused because the play is no longer the order the screen showed, if it isn't. A scan that
+        finds the setup again keeps the play's id and writes its new entry, stop and targets (engine/board.py), so
+        the panel can still show the old ones when Execute is clicked. ``shown`` is what it drew - entry, stop,
+        target, qty; anything it leaves out isn't checked, and None checks nothing (Autopilot, a script). The stop
+        and the first target must be the ones shown, to the cent as the screen draws them, and the dollars at risk
+        no more than MAX_RISK_OVER_SHOWN above what was shown: the size follows the account, which moves a little
+        between the look and the click."""
+        shown = shown or {}
+
+        def drawn(price: Any) -> str:
+            return "none" if price is None else f"{float(price):.2f}"
+
+        for name, now in (("stop", p.stop), ("target", p.primary_target)):
+            if name in shown and drawn(now) != drawn(shown[name]):
+                return (f"the setup changed since you opened it - the {name} is now {drawn(now)}, not the "
+                        f"{drawn(shown[name])} shown. Look again before you send it")
+        if all(shown.get(k) is not None for k in ("entry", "stop", "qty")):
+            risk = float(shown["qty"]) * abs(float(shown["entry"]) - float(shown["stop"]))
+            if not p.dollar_risk <= risk * (1.0 + MAX_RISK_OVER_SHOWN):      # a shown risk that is no number refuses
+                return (f"the order changed since you opened it - it now risks ${p.dollar_risk:,.0f}, not the "
+                        f"${risk:,.0f} shown. Look again before you send it")
+        return None
 
     def _keep_last_look(self, p: Play, why: str, seen: Mapping[str, Any], operator: str) -> None:
         """Keep a last look that refused an entry with its play, and the quote it read: the daily review follows
@@ -3174,6 +3207,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         locked = self._locked()
         if locked:
             return {"ok": False, "reason": locked}
+        t = self.repo.get_trade(trade_id)
+        if t is None or t["status"] != "OPEN":        # its row can still be on the screen; nothing would be managed
+            return {"ok": False, "reason": "that trade isn't in the records any more" if t is None
+                    else "that trade is closed already"}
         self.repo.update_trade_risk(trade_id, managed_exit=bool(on))
         return {"ok": True, "trade_id": trade_id, "managed_exit": bool(on)}
 
@@ -3190,8 +3227,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if t["status"] == "OPEN" and rec["on_current_venue"] and self._account is not None:
             pos = self._account.position(t["symbol"])
             if pos is not None:
-                rec["broker_position"] = {"quantity": pos.quantity, "market_price": round(pos.market_price, 4),
-                                          "unrealized_pl": round(pos.unrealized_pl, 2)}
+                pl = pos.unrealized_pl                       # None: the broker gives no price, so neither is shown
+                rec["broker_position"] = {"quantity": pos.quantity,
+                                          "market_price": None if pl is None else round(pos.market_price, 4),
+                                          "unrealized_pl": None if pl is None else round(pl, 2)}
         return rec
 
     def set_autopilot(self, **kw: Any) -> Dict[str, Any]:
@@ -3222,7 +3261,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if self._venue != "paper":
             return {"ok": False, "reason": f"You're trading on {venue_label(self._venue)} - "
                                            "its balance and positions are kept by the broker."}
-        amount = float(cash) if cash is not None else self.settings.config.account.paper_start_cash
+        amount = self.settings.config.account.paper_start_cash
+        try:                                          # before the simulator is touched: a reset can't be undone
+            if cash is not None:
+                amount = capital.parse_start_cash(cash)
+        except ValueError as e:
+            return {"ok": False, "reason": str(e)}
         removed = self._reset_simulator(amount)
         dropped = self.capital.get("paper", 0.0) > amount
         if dropped:

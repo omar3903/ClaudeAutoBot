@@ -2103,6 +2103,79 @@ def test_resetting_paper_deletes_the_simulators_open_records_only(engine):
     assert engine._account.cash == pytest.approx(50_000)
 
 
+def test_a_reset_to_no_real_balance_is_refused_before_anything_is_wiped(engine, monkeypatch):
+    """The dialog's own minimum isn't enforced by the browser, and a balance that is no number left the account - and
+    every push of it - unreadable until another reset."""
+    tid = _open(engine, "AAPL")
+    client, before = _client(engine, monkeypatch), engine.connections.simulator()._cash
+    for cash in ("-5000", "0", "999.99", "100000001", "1e999", "NaN", '"x"', "[1]"):
+        r = client.post("/api/paper/reset", content=f'{{"cash": {cash}}}', headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and not r.json()["ok"] and "nothing was reset" in r.json()["reason"], cash
+        assert engine.connections.simulator()._cash == before and engine.repo.get_trade(tid), cash
+    assert client.get("/api/state").status_code == 200
+
+
+def test_a_reset_takes_any_balance_from_a_thousand_dollars_or_the_one_in_the_config(engine, monkeypatch):
+    client = _client(engine, monkeypatch)
+    assert client.post("/api/paper/reset", json={"cash": 1000}).json()["cash"] == 1000
+    assert client.post("/api/paper/reset", json={"cash": "250000"}).json()["cash"] == 250000
+    monkeypatch.setattr(engine.settings.config.account, "paper_start_cash", 500.0)      # the owner's own choice
+    assert client.post("/api/paper/reset", json={}).json()["cash"] == 500
+
+
+def test_a_value_of_the_wrong_kind_is_refused_and_changes_nothing(engine, monkeypatch):
+    client = _client(engine, monkeypatch)
+    before = (engine.mode, engine.paper_platform, engine.filters, engine.scan_settings)
+    for route, body in (
+            ("/api/mode", '{"mode": 5}'), ("/api/mode", '{"mode": {"a": 1}}'),
+            ("/api/filters", '{"sides": 5}'), ("/api/filters", '{"timeframes": true}'),
+            ("/api/filters", '{"sectors": [1]}'),
+            ("/api/settings", '{"cycle_minutes": 1e999}'), ("/api/settings", '{"movers": -Infinity}'),
+            ("/api/journal/review", '{"session": 5}'), ("/api/journal/review", '{"session": [1]}'),
+            ("/api/setup/secrets", '{"values": 5}'), ("/api/setup/secrets", '{"values": "x"}'),
+            ("/api/setup/paper-platform", '{"paper_platform": [1]}')):
+        r = client.post(route, content=body, headers={"Content-Type": "application/json"})
+        assert r.status_code == 400 and (r.json().get("reason") or r.json()["detail"]), (route, body)
+        assert (engine.mode, engine.paper_platform, engine.filters, engine.scan_settings) == before, (route, body)
+
+
+def test_asking_for_more_trades_than_a_number_can_hold_is_answered(engine, monkeypatch):
+    _open(engine, "AAPL")
+    client = _client(engine, monkeypatch)
+    assert len(client.get("/api/trades", params={"limit": "9" * 21}).json()["trades"]) == 1
+
+
+def test_a_position_the_broker_gives_no_price_for_isnt_shown_as_a_total_loss(engine, monkeypatch):
+    """IBKR sends a mark of 0, or none, for a stock it has no price for: nothing is known of the position's gain."""
+    from autotradebot.engine import views
+
+    held = [Position("AAA", 1000, 50.0, market_price=0.0), Position("T07", 10, 50.0, market_price=float("nan")),
+            Position("T08", 10, 50.0, market_price=51.0)]
+    account = Account(account_id="SIM", equity=100_000.0, cash=50_000.0, positions=held)
+    rows = [(p["market_price"], p["unrealized_pl"]) for p in views.positions(account)]
+    assert rows == [(None, None), (None, None), (51.0, 10.0)]
+    [aaa, *_] = views.positions(account, {"AAA": (49.0, "2026-01-05T15:00:00+00:00")})
+    assert (aaa["market_price"], aaa["unrealized_pl"]) == (49.0, -1000.0)   # the app's own price does
+
+    tid = _open(engine, "AAA", qty=1000)
+    monkeypatch.setattr(engine, "_account", account)
+    at_broker = engine.trade_record(tid)["broker_position"]
+    assert at_broker == {"quantity": 1000, "market_price": None, "unrealized_pl": None}
+
+
+def test_the_automatic_exit_switch_says_when_there_is_no_open_trade_to_manage(engine):
+    """A record can go, or close, while its row is still on the screen: nothing would be managed, so it isn't a yes."""
+    tid = _open(engine, "AAPL")
+    assert engine.set_trade_managed(tid, False)["ok"] and not engine.repo.get_trade(tid)["managed_exit"]
+    assert engine.set_trade_managed(tid, True)["ok"] and engine.repo.get_trade(tid)["managed_exit"]
+    engine.repo.close_trade(tid, exit_price=101.0, exit_reason="stop")
+    closed = engine.set_trade_managed(tid, False)
+    assert not closed["ok"] and "closed" in closed["reason"] and engine.repo.get_trade(tid)["managed_exit"]
+    engine.repo.delete_trade(tid)
+    gone = engine.set_trade_managed(tid, True)
+    assert not gone["ok"] and "isn't in the records any more" in gone["reason"]
+
+
 def test_a_trade_record_can_be_pulled_up_and_deleted(engine):
     tid = _open(engine, "AAPL")
     rec = engine.trade_record(tid)
@@ -2602,6 +2675,109 @@ def test_an_approval_sends_the_size_re_priced_at_the_last_look_and_says_so(engin
     assert sent == [("T07", 118, 101.05)]
     refused = engine.approve_play(auto.id, operator="autopilot")           # Autopilot's floor is 2: 1.81 is short of it
     assert not refused["ok"] and "Autopilot's minimum of 2" in refused["reason"] and len(sent) == 1
+
+
+def _drawn(engine, p):
+    """The order as the detail panel draws it from an assessment - what its Execute sends along."""
+    a = engine.assess_play(p.id)
+    return {"entry": a["play"]["entry"], "stop": a["play"]["stop"], "target": a["play"]["targets"][0],
+            "qty": a["order_preview"]["qty"]}
+
+
+def _entries_go_out(engine, monkeypatch):
+    """The real assessment and sizing whatever the clock says, and the entries sent as (symbol, shares, stop)."""
+    plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
+    assess, sent = engine.assess_play, []
+    monkeypatch.setattr(engine, "assess_play", lambda pid: {**assess(pid), "can_execute": True, "reasons": [],
+                                                            "order_plan": dict(plan)})
+    monkeypatch.setattr(engine.executor, "execute_play", lambda play, account, **kw: sent.append(
+        (play.symbol, play.suggested_qty, play.stop)) or {"ok": True, "status": "SUBMITTED"})
+    return sent
+
+
+@pytest.mark.parametrize("stop, targets, said", [(90.0, [120.0], "the stop is now 90.00, not the 95.00 shown"),
+                                                 (95.0, [108.0], "the target is now 108.00, not the 110.00 shown")])
+def test_a_click_on_an_order_a_scan_has_changed_since_is_refused(engine, monkeypatch, stop, targets, said):
+    """A scan that finds the setup again keeps the play's id and writes its new prices: the panel may still show the
+    old ones, and what it shows is what the click agreed to."""
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    p = _play("T07")                                                        # entry 100, stop 95, target 110
+    engine.board.replace([p])
+    shown = _drawn(engine, p)
+    again = _play("T07")
+    again.stop, again.targets = stop, targets
+    engine.board.replace([again])
+    assert again.id == p.id                                                 # the same play to the screen
+    out = engine.approve_play(p.id, shown=shown)
+    assert not out["ok"] and out["changed"] and said in out["reason"] and "Look again" in out["reason"]
+    assert sent == [] and engine.board.get(p.id).status.value == "PROPOSED"   # still on offer
+    assert engine.approve_play(p.id, shown=_drawn(engine, p))["ok"]         # looked at again: it goes
+    assert [(s, at) for s, _, at in sent] == [("T07", stop)]
+
+
+def test_a_click_is_refused_when_the_order_now_risks_much_more_than_was_shown(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    p = _play("T07")
+    engine.board.replace([p])
+    shown = _drawn(engine, p)
+    assert shown["qty"] == 120                                              # $600 of risk at $5 a share
+    out = engine.approve_play(p.id, shown={**shown, "qty": 100})            # $500 shown: a fifth more now
+    assert not out["ok"] and out["changed"] and sent == []
+    assert "it now risks $600, not the $500 shown" in out["reason"] and "Look again" in out["reason"]
+    # $550 shown and a stop that moved by less than the screen can show: the account and the candles moved a little
+    assert engine.approve_play(p.id, shown={**shown, "qty": 110, "stop": 95.0004})["ok"]
+    assert sent == [("T07", 120, 95.0)]
+
+
+def test_a_price_that_is_no_number_never_passes_for_the_one_shown(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    p = _play("T07")
+    engine.board.replace([p])
+    shown, nan = _drawn(engine, p), float("nan")
+    for wrong in ({"stop": nan}, {"target": None}, {"entry": nan}, {"qty": nan}, {"qty": 0}):
+        assert engine.approve_play(p.id, shown={**shown, **wrong})["changed"], wrong
+    assert sent == []
+
+
+def _client(engine, monkeypatch):
+    """The dashboard's requests to this engine: an error in a handler comes back as a 500, as the page would see it."""
+    from fastapi.testclient import TestClient
+    from autotradebot.server import security
+    from autotradebot.server.app import create_app
+
+    monkeypatch.setattr(security, "ALLOWED_CLIENTS", security.ALLOWED_CLIENTS | {"testclient"})
+    monkeypatch.setattr(security, "ALLOWED_HOSTS", security.ALLOWED_HOSTS | {"testserver"})
+    app = create_app(lambda settings: None)
+    app.state.engine = engine
+    return TestClient(app, headers={"X-ATB-Request": "1"}, raise_server_exceptions=False)
+
+
+def test_the_approve_route_hands_the_engine_the_order_the_page_drew(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    client = _client(engine, monkeypatch)
+    p, bare = _play("T07"), _play("T08")
+    engine.board.replace([p, bare])
+    shown = _drawn(engine, p)
+    refused = client.post(f"/api/plays/{p.id}/approve", json={**shown, "stop": 96.0})
+    assert refused.status_code == 400 and refused.json()["changed"] and sent == []
+    unread = client.post(f"/api/plays/{p.id}/approve", json={**shown, "stop": "low"})
+    assert unread.status_code == 400 and unread.json()["detail"] == "stop must be a number" and sent == []
+    assert client.post(f"/api/plays/{p.id}/approve", json=shown).json()["ok"]
+    assert client.post(f"/api/plays/{bare.id}/approve").json()["ok"]        # a script that sends no body
+    assert [s for s, _, _ in sent] == ["T07", "T08"]
+
+
+def test_an_approval_that_says_nothing_of_what_it_was_shown_goes_out_as_before(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    sent = _entries_go_out(engine, monkeypatch)
+    p, auto = _play("T07"), _play("T08")
+    engine.board.replace([p, auto])
+    assert engine.approve_play(p.id)["ok"] and engine.approve_play(auto.id, operator="autopilot")["ok"]
+    assert [s for s, _, _ in sent] == ["T07", "T08"]
 
 
 def test_an_entry_keeps_how_it_was_sized_and_which_limit_decided_it(engine, monkeypatch):

@@ -273,6 +273,7 @@ function rowPlay(target) {
 export async function selectPlay(id) {
   S.selected = id;
   drawn = null;
+  const plan = planOf(S.plays.find(x => x.id === id));     // a push that lands during the assessment shows against this
   $$("#plays-body tr").forEach(tr => tr.classList.toggle("selected", tr.dataset.id === id));
   $("#detail-empty").classList.add("hidden");
   const body = $("#detail-body");
@@ -281,21 +282,26 @@ export async function selectPlay(id) {
   const a = await post(`/api/plays/${id}/assess`);
   if (S.selected !== id) return;
   if (!a.ok) { body.innerHTML = `<p class="reasons">${escapeHtml(a.reason || "unavailable")}</p>`; return; }
-  drawDetail(a);
+  drawDetail(a, plan);
 }
 
-/* The detail panel as last drawn: its play's assessment, and the status its row had then. A push or a decision
-   that moves the play on - Autopilot sent it, its order filled or was refused - draws the panel again, so it
-   never offers Execute for a play that has gone out (the app would refuse it as already sent). */
-let drawn = null;                    // {id, a, seen}
+/* The detail panel as last drawn: its play's assessment, and the status and the plan its row had then. A push or
+   a decision that moves the play on - Autopilot sent it, its order filled or was refused - draws the panel again,
+   so it never offers Execute for a play that has gone out (the app would refuse it as already sent). A scan that
+   finds the setup again keeps the play and writes its new prices: the panel is assessed again for those too, so
+   the order it shows is the one Execute sends. */
+let drawn = null;                    // {id, a, seen, plan}
 
-function drawDetail(a) {
+/* What a play's order is built on, as the screen shows it: its entry, stop and first target, to the cent. */
+const planOf = p => p ? [p.entry, p.stop, (p.targets || [])[0]].map(v => num(v)).join("|") : "";
+
+function drawDetail(a, plan) {
   const id = a.play.id, body = $("#detail-body");
-  drawn = { id, a, seen: (S.plays.find(x => x.id === id) || a.play).status };
+  drawn = { id, a, plan, seen: (S.plays.find(x => x.id === id) || a.play).status };
   $("#detail-empty").classList.add("hidden");
   body.classList.remove("hidden");
   body.innerHTML = detailHTML(a);
-  const approveBtn = $("#btn-approve"); if (approveBtn) approveBtn.onclick = () => approve(id);
+  const approveBtn = $("#btn-approve"); if (approveBtn) approveBtn.onclick = () => approve(id, a);
   const rejectBtn = $("#btn-reject"); if (rejectBtn) rejectBtn.onclick = () => reject(id);
   const recordBtn = $("#btn-goto-trade"); if (recordBtn) recordBtn.onclick = () => openRecord(a.play.trade_id);
   const offBtn = $("#btn-strat-off"); if (offBtn) offBtn.onclick = () => switchOff(a.play);
@@ -315,9 +321,9 @@ function hideDetail() {
 
 /* Sent: drawn at once from the row over the assessment - play.decided brings the whole row, with who sent it and
    when - with no request. Back on offer after it had gone out (its order was refused): assessed afresh, as Execute
-   needs. Dismissed in another tab: closed. A panel already showing the play as sent follows only the row's own
-   moves, never a row that lags the assessment - that would step a filled play back, or assess it again and again
-   until the next push. */
+   needs. Moved by a scan while it's on offer: assessed afresh, and said - once a click has gone out, its answer
+   decides instead. Dismissed in another tab: closed. The panel follows only the row's own moves, never a row that
+   lags the assessment - that would step a filled play back, or assess it again and again until the next push. */
 function followSelected() {
   if (!drawn || drawn.id !== S.selected || $("#detail-body").classList.contains("hidden")) return;
   const row = S.plays.find(x => x.id === drawn.id);
@@ -327,8 +333,14 @@ function followSelected() {
   if (row.status === "REJECTED") { if (moved) hideDetail(); }
   else if (isDone(row)) {
     if ((moved || !isDone(was)) && row.status !== was.status)
-      drawDetail({ ...drawn.a, play: { ...was, ...row, evidence: { ...(was.evidence || {}), ...(row.evidence || {}) } } });
-  } else if (moved && isDone(was)) selectPlay(row.id);
+      drawDetail({ ...drawn.a, play: { ...was, ...row, evidence: { ...(was.evidence || {}), ...(row.evidence || {}) } } }, planOf(row));
+  } else if (isDone(was)) { if (moved) selectPlay(row.id); }
+  else if (!pending.has(row.id) && planOf(row) !== drawn.plan) {
+    drawn.plan = planOf(row);
+    if (drawn.plan === planOf(was)) return;          // the assessment was ahead of the push: already on screen
+    toast(`A scan changed the ${row.symbol} setup - the panel now shows the new order`, "warn");
+    selectPlay(row.id);
+  }
 }
 
 /* How many times in a row a day play has shown: on 5-minute candles when Autopilot counts those
@@ -474,17 +486,20 @@ function sparkSvg(values, p) {
 
 /* The panel drawn again from its last assessment, after a click the app refused - the button as it was. */
 function restoreDetail(id) {
-  if (S.selected === id && drawn && drawn.id === id) drawDetail(drawn.a);
+  if (S.selected === id && drawn && drawn.id === id) drawDetail(drawn.a, drawn.plan);
 }
 
-async function approve(id) {
+/* Execute, on the order the panel drew from `a`: that goes along, and the app refuses when it is no longer the
+   order it would send (r.changed) - the panel then shows the new one. */
+async function approve(id, a) {
   if (pending.has(id)) return;                        // one click at a time
   const btn = $("#btn-approve"), dismiss = $("#btn-reject");
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   if (dismiss) dismiss.disabled = true;
   setPending(id, "sending");                          // the row says so at once
   const symbol = (S.plays.find(x => x.id === id) || {}).symbol || "";
-  const r = await post(`/api/plays/${id}/approve`);
+  const p = a.play, order = { entry: p.entry, stop: p.stop, target: (p.targets || [])[0] ?? null, qty: a.order_preview.qty };
+  const r = await post(`/api/plays/${id}/approve`, order);
   pending.delete(id);
   if (r.ok) {
     const where = r.order_session === "EXTENDED" ? " (extended-hours limit)" : "";
@@ -505,7 +520,10 @@ async function approve(id) {
     if (r.already_executed) {
       mergePlay({ id, status: "FILLED", trade_id: r.trade_id || null });
       if (S.selected === id) selectPlay(id);
-    } else { renderPlays(); restoreDetail(id); }      // the row and the panel back as they were
+    } else {
+      if (r.changed && S.selected === id) selectPlay(id);      // the order as it is now, to look at again
+      renderPlays(); restoreDetail(id);               // the row and the panel back as they were
+    }
   }
 }
 

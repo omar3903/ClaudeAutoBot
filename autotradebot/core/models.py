@@ -61,7 +61,7 @@ class Position:
     symbol: str
     quantity: float                     # signed: negative = short
     avg_price: float
-    market_price: float = 0.0
+    market_price: float = 0.0           # 0 = the broker gave no price
     asset_class: AssetClass = AssetClass.EQUITY
 
     @property
@@ -69,8 +69,9 @@ class Position:
         return Side.LONG if self.quantity >= 0 else Side.SHORT
 
     @property
-    def unrealized_pl(self) -> float:
-        return (self.market_price - self.avg_price) * self.quantity
+    def unrealized_pl(self) -> Optional[float]:
+        """None while the broker gives no price: a mark of 0 is no total loss."""
+        return (self.market_price - self.avg_price) * self.quantity if self.market_price > 0 else None
 
 
 @dataclass

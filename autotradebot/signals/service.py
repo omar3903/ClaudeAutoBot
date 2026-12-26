@@ -160,7 +160,10 @@ class SignalService:
         self.bus.publish("signals.updated", report=self.report["insiders"])
 
     def _latest(self) -> List[FilingRef]:
-        """The live feed, page by page, until it reaches filings read before."""
+        """The Form 4 filings of the live feed, page by page, until it reaches ones read before. SEC answers with
+        every form whose name starts with a 4 - prospectuses, fund documents, amended Form 4s (which parse_form4
+        skips) - so the rest are left out here rather than downloaded to find nothing in them. A page of nothing but
+        those doesn't end the walk; an empty one does."""
         refs: List[FilingRef] = []
         for page in range(MAX_FEED_PAGES):
             try:
@@ -168,8 +171,9 @@ class SignalService:
             except Exception as e:  # noqa: BLE001
                 log.debug("SEC live feed page %d: %s", page, e)
                 break
-            refs += batch
-            if not batch or len(self.store.unread(batch)) < len(batch):
+            form4s = [ref for ref in batch if ref.form == "4"]
+            refs += form4s
+            if not batch or len(self.store.unread(form4s)) < len(form4s):
                 break
         return refs
 

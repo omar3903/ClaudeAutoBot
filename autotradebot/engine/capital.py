@@ -198,6 +198,23 @@ def parse_amount(amount: Any) -> float:
     return value
 
 
+#: the balances the simulator can be reset to from the dashboard, in dollars
+START_CASH_RANGE = (1_000.0, 100_000_000.0)
+
+
+def parse_start_cash(value: Any) -> float:
+    """The balance a reset gives the simulator."""
+    try:
+        cash = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Enter the simulator's new balance as a number, like 100000 - nothing was reset.") from None
+    lo, hi = START_CASH_RANGE
+    if not lo <= cash <= hi:                                  # a value that is no number falls outside too
+        raise ValueError(f"The simulator's new balance has to be between ${lo:,.0f} and ${hi:,.0f} - "
+                         "nothing was reset.")
+    return cash
+
+
 def check_fits(value: float, acc: Account, label: str) -> Dict[str, Any]:
     """The account in its own currency, if ``value`` fits in it; else ValueError."""
     worth = in_account_currency(acc)

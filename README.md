@@ -1588,10 +1588,13 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
 * **Execute ✓ Yes** / **Dismiss** (a play's detail panel) — the click shows at once: the row says *sending…*,
   or leaves the table, and a refusal puts it back as it was, with the app's reason. The answer comes as soon
   as the order is out; the account is read and sent a moment later. The panel follows its play: once
-  Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when.
+  Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when, and when a
+  scan changes its entry, stop or target the panel is drawn again with the new order, and says so. Execute sends
+  the order on the screen along: if the stop or the target is no longer the one shown, or the order would now
+  risk over a tenth more than shown, nothing is sent and the panel shows the new order to look at again.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
-* **Reset paper** (simulator only) — reset the balance.
+* **Reset paper** (simulator only) — start again from a balance of $1,000 to $100,000,000.
 * **Exit** / **Exit all** — close one position, or all of them, at the market. A position's Exit says
   *Sending…* and stays off until the app answers.
 * **Quit** — close out, then shut down.
