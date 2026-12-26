@@ -39,6 +39,21 @@ def test_premarket_requires_extended_flag():
     assert "pre-market" in ok["session_label"]
 
 
+def test_an_extended_order_on_ibkr_says_that_no_stop_acts_until_the_open():
+    for session, which in ((Session.PRE, "Pre-market"), (Session.POST, "After-hours")):
+        for venue in ("ibkr-paper", "ibkr-live"):
+            p = plan_order(_play(ext=True), session, CFG, venue=venue)
+            assert p["executable"] and p["order_session"] == "EXTENDED"     # a click may still send it
+            assert p["note"].startswith(which) and "No stop can act before 09:30" in p["note"]
+            assert "98.00" in p["note"] and "exit manager holds" not in p["note"]
+            assert p["bracket_mode"] == "at_open"
+        on_simulator = plan_order(_play(ext=True), session, CFG, venue="paper")
+        assert "exit manager holds the stop (98.00)" in on_simulator["note"]    # it works its stops in any session
+        assert on_simulator["bracket_mode"] == "managed"
+    regular = plan_order(_play(ext=True), Session.REGULAR, CFG, venue="ibkr-paper")
+    assert (regular["note"], regular["bracket_mode"]) == ("", "native")
+
+
 def test_market_order_type_regular():
     cfg = SimpleNamespace(**{**CFG.__dict__, "default_order_type": "MARKET"})
     p = plan_order(_play(), Session.REGULAR, cfg)

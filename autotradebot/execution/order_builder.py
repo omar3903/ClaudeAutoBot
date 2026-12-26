@@ -54,8 +54,10 @@ def crossing_limit(touch: float, side: Side, offset_bps: float, cap: Optional[fl
     return round(limit, places) if limit <= touch + 1e-9 else None
 
 
-def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
-    """What order would we send right now? ``executable`` gates the UI."""
+def plan_order(play: Play, session: Session, cfg, venue: str = "") -> Dict[str, Any]:
+    """What order would we send right now? ``executable`` gates the UI. ``venue``: where it goes (brokers/venues.py) -
+    before the open and after the close the simulator still works a stop, and IBKR doesn't: its own stop orders
+    trigger in the regular session only, and the app sends it no exit outside that (Executor._exchange_closed)."""
     offset = float(getattr(cfg, "limit_offset_bps", 5.0))
     want = str(getattr(cfg, "default_order_type", "LIMIT")).upper()
     bracket_cfg = bool(getattr(cfg, "bracket_orders", True))
@@ -79,6 +81,8 @@ def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
 
     if session.is_extended:
         which = "pre-market" if session is Session.PRE else "after-hours"
+        on_ibkr = str(venue or "").startswith("ibkr")
+        opens = "09:30" if session is Session.PRE else "09:30 on the next trading day"
         return {
             "executable": True,
             "order_type": "LIMIT",
@@ -87,8 +91,12 @@ def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
             "limit_price": _marketable_limit(play, offset),
             "stop_price": None,
             "tif": "DAY",
-            "bracket_mode": "managed",
-            "note": (f"{which.capitalize()} orders are limit-only and cannot carry a "
+            "bracket_mode": "at_open" if on_ibkr else "managed",
+            "note": (f"{which.capitalize()} orders are limit-only. No stop can act before {opens}: IBKR's own stop "
+                     f"orders and the app's exits both wait for the regular session. If the price goes through the "
+                     f"stop ({play.stop:.2f}) before then, the position is held until the open, however far it goes."
+                     if on_ibkr else
+                     f"{which.capitalize()} orders are limit-only and cannot carry a "
                      f"native stop. The automatic exit manager holds the stop "
                      f"({play.stop:.2f}) and target ({(play.primary_target or 0):.2f}) instead."),
         }

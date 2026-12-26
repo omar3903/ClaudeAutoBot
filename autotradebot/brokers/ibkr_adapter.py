@@ -860,9 +860,21 @@ class IbkrBroker(BrokerAdapter):
         def first(*tags: str) -> float:
             return next((x for x in (_num(summary.get(t)) for t in tags) if x), 0.0)
 
+        def reported(*tags: str) -> Optional[float]:
+            """The first of these the account reports, a 0 included, or None when it reports none of them: a buying
+            power of 0 is no room for a new position, not a figure to look for elsewhere."""
+            for t in tags:
+                try:
+                    x = float(summary[t])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(x):
+                    return x
+            return None
+
         in_base = {"equity": first("NetLiquidation", "EquityWithLoanValue"),
                    "cash": first("TotalCashValue", "CashBalance", "AvailableFunds"),
-                   "buying_power": first("BuyingPower", "AvailableFunds", "ExcessLiquidity")}
+                   "buying_power": reported("BuyingPower", "AvailableFunds", "ExcessLiquidity")}
         if base == "USD":
             usd_per_base: Optional[float] = 1.0
         elif base_per_usd > 0:
@@ -886,7 +898,7 @@ class IbkrBroker(BrokerAdapter):
             account_id=str(acct or "ibkr"),
             equity=round(in_base["equity"] * k, 2),
             cash=round(in_base["cash"] * k, 2),
-            buying_power=round(in_base["buying_power"] * k, 2),
+            buying_power=None if in_base["buying_power"] is None else round(in_base["buying_power"] * k, 2),
             positions=positions,
             base_currency=base,
             usd_per_base=k,

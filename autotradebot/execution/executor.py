@@ -741,7 +741,7 @@ class Executor(ProtectiveStops):
             return {"ok": False, "reason": "position size is zero (risk budget / buying power)"}
 
         if plan is None:
-            plan = plan_order(play, clock.current_session(), self.cfg)
+            plan = plan_order(play, clock.current_session(), self.cfg, venue=self.venue)
         if not plan.get("executable"):
             return {"ok": False, "reason": plan.get("reason", "not executable in this session")}
 

@@ -73,7 +73,7 @@ from ..indicators import ta
 from ..persistence.db import init_db
 from ..persistence.repository import Repository, trade_id_of
 from ..risk.pdt_guard import PdtGuard
-from ..risk.position_sizing import SizingResult, liquidity_cap, size_play
+from ..risk.position_sizing import PRACTICE_POSITION_LABEL, SizingResult, liquidity_cap, size_play
 from ..research.features import play_features
 from ..research.model import Scorer, risk_factor
 from ..research.history import IntradayHistory
@@ -89,7 +89,7 @@ from .chart import (INTRADAY_MAX_SESSIONS, TRADE_CANDLES_TTL_S, candle_request, 
 from .market_regime import MarketRegime
 from ..scanner.noise import LABELS as NOISE_LABELS
 from ..scanner import schedule
-from ..scanner.evaluator import prev_close_known
+from ..scanner.evaluator import last_session, prev_close, prev_close_known
 from ..scanner.filters import TradeFilters
 from ..scanner.scanner import BENCHMARK, Scanner, ScanResult
 from ..scanner.schedule import ScanSettings
@@ -297,6 +297,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._gateway_down_since: Optional[dt.datetime] = None
         self._gateway_late_on: Optional[dt.date] = None
         self._account: Optional[Account] = None
+        #: what open_losses_usd couldn't measure as it should on its last reading, in words ("" = nothing)
+        self.open_losses_note: str = ""
         self._account_at = 0.0
         self._account_warned_at = float("-inf")     # the last time a failing account read was logged
         # set to have the snapshot loop read the account now rather than at its next turn - after an order
@@ -707,6 +709,59 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             if entry and stop:
                 total += abs(entry - stop) * abs(float(t.get("quantity") or 0.0))
         return total + working
+
+    def open_losses_usd(self) -> Optional[float]:
+        """What the open trades on the account orders go to have lost today, in US dollars, as a positive number -
+        what Autopilot's daily loss stop counts beside the trades already closed (AutoPilot.daily_loss_reason).
+        Each record is measured from its own entry when it was opened since the last session's close, and from that
+        close when it was carried over: a loss made last week is not today's, and counted from the entry it would
+        stop Autopilot every day the position is held. It is measured to the broker's mark for its stock - the
+        account's own figure, not the app's last-seen price, which may be a thin print nothing may act on. A record
+        that is up on the day counts as nothing - an open gain can still be given back, so it offsets no loss -
+        except within a pair, whose two legs are one position and are netted.
+        A carried record whose previous close isn't known (scanner/evaluator.py prev_close) counts from its entry,
+        a pair with such a leg from both entries: the whole loss, which errs on the side of stopping. One the
+        account shows no mark for can't be measured and is left out, a pair with such a leg whole. Both are named in
+        ``open_losses_note``, so neither happens in silence. None when the open trades can't be read."""
+        try:
+            opens = self.repo.open_trades()
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the open trades for the open losses", exc_info=True)
+            self.open_losses_note = ""
+            return None
+        marks = {pos.symbol: float(pos.market_price or 0.0) for pos in (self._account.positions if self._account else [])}
+        day, market = clock.session_date(), self.md.cached_intraday(BENCHMARK)   # its sessions are the market's
+        before = last_session(day, market)
+        closed_at = dt.datetime.combine(before, clock.regular_close_time(before), tzinfo=clock.NY)
+        today: Dict[str, float] = {}                      # per position: its P/L today, and since its entry
+        since_entry: Dict[str, float] = {}
+        unmarked: set = set()
+        no_mark: set = set()                              # the symbols open_losses_note names
+        no_close: Dict[str, set] = {}
+        for t in opens:
+            if (t.get("broker") or "paper") != self._venue or t.get("other_account"):
+                continue
+            symbol = str(t.get("symbol") or "")
+            entry, mark = float(t.get("entry_price") or 0.0), marks.get(symbol, 0.0)
+            qty = abs(float(t.get("quantity") or 0.0))
+            key = f"pair:{t['pair_id']}" if t.get("pair_id") else str(t.get("id"))
+            if entry <= 0 or mark <= 0 or qty <= 0:
+                unmarked.add(key)                         # half a pair is no reading of the pair
+                if mark <= 0:
+                    no_mark.add(symbol)
+                continue
+            base, entered = entry, _utc(t.get("entry_time"))
+            if entered is not None and entered < closed_at:
+                close = prev_close(self.md.daily_frame(symbol), self.md.cached_intraday(symbol), day, market)
+                if close is None:
+                    no_close.setdefault(key, set()).add(symbol)
+                base = close or entry
+            sign = -1.0 if t.get("side") == "SHORT" else 1.0
+            today[key] = today.get(key, 0.0) + (mark - base) * qty * sign
+            since_entry[key] = since_entry.get(key, 0.0) + (mark - entry) * qty * sign
+        lost = {key: since_entry[key] if key in no_close else pl for key, pl in today.items() if key not in unmarked}
+        self.open_losses_note = _unmeasured(no_mark, {s for key in lost for s in no_close.get(key, ())})
+        return -sum(pl for pl in lost.values() if pl < 0)
 
     def _risk_used(self, open_risk: Optional[float], sized_on: Account) -> float:
         """open_risk_usd() as sizing takes it: when the open trades couldn't be read (None), the whole open-risk
@@ -2747,7 +2802,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                                   self._risk_used(open_risk, sized_on))
         decision = self.pdt.assess(acc, p)
         session = clock.current_session()
-        plan = plan_order(p, session, cfg.execution)
+        plan = plan_order(p, session, cfg.execution, venue=self._venue)
 
         reasons: List[str] = []
         # a refusal that clears by itself - room under the open-risk ceiling frees as trades close, a read that
@@ -2776,10 +2831,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     and "risk budget too small for one share" in sizing.caps_hit else "")
             reasons.append("the position size factor is 0, so new positions are sized at nothing"
                            if self.size_factor <= 0
+                           # (caps_hit names every cap that cut the count, decided_by the one that took it to nothing)
+                           else self._no_buying_power_reason(p, sizing) if sizing.decided_by == "buying_power"
                            else f"{p.symbol} already takes up the {cfg.risk.max_symbol_pct_of_equity:.0f}% of equity "
                            "allowed in one stock" if "max exposure per stock" in sizing.caps_hit
                            else self._too_thin_reason(p, cfg.risk) if liquidity_cap(p, cfg.risk) == 0
                            else self._no_room_reason(p) if "trading capital" in sizing.caps_hit
+                           else self._practice_cap_reason(p, sizing)
+                           if PRACTICE_POSITION_LABEL in sizing.caps_hit and not sizing.limits["per_position"]["shares"]
                            else full or "position size rounds to zero for this risk budget")
             waits = full if reasons[-1] == full else ""
         if p.reward_risk < cfg.risk.min_reward_risk and p.kind.value != "FUNDAMENTAL":
@@ -2817,7 +2876,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return size_play(p, sized_on, self.settings.config.risk, open_risk_used=open_risk,
                          symbol_notional=self.exposure_by_symbol().get(p.symbol, 0.0),
                          risk_pct=self._play_risk_pct(p), risk_why=self.strategy_risk_why(p.strategy),
-                         size_factor=self.size_factor)
+                         size_factor=self.size_factor, practice_position=self.practice_position(p.strategy))
 
     def _sizing_record(self, sizing: SizingResult) -> Dict[str, Any]:
         """How an entry was sized, for the entry context its trade keeps (_entry_context): the shares, their risk
@@ -2954,6 +3013,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self.repo.record_play(p)                      # a setup the next scans don't find again keeps it too
         except Exception:  # noqa: BLE001
             log.debug("could not keep the last look at %s", p.id, exc_info=True)
+
+    @staticmethod
+    def _practice_cap_reason(p: Play, sizing: SizingResult) -> str:
+        """Why a play sized to nothing under the smaller position cap of a setup at practice size: one share costs
+        more than it allows."""
+        cap = sizing.limits.get("per_position") or {}
+        return (f"one {p.symbol} share costs more than the ${float(cap.get('usd') or 0.0):,.0f} a position of an "
+                f"unproven setup may hold - practice size is {float(cap.get('pct') or 0.0):g}% of the trading capital "
+                "at most (risk.practice_position_pct)")
+
+    @staticmethod
+    def _no_buying_power_reason(p: Play, sizing: SizingResult) -> str:
+        """Why a play sized to nothing by the buying power: what is left doesn't pay for one share."""
+        left = float((sizing.limits.get("buying_power") or {}).get("usd") or 0.0)
+        return f"the buying power left (${left:,.0f}) doesn't cover one {p.symbol} share at ${p.entry:,.2f}"
 
     @staticmethod
     def _too_thin_reason(p: Play, risk) -> str:
@@ -3277,7 +3351,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if locked:
             return {"ok": False, "reason": locked}
         want_on = kw.get("enabled")
-        st = self.autopilot.configure(**kw)
+        try:
+            st = self.autopilot.configure(**kw)
+        except ValueError as e:                 # refused as a whole, nothing changed
+            return {"ok": False, "reason": str(e)}
         self._settings_changed()
         note = ""
         if want_on and self.mode == "live" and not st["allow_live"]:
@@ -3290,7 +3367,22 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     f">= {st['min_confidence']:.2f} confidence. Exits stay automatic.")
         elif want_on is False:
             note = "Autopilot OFF - back to click-to-enter. Open trades keep their automatic exits."
+        said = [n for n in st["limit_notes"] if n not in st["start_notes"]]
+        if said:
+            # a limit asked for outside its range: said, with what it was set to instead (not again what the saved
+            # ones were brought to at the start - the dashboard keeps those until they are saved)
+            note = (note + " " if note else "") + " ".join(said)
         return {"ok": True, "autopilot": st, "note": note}
+
+    def rearm_autopilot(self) -> Dict[str, Any]:
+        """The owner re-arms Autopilot after its several-session loss stop (AutoPilot.rearm)."""
+        locked = self._locked()
+        if locked:
+            return {"ok": False, "reason": locked}
+        out = self.autopilot.rearm()
+        if out.get("ok"):
+            self._settings_changed()
+        return {**out, "autopilot": self.autopilot.status()}
 
     def reset_paper(self, cash: Optional[float] = None) -> Dict[str, Any]:
         locked = self._locked()
@@ -3581,6 +3673,22 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         left the board."""
         p = self.board.get(play_id)
         return None if p is None else self._decorate(p)
+
+
+def _unmeasured(no_mark: set, no_close: set) -> str:
+    """TradingEngine.open_losses_usd's note on the stocks it couldn't measure as it should: the ones the account shows
+    no price for, and the ones carried over whose previous close isn't known. "" when there are none."""
+    said = []
+    if no_close:
+        names, one = ", ".join(sorted(no_close)), len(no_close) == 1
+        said.append(f"{names} {'was' if one else 'were'} carried over from an earlier session and "
+                    f"{'its' if one else 'their'} previous close isn't known, so all "
+                    f"{'it has' if one else 'they have'} lost since entry is counted")
+    if no_mark:
+        names, one = ", ".join(sorted(no_mark)), len(no_mark) == 1
+        said.append(f"the account shows no price for {names}, so what {'it is' if one else 'they are'} losing isn't "
+                    "counted")
+    return "; ".join(said)
 
 
 def _utc(value: Any) -> Optional[dt.datetime]:

@@ -82,7 +82,7 @@ class Account:
     account_id: str
     equity: float = 0.0                  # net liquidation value
     cash: float = 0.0
-    buying_power: float = 0.0
+    buying_power: Optional[float] = None    # None = the broker reported none; 0 and below = nothing is left
     day_trade_buying_power: float = 0.0
     is_cash_account: bool = False
     round_trips: int = 0                 # broker-reported day trades in last 5 sessions

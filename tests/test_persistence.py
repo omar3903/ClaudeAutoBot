@@ -93,6 +93,60 @@ def test_a_refusal_noted_on_a_play_row_outlasts_the_scans_and_the_approval_that_
     assert repo.get_play(unlogged.id)["evidence"]["autopilot_refused"] == note
 
 
+def test_the_first_refusal_of_a_session_is_kept_on_the_play_row_and_the_first_stands(repo):
+    import dataclasses
+
+    from autotradebot.scanner.scanner import ScanResult
+
+    p, unlogged = _play(symbol="RFC"), _play(symbol="RFD")
+    repo.record_play(p)
+    first = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "confidence",
+             "reason": "confidence 0.55 < 0.60", "confidence": 0.55, "reward_risk": 2.0, "confirmations": 1, "noise": []}
+    assert repo.note_first_refusals({p.id: first, unlogged.id: first}) == [p.id]    # only a row a scan has logged
+    assert repo.get_play(unlogged.id) is None                                   # nothing is added to the log for it
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    later = {**first, "at": "2026-03-02T10:15:00-05:00", "gate": "day_cap", "reason": "daily auto-trade cap (3) reached"}
+    assert repo.note_first_refusals({p.id: later}) == [p.id]                    # settled: the session's first stands
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    again = dataclasses.replace(p, confirmations=2, evidence={})                # the next scan writes the row again
+    repo.record_scan(ScanResult(kind="cycle", plays=[again]), plays=[again])
+    row = repo.get_play(p.id)
+    assert row["evidence"]["autopilot_first_refusal"] == first and row["confirmations"] == 2
+    repo.note_refusal(p, {"stage": "last look", "reason": "the spread is too dear to cross"})
+    row = repo.get_play(p.id)["evidence"]                                       # the two notes sit side by side
+    assert row["autopilot_first_refusal"] == first and row["autopilot_refused"]["stage"] == "last look"
+
+    next_session = {**first, "session": "2026-03-03", "gate": "unproven"}       # a play still on offer the next session
+    assert repo.note_first_refusals({p.id: next_session}) == [p.id]
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]["gate"] == "unproven"
+    assert repo.note_first_refusals({}) == []
+
+
+def test_a_saved_first_refusal_of_a_play_that_was_only_waiting_gives_way_to_the_first_verdict(repo):
+    p = _play(symbol="RFE")
+    repo.record_play(p)
+    waiting = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "unconfirmed",
+               "reason": "not confirmed yet - seen on 1 of 2 five-minute candles in a row", "confirmations": 1}
+    full = {**waiting, "at": "2026-03-02T09:50:00-05:00", "gate": "positions_full", "confirmations": 2,
+            "reason": "max concurrent auto positions (2) reached"}
+    kept = lambda: repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]  # noqa: E731
+    assert repo.note_first_refusals({p.id: waiting}) == [p.id] and kept() == waiting
+    again = {**waiting, "at": "2026-03-02T09:46:00-05:00"}                      # still waiting (after a restart, say)
+    assert repo.note_first_refusals({p.id: again}) == [p.id] and kept() == waiting
+    assert repo.note_first_refusals({p.id: full}) == [p.id] and kept() == full
+    for later in (waiting, {**full, "gate": "day_cap"}):                        # the first verdict stands
+        assert repo.note_first_refusals({p.id: later}) == [p.id] and kept() == full
+
+    swing = _play(symbol="RFS")                                                 # one that waited for the open instead
+    repo.record_play(swing)
+    closed = {**waiting, "at": "2026-03-02T08:45:00-05:00", "gate": "session"}
+    for note, stands in ((closed, closed), (waiting, closed), (full, full), (closed, full)):
+        repo.note_first_refusals({swing.id: note})
+        assert repo.get_play(swing.id)["evidence"]["autopilot_first_refusal"] == stands
+
+
 def test_closed_trades_are_counted_by_type_as_a_profit_a_loss_or_even(repo):
     before = repo.pnl_summary()["by_type"]          # other tests share this database: count what this one adds
 
@@ -334,7 +388,7 @@ def test_day_trades_are_counted_for_the_venue_asked_for(repo):
     assert added == {"paper": 1, "ibkr-paper": 1, "ibkr-live": 2, None: 4}
 
     # the account snapshot keeps its own venue's count
-    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")
+    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")            # (no buying power reported)
     with session_scope() as s:
         row = s.execute(select(AccountSnapshot).where(AccountSnapshot.broker == "ibkr-live")
                         .order_by(AccountSnapshot.id.desc())).scalars().first()

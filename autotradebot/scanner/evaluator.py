@@ -127,6 +127,22 @@ def prev_close_known(daily: Optional[pd.DataFrame], intraday: Optional[pd.DataFr
     return intraday is not None and bool(len(intraday)) and bool((intraday.index.date == last).any())
 
 
+def prev_close(daily: Optional[pd.DataFrame], intraday: Optional[pd.DataFrame], day: dt.date,
+               *frames: Any) -> Optional[float]:
+    """The close of the session before ``day``: the daily store's, or the last of that session's 5-minute bars when
+    the store misses it - from ``intraday`` that reaches ``day`` only: bars read during that session and not since
+    end before its close. None when neither has it: an older session's close is never given in its place."""
+    last = last_session(day, intraday, *frames)
+    if not stale_daily(daily, day, last=last):
+        close = float(daily["close"][daily.index.date < day].iloc[-1])
+    elif intraday is not None and len(intraday) and intraday.index[-1].date() >= day:
+        candle = _session_candle(intraday, last, intraday.index.tz)
+        close = float(candle["close"].iloc[-1]) if candle is not None else 0.0
+    else:
+        return None
+    return close if close > 0 else None
+
+
 def _first_today(key: str) -> bool:
     """Whether ``key`` - a setup that failed, or _NO_PREV_CLOSE - comes up for the first time this session (and
     marks it): its first time is logged louder than the rest."""
