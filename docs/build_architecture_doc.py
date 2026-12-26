@@ -1093,7 +1093,8 @@ def build() -> str:
          "play refused for want of room under the open-risk ceiling alone is asked again on the next pass",
          "risk.*, max_gross_exposure_pct"),
         ("the last look", "at the live quote (a stream's when it ticked in the last 2 s, else a snapshot - the log "
-         "says which, and how old): refused when the price is already at or through the stop, the spread is "
+         "says which, and how old): refused when the price is already at or through the stop, live data has no price "
+         "on the side the entry pays, the spread is "
          "over 0.10R of the risk or the price has run 0.25R past the entry; within that the limit is priced off "
          "the quote and judged again there - re-sized at that price (never above the order preview's shares), "
          "and refused when it sizes to nothing or its reward:risk to the first target falls under the floor (the "

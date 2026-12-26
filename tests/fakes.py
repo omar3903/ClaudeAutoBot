@@ -173,7 +173,8 @@ class FakeGateway:
         return Account(account_id="DU1234567", equity=self.equity, cash=self.equity, buying_power=2 * self.equity)
 
     def get_quote(self, symbol: str) -> Quote:
-        return quote_from_price(symbol, float(intraday_bars(symbol)["close"].iloc[-1]))
+        q = quote_from_price(symbol, float(intraday_bars(symbol)["close"].iloc[-1]))
+        return dataclasses.replace(q, made_up=())           # IBKR quotes both sides
 
     def history_many(self, requests: Mapping[str, Tuple[str, str]],
                      con_ids: Optional[Mapping[str, int]] = None, end=None, rth: bool = True) -> Dict[str, pd.DataFrame]:

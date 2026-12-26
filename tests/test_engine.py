@@ -2202,15 +2202,71 @@ def test_the_chase_is_measured_where_the_entry_pays_and_the_limit_never_goes_bey
     assert engine._chase_check(short, plan) is None and plan["limit_price"] == 98.75
 
 
-def test_a_quote_with_one_side_missing_is_priced_off_its_last_trade_as_before(engine, monkeypatch):
+def test_a_quote_missing_the_side_the_entry_doesnt_pay_is_priced_off_its_last_trade_as_before(engine, monkeypatch):
     engine._refresh_account()
     p = _play("T07")
     p.suggested_qty = 10
-    _quoted(engine, monkeypatch, bid=0.0, ask=0.0, last=100.5)              # no bid or ask on the quote
+    _quoted(engine, monkeypatch, bid=0.0, ask=100.52, last=100.5)           # nobody bids: no spread to judge
+    plan, seen = _limit_plan(), {}
+    assert engine._chase_check(p, plan, seen) is None and plan["limit_price"] == 100.55
+    assert seen["spread_bps"] is None and seen["bid"] is None and seen["ask"] == 100.52
+    _quoted(engine, monkeypatch, bid=0.0, ask=102.1, last=102.0)            # ...and the run is the last trade's
+    assert "the price (102.00) has run 0.40R past the entry" in engine._chase_check(p, _limit_plan())
+
+
+def test_an_entry_whose_own_side_nobody_quotes_is_refused_on_live_data_and_no_made_up_price_is_kept(engine, monkeypatch):
+    from autotradebot.brokers.ibkr_adapter import _quote_from_ticker
+
+    def ibkr(bid, ask):                                                     # as IBKR sends it: NaN for no price
+        tk = SimpleNamespace(bid=bid, ask=ask, last=100.5, close=99.0, volume=1000.0,
+                             time=dt.datetime.now(dt.timezone.utc))
+        monkeypatch.setattr(engine.md, "quote", lambda s: _quote_from_ticker(s, tk, "snapshot"))
+
+    engine._refresh_account()
+    engine.md.attach(SimpleNamespace(quotes_from_bars=False, name="fake"))
+    p, nan = _play("T07"), float("nan")
+    p.suggested_qty = 10
+    short = Play(symbol="T08", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                 timeframe=Timeframe.INTRADAY, entry=101.0, stop=106.0, targets=[90.0], suggested_qty=10)
+
+    ibkr(bid=100.40, ask=nan)                                               # limit-up, say: the offers are gone
+    plan, seen = _limit_plan(), {}
+    assert engine._chase_check(p, plan, seen) == (
+        "there is no live ask for T07 right now (its last price is 100.50), so what this buy would pay isn't known - "
+        "not entering blind")
+    assert plan["limit_price"] == 100.05                                    # a refusal re-prices nothing
+    assert (seen["bid"], seen["ask"], seen["spread_bps"], seen["mid"]) == (100.4, None, None, 100.5)
+    assert engine._chase_check(short, {**_limit_plan(), "limit_price": 100.95}) is None   # a short sells to the bid
+
+    ibkr(bid=nan, ask=100.60)
+    why = engine._chase_check(short, {**_limit_plan(), "limit_price": 100.95})
+    assert "there is no live bid for T08" in why and "what this short sale would get isn't known" in why
+
+    ibkr(bid=100.40, ask=100.60)                                            # both sides quoted: priced off the ask
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.66
+
+
+def test_an_entry_is_refused_on_live_data_when_only_a_candles_price_is_left(engine, monkeypatch):
+    import pandas as pd
+
+    def refused(symbol):
+        raise RuntimeError("IBKR has no price for T07 (real-time data)")
+
+    frame = pd.DataFrame({"open": [100.4], "high": [100.6], "low": [100.3], "close": [100.5], "volume": [1000.0]},
+                         index=pd.DatetimeIndex([dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)]))
+    source = SimpleNamespace(quotes_from_bars=False, name="fake", get_quote=refused,
+                             history_many=lambda requests, con_ids=None, **kw: {s: frame for s in requests})
+    engine._refresh_account()
+    engine.md.attach(source)
+    p = _play("T07")
+    p.suggested_qty = 10
+    seen = {}
+    assert "there is no live ask for T07 right now" in engine._chase_check(p, _limit_plan(), seen)
+    assert (seen["quote_source"], seen["bid"], seen["ask"], seen["spread_bps"]) == ("candle", None, None, None)
+    source.quotes_from_bars = True                                          # delayed data has only candles, as before
     plan = _limit_plan()
     assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.55
-    _quoted(engine, monkeypatch, bid=100.4, ask=0.0, last=102.0)            # ...and the run is the last trade's
-    assert "the price (102.00) has run 0.40R past the entry" in engine._chase_check(p, _limit_plan())
 
 
 def test_on_delayed_data_an_entry_is_priced_off_the_last_trade_as_before(engine, monkeypatch):

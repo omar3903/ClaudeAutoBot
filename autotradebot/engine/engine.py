@@ -2806,9 +2806,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
           inside the spread, and a limit priced off it often rests there, fills in part and leaves the
           shares it bought waiting for their stop. So the run is measured at the touch, and the limit
           goes ``limit_offset_bps`` beyond the touch (order_builder.crossing_limit) - never beyond the
-          entry plus max_chase_r of the risk. A quote with one side missing, or a crossed one, is
-          priced off its last trade, as before - and so is every quote on delayed data, whose bid and
-          ask are as old as its last trade and no better a guide.
+          entry plus max_chase_r of the risk. With no price on the side it pays, the entry is refused:
+          neither what it would cost nor its spread is known. A side IBKR gave no price for, or a quote
+          read off a candle, comes with a made-up one (Quote.made_up), which counts as missing. A quote
+          with only the other side missing, or a crossed one, is priced off its last trade, as before -
+          and so is every quote on delayed data, whose bid and ask are as old as its last trade and no
+          better a guide.
 
         With no price source attached there is nothing to check (and no plays to take). With one
         attached, an entry whose price can't be read is refused - an order is never sent blind.
@@ -2833,12 +2836,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return blind
         if px <= 0:
             return blind
-        bid, ask = float(q.bid or 0.0), float(q.ask or 0.0)
+        made_up = getattr(q, "made_up", ())              # a side nobody quoted: no price to trade at, nor a spread
+        bid = 0.0 if "bid" in made_up else float(q.bid or 0.0)
+        ask = 0.0 if "ask" in made_up else float(q.ask or 0.0)
         spread = ask - bid if 0 < bid < ask else 0.0
         mid = (bid + ask) / 2.0 if spread else px
         source, age_ms = _quote_origin(q)
-        log.info("entry check for %s on a %s quote %s old: last %.4f, bid %.4f, ask %.4f (%s data)", p.symbol,
-                 source, f"{age_ms} ms" if age_ms is not None else "of unknown age", px, bid, ask,
+        log.info("entry check for %s on a %s quote %s old: last %.4f, bid %s, ask %s (%s data)", p.symbol,
+                 source, f"{age_ms} ms" if age_ms is not None else "of unknown age", px,
+                 f"{bid:.4f}" if bid > 0 else "none", f"{ask:.4f}" if ask > 0 else "none",
                  "live" if live else "delayed")
         if seen is not None:
             seen.update(mid=round(mid, 4), bid=bid or None, ask=ask or None, live=live,
@@ -2847,6 +2853,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         sign = 1.0 if p.side is Side.LONG else -1.0
         if (px - float(p.stop)) * sign <= 0:
             return f"the price ({px:.2f}) is already through the stop {p.stop:.2f} - the setup is void"
+        side, pays = ("ask", ask) if p.side is Side.LONG else ("bid", bid)
+        if live and pays <= 0:
+            return (f"there is no live {side} for {p.symbol} right now (its last price is {px:.2f}), so what this "
+                    f"{'buy would pay' if p.side is Side.LONG else 'short sale would get'} isn't known - not entering "
+                    f"blind")
         max_spread = float(getattr(cfg, "max_spread_r", 0.0) or 0.0)
         if live and max_spread > 0 and spread / risk > max_spread:
             return (f"the spread ({bid:.2f} x {ask:.2f}) is {spread / risk:.2f}R of this trade's risk - too dear to "

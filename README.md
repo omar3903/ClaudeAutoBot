@@ -1037,9 +1037,11 @@ short** - whenever the quote has both sides: the last trade can sit anywhere ins
 limit priced off it often rests there, fills in part and leaves the shares it
 bought waiting for their stop. So the run is measured at the ask (the bid), and
 the limit goes `limit_offset_bps` (5) beyond it, rounded to the cent away from
-it and never beyond the entry plus `max_chase_r` of the risk; a quote with one
-side missing, and any quote on delayed data, is priced off its last trade as
-before. The entry is judged again at that price: it is re-sized there (the risk budget over the wider distance to the stop,
+it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
+live ask (for a short, no bid) - the offers are gone, or its quote was refused and
+only a candle's price is left - the entry is refused: nothing says what it would
+pay, or how wide the spread is. A quote with only the other side missing, and any
+quote on delayed data, is priced off its last trade as before. The entry is judged again at that price: it is re-sized there (the risk budget over the wider distance to the stop,
 the per-position cap at the price paid), so the shares that go out can be fewer
 than the order card's - never more - and it is refused when that comes to nothing
 or when its reward:risk to the first target falls under the floor —
