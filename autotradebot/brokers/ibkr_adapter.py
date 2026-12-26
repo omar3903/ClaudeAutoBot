@@ -1718,11 +1718,13 @@ def _price(value) -> Optional[float]:
 def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
     """The quote a Ticker holds - the one reading a snapshot and a stream both go through, so the two give the
     same price. Call it on the loop thread, where ib_async writes the Ticker: read from another thread, the
-    price could come from one packet and the spread from the next. None when there is no price to give."""
+    price could come from one packet and the spread from the next. A side IBKR gives no price for is filled in
+    around the last one and marked so (Quote.made_up). None when there is no price to give."""
     last = _price(tk.last) or _price(tk.close) or _price(getattr(tk, "marketPrice", None))
     bid, ask = _price(tk.bid), _price(tk.ask)
     if not last and not (bid and ask):
         return None                   # no price at all, or one side of the book and no trade to make up the other
+    made_up = tuple(name for name, side in (("bid", bid), ("ask", ask)) if not side)
     spread = max(0.01, (last or bid or ask) * 0.0005)
     bid = bid or round(last - spread, 2)
     ask = ask or round(last + spread, 2)
@@ -1732,7 +1734,7 @@ def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
     elif when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
     return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume),
-                 ts=when, source=source)
+                 ts=when, source=source, made_up=made_up)
 
 
 def _qualified(contract: Any) -> bool:

@@ -550,7 +550,16 @@ def test_a_slow_answer_raises_instead_of_reading_as_an_empty_account(broker):
 def test_quote_falls_back_to_close_when_last_is_nan(broker):
     q = broker.get_quote("AAPL")
     assert q.last == pytest.approx(99.9)              # last was NaN -> close
-    assert q.bid == 100.0 and q.ask == 100.1 and q.source == "snapshot"
+    assert q.bid == 100.0 and q.ask == 100.1 and q.source == "snapshot" and q.made_up == ()
+
+
+@pytest.mark.parametrize("bid, ask, made_up", [(100.4, float("nan"), ("ask",)), (-1.0, 100.6, ("bid",)),
+                                               (float("nan"), -1.0, ("bid", "ask")), (100.4, 100.6, ())])
+def test_a_side_ibkr_gives_no_price_for_is_marked_as_made_up(bid, ask, made_up):
+    from autotradebot.brokers.ibkr_adapter import _quote_from_ticker
+
+    q = _quote_from_ticker("AAPL", SimpleNamespace(bid=bid, ask=ask, last=100.5, close=99.0, volume=1.0), "snapshot")
+    assert q.made_up == made_up and 0 < q.bid < 100.5 < q.ask              # something to show, all the same
 
 
 def test_history_for_many_symbols_at_once(broker):

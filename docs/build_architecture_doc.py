@@ -1051,7 +1051,8 @@ def build() -> str:
       'record and the time exits left to the next full pass.</li>'
       '<li><b>A stop that outlives the app.</b> On IBKR the executor also keeps a good-till-cancelled stop order '
       'resting at the broker for every open trade (<code>execution/protective_stops.py</code>), made to match the '
-      'trade record on every pass. It is cancelled, and the cancel confirmed, before the app sends any exit of its '
+      'trade record on every pass - and cut to the shares held while the account holds fewer than the record. It is '
+      'cancelled, and the cancel confirmed, before the app sends any exit of its '
       'own; if it filled first, that fill is booked and nothing else is sent; a stop whose trade is no longer open '
       'is swept away. Beside the stop rests a limit order at the target, in one one-cancels-all group with it (IBKR '
       'reduces the other by what fills): profit is taken at the target on real prices, even on delayed quotes or with '
@@ -1092,10 +1093,12 @@ def build() -> str:
          "play refused for want of room under the open-risk ceiling alone is asked again on the next pass",
          "risk.*, max_gross_exposure_pct"),
         ("the last look", "at the live quote (a stream's when it ticked in the last 2 s, else a snapshot - the log "
-         "says which, and how old): refused when the price is already at or through the stop, the spread is "
+         "says which, and how old): refused when the price is already at or through the stop, live data has no price "
+         "on the side the entry pays, the spread is "
          "over 0.10R of the risk or the price has run 0.25R past the entry; within that the limit is priced off "
          "the quote and judged again there - re-sized at that price (never above the order preview's shares), "
-         "and refused when it sizes to nothing or its reward:risk to the first target falls under the floor (the "
+         "and refused when it sizes to nothing or its reward:risk to the first target, at the ask or bid it pays, "
+         "falls under the floor (the "
          "higher of Autopilot's and risk.min_reward_risk for its entries, risk.min_reward_risk for a click); a "
          "day-trade entry unfilled "
          "after 10 minutes is cancelled; any entry filled in part 30 seconds ago and still working has the rest "

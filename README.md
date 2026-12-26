@@ -1069,13 +1069,23 @@ checked against the play: once the price has run past the entry by more than
 `execution.max_chase_r` (0.25) of the distance to the stop, the reward:risk the
 play was judged on is gone and the entry is refused. Within that, a limit entry
 is priced off the quote so it fills now instead of waiting for the price to come
-back through the entry — which is the move failing — and is judged again at that
-price: it is re-sized there (the risk budget over the wider distance to the stop,
-the per-position cap at the price paid), so the shares that go out can be fewer
-than the order card's - never more - and it is refused when that comes to nothing
-or when its reward:risk to the first target falls under the floor —
-`risk.min_reward_risk` for a click, the higher of that and Autopilot's
-`min_reward_risk` for its entries. A price
+back through the entry — which is the move failing. On live quotes the price
+that counts is the one the entry pays - **the ask for a buy, the bid for a
+short** - whenever the quote has both sides: the last trade can sit anywhere inside the spread, and a
+limit priced off it often rests there, fills in part and leaves the shares it
+bought waiting for their stop. So the run is measured at the ask (the bid), and
+the limit goes `limit_offset_bps` (5) beyond it, rounded to the cent away from
+it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
+live ask (for a short, no bid) - the offers are gone, or its quote was refused and
+only a candle's price is left - the entry is refused: nothing says what it would
+pay, or how wide the spread is. A quote with only the other side missing, and any
+quote on delayed data, is priced off its last trade as before. The entry is then
+judged again: it is re-sized at that limit, the most it can cost (the risk budget
+over the wider distance to the stop, the per-position cap at the dearer price), so
+the shares that go out can be fewer than the order card's - never more - and it is
+refused when that comes to nothing or when its reward:risk to the first target, at
+the ask (the bid) it pays, falls under the floor — `risk.min_reward_risk` for a
+click, the higher of that and Autopilot's `min_reward_risk` for its entries. A price
 already at or through the play's stop refuses the entry outright: the setup is
 void. A day-trade entry still
 working after `execution.entry_timeout_min` (10) minutes is cancelled for the
@@ -1184,11 +1194,21 @@ Two rules keep it safe:
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
 * **Never a stop without a position.** A stop is placed only while the account shows
-  the shares and the broker's orders could be read; a stop whose trade is no longer
-  open is cancelled; a stop an earlier run left is followed, never doubled. If it (or
-  its target) filled while the app was off, what it filled is booked first, from
-  IBKR's executions of that order and never more than the record holds beyond the
-  account, and the pair is placed afresh for the shares the record then holds.
+  the shares and the broker's orders could be read - the shares left once the orders
+  resting for the stock's other records are counted: with two records in one stock
+  and an account holding fewer shares than the two add up to, the stops together
+  never cover more than it holds (a record left without one is reported, and the
+  app's own exit manager still watches it). When shares leave without the app - some
+  sold by hand in TWS, say - the stops already resting are brought down to the shares
+  held once two passes in a row have seen it: a single record's stop is made smaller,
+  with several records the newest one's is shrunk or cancelled first, and the dashboard
+  says so. Such a stop rests alone, the app working the target itself, and it grows back
+  when the shares do - never past its record. Nothing is changed while the positions
+  can't be read, while an entry or exit of the app's works in that stock, or while a fill
+  is still landing; a stop whose trade is no longer open is cancelled; a stop an earlier
+  run left is followed, never doubled. If it (or its target) filled while the app was
+  off, what it filled is booked first, from IBKR's executions of that order and never
+  more than the record holds beyond the account, and the pair is placed afresh for the shares the record then holds.
 
 **And a target, in one group with it.** Beside the stop rests a good-till-cancelled
 **limit order at the target** (`execution.native_target`, on by default): for the part
@@ -1210,8 +1230,9 @@ pair, the trade gets a stop alone and the app works its target itself, as before
 
 **A position without a stop at the broker is never silent.** A stop is only ever rested for shares
 the broker shows - triggered, one for shares it doesn't hold would open a position the other way - so
-during a fill landing in pieces it waits a few seconds, and if the broker's count and the record
-disagree (part sold by hand in TWS, say) it waits for them to agree. Meanwhile the app's exit
+during a fill landing in pieces it waits a few seconds, and if the broker holds fewer shares than the
+record for good (part sold by hand in TWS, say) the stop covers the ones that are there; none held, or all
+of them covered by the stock's other records, means no stop. Meanwhile the app's exit
 manager still watches the price and sends the exit itself - unless IBKR's orders can't be read for a
 position never looked for in a full list, when its exit waits too (and the report says so); what
 nothing covers is the app being off.

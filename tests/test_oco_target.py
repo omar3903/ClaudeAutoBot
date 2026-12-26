@@ -64,7 +64,7 @@ def _setup(trade=None, **kw):
     repo, heard = _Repo([trade]), []
     ex = _executor(broker, repo, bus=SimpleNamespace(publish=lambda topic, **p: heard.append(topic)))
     ex.exit_cfg = EXITS
-    ex.STAND_DOWN_S = ex.STAND_DOWN_POLL_S = ex.STOP_MOVE_S = 0.0
+    ex.STAND_DOWN_S = ex.STAND_DOWN_POLL_S = ex.STOP_MOVE_S = ex.SHORTFALL_S = 0.0
     return broker, repo, ex, heard
 
 
@@ -358,3 +358,60 @@ def test_a_pair_is_never_stood_down_to_be_placed_afresh_while_the_order_list_can
     ex.sync_open_orders()                                                      # read: stood down and placed afresh
     assert broker.cancelled == ["1"] and ex.protective_stops()[0]["order_id"] == "3"
     assert broker.stops()[-1].oca_group == broker.targets()[-1].oca_group != broker.stops()[0].oca_group
+
+
+# ---------------------------------------------------------------- shares that left the account without the app
+def _resting(broker):
+    return sorted((o.tag, float(o.submitted_qty)) for o in broker.live.values()
+                  if o.status not in ("CANCELED", "FILLED"))
+
+
+def test_a_pair_for_more_shares_than_are_held_gives_way_to_a_stop_alone_and_comes_back_with_the_shares():
+    broker, _, ex, heard = _setup()
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 10.0), ("tgt:t1", 5.0)]
+    broker.positions["AAA"] = 4                                                # six sold in the broker's own window
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 10.0), ("tgt:t1", 5.0)]            # a fill may still be landing
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 4.0)] and heard.count("stop.cut") == 1   # the target could oversell too
+    assert not ex.target_resting("t1") and len(broker.orders) == 3             # the app works the target itself
+    broker.positions["AAA"] = 10
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 10.0)]
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 10.0), ("tgt:t1", 5.0)]
+
+
+def test_what_a_target_still_working_has_sold_is_no_shortfall():
+    broker, repo, ex, heard = _setup()
+    ex.sync_open_orders()
+    broker.fill("2", 3, 104.0, working=True)
+    broker.positions["AAA"] = 7                                                # the record hears once it is done
+    for _ in range(4):
+        ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 7.0), ("tgt:t1", 5.0)] and broker.modified == [] and "stop.cut" not in heard
+    broker.positions["AAA"] = 5                                                # and two more sold by hand
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert repo.get_trade("t1")["quantity"] == 7                               # the target's three are booked
+    assert _resting(broker) == [("stop:t1", 5.0)]
+
+
+def test_a_pair_that_could_not_be_placed_again_is_not_stood_down():
+    broker, repo, ex, heard = _setup()
+    repo.t["t2"] = _trade(id="t2", target_price=104.0, target2_price=110.0, initial_quantity=10,
+                          entry_time="2026-09-03T09:50:00")
+    broker.positions["AAA"] = 20
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 15                                               # five sold outside, and on that pass...
+    repo.update_trade_risk("t1", target_price=105.0, stop_price=98.5)          # ...t1's target and stop move
+    ex.sync_open_orders()
+    assert broker.cancelled == [] and {s["trade_id"] for s in ex.protective_stops()} == {"t1", "t2"}
+    assert [s["stop_price"] for s in ex.protective_stops() if s["trade_id"] == "t1"] == [98.5]   # still kept up
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 10.0), ("stop:t2", 5.0), ("tgt:t1", 5.0)]
+    assert [t["limit_price"] for t in ex.resting_targets()] == [105.0]
+    assert ex.unprotected() == []

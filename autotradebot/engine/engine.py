@@ -67,7 +67,7 @@ from ..data.symbols import SymbolMaster
 from ..execution.autopilot import AutoPilot
 from ..execution.executor import Executor
 from ..execution.exit_manager import ExitManager, scale_out_plan, swing_time_stop_at
-from ..execution.order_builder import plan_order
+from ..execution.order_builder import crossing_limit, plan_order
 from ..execution.protective_stops import TAG as STOP_TAG, TARGET_TAG, stop_exit_reason
 from ..indicators import ta
 from ..persistence.db import init_db
@@ -3032,8 +3032,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
           ``execution.max_chase_r`` of the distance to the stop, the reward:risk the play was judged
           on is gone. Within that, a limit entry is priced off the quote so it fills now instead of
           waiting for the price to come back through the entry, which is the move failing - and is
-          judged again at that price (_repriced_check): its reward:risk to the first target, and its
-          size, which then replaces the play's. A pullback under the entry is not a chase.
+          judged again there (_repriced_check): its reward:risk to the first target at the price it
+          pays, and its size at the limit, which then replaces the play's. A pullback under the entry
+          is not a chase.
+
+          On live quotes the price that counts is the one the entry pays: the ask for a buy, the bid
+          for a short (the touch), whenever the quote has both sides - the last trade can sit anywhere
+          inside the spread, and a limit priced off it often rests there, fills in part and leaves the
+          shares it bought waiting for their stop. So the run is measured at the touch, and the limit
+          goes ``limit_offset_bps`` beyond the touch (order_builder.crossing_limit) - never beyond the
+          entry plus max_chase_r of the risk. With no price on the side it pays, the entry is refused:
+          neither what it would cost nor its spread is known. A side IBKR gave no price for, or a quote
+          read off a candle, comes with a made-up one (Quote.made_up), which counts as missing. A quote
+          with only the other side missing, or a crossed one, is priced off its last trade, as before -
+          and so is every quote on delayed data, whose bid and ask are as old as its last trade and no
+          better a guide.
 
         With no price source attached there is nothing to check (and no plays to take). With one
         attached, an entry whose price can't be read is refused - an order is never sent blind.
@@ -3058,20 +3071,29 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return blind
         if px <= 0:
             return blind
-        bid, ask = float(q.bid or 0.0), float(q.ask or 0.0)
-        spread = ask - bid if 0 < bid < ask else 0.0
-        mid = (bid + ask) / 2.0 if spread else px
+        made_up = getattr(q, "made_up", ())              # a side nobody quoted: no price to trade at, nor a spread
+        bid = 0.0 if "bid" in made_up else float(q.bid or 0.0)
+        ask = 0.0 if "ask" in made_up else float(q.ask or 0.0)
+        two_sided = 0 < bid <= ask                       # (equal: a locked quote, whose spread is zero)
+        spread = ask - bid if two_sided else 0.0
+        mid = (bid + ask) / 2.0 if two_sided else px
         source, age_ms = _quote_origin(q)
-        log.info("entry check for %s on a %s quote %s old: last %.4f, bid %.4f, ask %.4f (%s data)", p.symbol,
-                 source, f"{age_ms} ms" if age_ms is not None else "of unknown age", px, bid, ask,
+        log.info("entry check for %s on a %s quote %s old: last %.4f, bid %s, ask %s (%s data)", p.symbol,
+                 source, f"{age_ms} ms" if age_ms is not None else "of unknown age", px,
+                 f"{bid:.4f}" if bid > 0 else "none", f"{ask:.4f}" if ask > 0 else "none",
                  "live" if live else "delayed")
         if seen is not None:
             seen.update(mid=round(mid, 4), bid=bid or None, ask=ask or None, live=live,
-                        spread_bps=round(spread / mid * 1e4, 2) if spread and mid else None,
+                        spread_bps=round(spread / mid * 1e4, 2) if two_sided else None,
                         quote_source=source, quote_age_ms=age_ms)
         sign = 1.0 if p.side is Side.LONG else -1.0
         if (px - float(p.stop)) * sign <= 0:
             return f"the price ({px:.2f}) is already through the stop {p.stop:.2f} - the setup is void"
+        side, pays = ("ask", ask) if p.side is Side.LONG else ("bid", bid)
+        if live and pays <= 0:
+            return (f"there is no live {side} for {p.symbol} right now (its last price is {px:.2f}), so what this "
+                    f"{'buy would pay' if p.side is Side.LONG else 'short sale would get'} isn't known - not entering "
+                    f"blind")
         max_spread = float(getattr(cfg, "max_spread_r", 0.0) or 0.0)
         if live and max_spread > 0 and spread / risk > max_spread:
             return (f"the spread ({bid:.2f} x {ask:.2f}) is {spread / risk:.2f}R of this trade's risk - too dear to "
@@ -3079,42 +3101,58 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         max_r = float(getattr(cfg, "max_chase_r", 0.0) or 0.0)
         if max_r <= 0:
             return None
-        run = (px - float(p.entry)) * sign / risk
+        # what a crossing entry pays: the ask for a buy, the bid for a short - with a two-sided live quote
+        touch = pays if two_sided and live else 0.0
+        at, what = (touch, "ask" if p.side is Side.LONG else "bid") if touch else (px, "price")
+        run = (at - float(p.entry)) * sign / risk
         if run > max_r:
-            return (f"the price ({px:.2f}) has run {run:.2f}R past the entry {p.entry:.2f} - not chasing "
+            return (f"the {what} ({at:.2f}) has run {run:.2f}R past the entry {p.entry:.2f} - not chasing "
                     f"(execution.max_chase_r {max_r:g})")
         if run > 0 and plan.get("order_type") == "LIMIT" and plan.get("limit_price"):
-            offset = float(getattr(cfg, "limit_offset_bps", 5.0)) / 1e4
-            limit = round(px * (1 + sign * offset), 2)
-            refused = self._repriced_check(p, limit, operator, sized)
+            offset_bps = float(getattr(cfg, "limit_offset_bps", 5.0))
+            if touch:
+                limit = crossing_limit(touch, p.side, offset_bps, cap=float(p.entry) + sign * max_r * risk)
+                if limit is None:              # (the run check above passed it: a touch off the tick, at the cap)
+                    return (f"the {what} ({at:.2f}) can't be crossed within {max_r:g}R of the entry {p.entry:.2f} - "
+                            f"not chasing (execution.max_chase_r {max_r:g})")
+            else:
+                limit = round(px * (1 + sign * offset_bps / 1e4), 2)
+            refused = self._repriced_check(p, limit, operator, sized, touch=touch)
             if refused:
                 return refused
             plan["limit_price"] = limit
         return None
 
     def _repriced_check(self, p: Play, limit: float, operator: str,
-                        sized: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """A limit entry the last look re-priced off the quote, judged again at that price - where the order
-        fills, not the play's entry: the further it runs, the more the risk to the stop and the less the reward to
-        the target. Refused when the reward:risk to the first target falls below the floor the entry was judged by
+                        sized: Optional[Dict[str, Any]] = None, touch: float = 0.0) -> Optional[str]:
+        """A limit entry the last look re-priced off the quote, judged again where the order fills, not at the
+        play's entry: the further it runs, the more the risk to the stop and the less the reward to the target.
+        Refused when the reward:risk to the first target falls below the floor the entry was judged by
         (risk.min_reward_risk for a click; for Autopilot's entries that or its own, whichever is higher - assess_play
-        held them to both), or when the size at that price - the risk budget over the wider stop distance, the
-        per-position cap at the dearer price - comes to nothing. Otherwise the play takes that size, never more
-        shares than the order preview sized it at (``decided_by`` "preview" when that count is what held it), so the
-        shares sent, and the risk and cost the trade records, are the re-priced entry's - and so is ``sized``, the
-        sizing record its entry context keeps. None when it passes."""
+        held them to both). That is measured at ``touch``, the ask a buy pays (the bid a short sells to), when a live
+        quote gave one: the limit goes a little beyond it only so the order still fills if the quote ticks away, and
+        judged there a setup close to its floor was refused for a cent it would not pay. With none, at the limit.
+
+        The size is the limit's, the most the entry can cost: refused when it - the risk budget over the wider stop
+        distance, the per-position cap at the dearer price - comes to nothing. Otherwise the play takes that size,
+        never more shares than the order preview sized it at (``decided_by`` "preview" when that count is what held
+        it), so the shares sent, and the risk and cost the trade records, are the re-priced entry's - and so is
+        ``sized``, the sizing record its entry context keeps. None when it passes."""
         sign = 1.0 if p.side is Side.LONG else -1.0
-        risk = (limit - float(p.stop)) * sign
+        pays = touch or limit
+        risk = (pays - float(p.stop)) * sign
         target = p.primary_target
         if target is not None and p.kind.value != "FUNDAMENTAL":     # assess_play leaves a valuation play's alone too
             floor, own = float(self.settings.config.risk.min_reward_risk), float(self.autopilot.min_reward_risk)
             whose = "the minimum of {:g} (risk.min_reward_risk)"
             if operator == "autopilot" and own > floor:
                 floor, whose = own, "Autopilot's minimum of {:g} (autopilot.min_reward_risk)"
-            rr = (float(target) - limit) * sign / risk if risk > 0 else 0.0
-            if rr < floor:
-                return (f"re-priced to {limit:.2f}, the entry's reward:risk to the first target {float(target):.2f} is "
-                        f"only {max(rr, 0.0):.2f} - below {whose.format(floor)}")
+            rr = (float(target) - pays) * sign / risk if risk > 0 else 0.0
+            if rr < floor - 1e-9:
+                where = (f"at the {'ask' if p.side is Side.LONG else 'bid'} of {touch:.2f}" if touch
+                         else f"re-priced to {limit:.2f}")
+                return (f"{where}, the entry's reward:risk to the first target {float(target):.2f} is only "
+                        f"{max(rr, 0.0):.2f} - below {whose.format(floor)}")
         sized_on = self.sizing_account(p.timeframe) or self._account
         if sized_on is None:
             return f"no account data - the entry re-priced to {limit:.2f} can't be sized"

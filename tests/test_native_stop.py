@@ -68,7 +68,7 @@ def _setup(trade=None, positions=None, **kw):
     repo = _Repo([trade or _trade()])
     heard = []
     ex = _executor(broker, repo, bus=SimpleNamespace(publish=lambda topic, **p: heard.append((topic, p))))
-    ex.STAND_DOWN_S = ex.STAND_DOWN_POLL_S = 0.0
+    ex.STAND_DOWN_S = ex.STAND_DOWN_POLL_S = ex.SHORTFALL_S = 0.0
     return broker, repo, ex, heard
 
 
@@ -472,7 +472,7 @@ def test_a_stop_placed_by_the_order_sync_never_lands_beside_a_close_clicked_mean
     read, closes = broker.get_account, []
 
     def get_account():                                                         # the pass is placing the stop when
-        if not closes:                                                         # the Close button is clicked
+        if not closes and ex._claimed():                                       # the Close button is clicked
             closes.append(ex.close_trade("t1", reason="manual"))
         return read()
 
@@ -1683,6 +1683,306 @@ def _two_records():
 
 def _resting(broker, tag):
     return [s for s in broker.live.values() if s.tag == tag and s.status not in ("CANCELED", "FILLED")]
+
+
+@pytest.mark.parametrize("held, at_once, then", [(20, [("stop:t1", 10), ("stop:t2", 10)], []),
+                                                  (15, [("stop:t1", 10)], [("stop:t2", 5)]),
+                                                  (10, [("stop:t1", 10)], []), (9, [], [("stop:t1", 9)])])
+def test_two_records_in_one_stock_never_rest_stops_for_more_shares_than_the_account_holds(held, at_once, then):
+    broker, repo, ex, heard = _setup(positions={"AAA": held})                  # two records of 10 each
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    ex.sync_open_orders()
+    assert [(s.client_tag, s.quantity) for s in broker.stops()] == at_once
+    for _ in range(3):                                                         # seen again: the shares left get theirs
+        ex.sync_open_orders()
+    stops = [(s.client_tag, s.quantity) for s in broker.stops()]
+    assert stops == at_once + then
+    assert sum(qty for _, qty in stops) == held                                # both triggering can't leave it short
+    said = [p["reason"] for topic, p in heard if topic == "stop.failed"]
+    if held == 15:                                                             # the shares are there, and spoken for
+        assert said == ["AAA: no stop placed - the broker shows 15 shares, 10 of them covered by the orders resting "
+                        "for the stock's other record(s), the record 10"]
+
+
+def test_the_second_record_gets_its_stop_once_the_account_holds_the_shares_for_both():
+    broker, repo, ex, heard = _setup(positions={"AAA": 15})
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    ex.sync_open_orders()
+    assert [s.client_tag for s in broker.stops()] == ["stop:t1"]
+    broker.positions["AAA"] = 20                                               # the rest of a fill lands
+    ex.sync_open_orders()
+    assert [(s.client_tag, s.quantity) for s in broker.stops()] == [("stop:t1", 10), ("stop:t2", 10)]
+
+
+def test_a_stop_an_earlier_run_left_for_another_record_counts_before_this_run_follows_it():
+    left = [OrderResult(order_id="77", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
+                        tag="stop:t2", order_type="STOP", stop_price=98.0)]
+    broker, repo, ex, heard = _setup(positions={"AAA": 15}, working=left)
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    ex.sync_open_orders()                                                      # t1 is looked at first: t2's stop rests
+    assert broker.stops() == []                                                # no second whole stop on 15 shares
+    assert [(s["trade_id"], s["order_id"], s["qty"]) for s in ex.protective_stops()] == [("t2", "77", 10.0)]
+    ex.sync_open_orders()
+    assert [(s.client_tag, s.quantity) for s in broker.stops()] == [("stop:t1", 5)]   # the five it leaves
+
+
+def test_a_record_on_the_other_side_of_the_stock_is_no_claim_on_the_shares():
+    broker, repo, ex, heard = _setup(positions={"AAA": 10})
+    ex.sync_open_orders()                                                      # the long record's stop rests
+    repo.t["t9"] = _trade(id="t9", side="SHORT", stop_price=103.0, initial_stop_price=103.0)
+    assert ex._covered_for_others("t9", "AAA", "SHORT", Side.LONG, []) == 0.0  # a long's sell stop covers no short
+    assert ex._covered_for_others("t9", "AAA", "LONG", Side.SHORT, []) == 10.0
+    assert ex._covered_for_others("t1", "AAA", "LONG", Side.SHORT, []) == 0.0  # a record's own stop is not another's
+    assert ex._covered_for_others("t9", "BBB", "LONG", Side.SHORT, []) == 0.0  # nor is another stock's
+    del repo.t["t1"]                                                           # a record that can't be read: counted
+    assert ex._covered_for_others("t9", "AAA", "SHORT", Side.LONG, []) == 10.0
+
+
+def test_another_records_cover_is_what_its_stop_still_holds_not_its_targets_first_size():
+    from autotradebot.execution.protective_stops import _Stop
+
+    broker, repo, ex, heard = _setup(positions={"AAA": 16})
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    # t1's target for 10 has filled 4: the broker's group has cut its stop to the 6 left
+    ex._stops["t1"] = _Stop("51", "t1", "AAA", 6.0, 98.0, group="g")
+    ex._targets["t1"] = _Stop("52", "t1", "AAA", 10.0, 110.0, group="g")
+    assert ex._covered_for_others("t2", "AAA", "LONG", Side.SHORT, []) == 6.0   # the stop's, not the target's 10
+    # the broker's list, read before the stop was cut in this pass, still shows it at 10: what this run holds wins
+    stale = [OrderResult(order_id="51", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
+                         tag="stop:t1", order_type="STOP", stop_price=98.0)]
+    assert ex._covered_for_others("t2", "AAA", "LONG", Side.SHORT, stale) == 6.0
+    del ex._stops["t1"]                                                         # a target alone: what it has left
+    broker.reports["52"] = OrderResult(order_id="52", status="SUBMITTED", symbol="AAA", submitted_qty=10, filled_qty=4)
+    assert ex._covered_for_others("t2", "AAA", "LONG", Side.SHORT, []) == 6.0
+
+    def silent(order_id):
+        raise BrokerError("no answer")
+
+    broker.get_order = silent                                                   # the broker can't say: all of it
+    assert ex._covered_for_others("t2", "AAA", "LONG", Side.SHORT, []) == 10.0
+
+
+def test_a_second_records_fill_still_landing_is_looked_at_again_within_seconds():
+    broker, repo, ex, heard = _setup(positions={"AAA": 14})                    # t1's 10, and 4 of t2's 10 so far
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    ex.SHARES_RETRY_S, ex.STOP_RETRY_S = 0.0, 3600.0
+    ex.sync_open_orders()
+    assert [s.client_tag for s in broker.stops()] == ["stop:t1"]
+    broker.positions["AAA"] = 20                                               # the rest lands
+    ex.sync_open_orders()                                                      # no half-minute wait for it
+    assert [(s.client_tag, s.quantity) for s in broker.stops()] == [("stop:t1", 10), ("stop:t2", 10)]
+
+
+def test_a_stop_grows_back_only_for_shares_the_stocks_other_records_leave():
+    broker, repo, ex, heard, stop_t2 = _two_records()                          # 10 + 10 on the 20 held, both stops resting
+    [stop_t1] = [s.order_id for s in broker.live.values() if s.tag == "stop:t1"]
+    out = ex.close_trade("t1", reason="target-1", qty=5, after_fill={"stop_price": 100.05, "target_price": 106.0})
+    assert broker.modified == [(stop_t1, 98.0, 5.0)]                           # cut for the part coming off
+    broker.reports[out["order_id"]] = OrderResult(order_id=out["order_id"], status="REJECTED", symbol="AAA",
+                                                  submitted_qty=5)             # the part exit never went
+    broker.positions["AAA"] = 15                                               # and five were sold outside the app
+    ex.sync_open_orders()
+    assert broker.live[stop_t1].submitted_qty == 5                             # 15 less the other record's 10: no more
+    assert broker.live[stop_t2].submitted_qty == 10
+    broker.positions["AAA"] = 20
+    ex.sync_open_orders()
+    assert broker.live[stop_t1].submitted_qty == 10                            # the shares are back: grown again
+
+
+# ---------------------------------------------------------------- shares that left the account without the app
+def _sizes(ex):
+    """The shares each record's stop covers at the broker, by trade id."""
+    return {s["trade_id"]: s["qty"] for s in ex.protective_stops()}
+
+
+def _cuts(heard):
+    return [(p["trade_id"], p["qty"], p["held"]) for topic, p in heard if topic == "stop.cut"]
+
+
+@pytest.mark.parametrize("side, stop, sign", [("LONG", 98.0, 1), ("SHORT", 103.0, -1)])
+def test_a_stop_resting_for_more_shares_than_are_held_is_cut_to_them_and_grows_back_with_them(side, stop, sign):
+    broker, _, ex, heard = _setup(_trade(side=side, stop_price=stop, initial_stop_price=stop),
+                                  positions={"AAA": 10 * sign})
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 4 * sign                                         # six closed in the broker's own window
+    ex.sync_open_orders()
+    assert broker.modified == [] and _cuts(heard) == []                        # a fill may still be landing
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert broker.modified == [("1", stop, 4.0)] and _sizes(ex) == {"t1": 4.0}
+    assert broker.cancelled == [] and len(broker.stops()) == 1                 # in place: never without a stop
+    assert _cuts(heard) == [("t1", 4.0, 4.0)]                                  # and said once
+    [said] = [p["reason"] for topic, p in heard if topic == "stop.cut"]
+    assert "holds only 4 of the shares on record" in said and "covers 4 of the 10" in said
+    broker.positions["AAA"] = 7 * sign                                         # some of them come back, then all
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 7.0}
+    broker.positions["AAA"] = 15 * sign
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 10.0} and len(broker.modified) == 3            # the record's shares, never more
+    assert broker.cancelled == [] and len(broker.stops()) == 1
+
+
+def test_shares_sold_outside_the_app_take_the_newest_records_stop_down_first():
+    broker, repo, ex, heard, stop_t2 = _two_records()                          # 10 + 10 on 20, both stops resting
+    for held, sizes in ((15, {"t1": 10.0, "t2": 5.0}), (10, {"t1": 10.0}), (6, {"t1": 6.0})):
+        broker.positions["AAA"] = held
+        for _ in range(4):
+            ex.sync_open_orders()
+        assert _sizes(ex) == sizes
+        assert sum(float(s.submitted_qty) for tag in ("stop:t1", "stop:t2") for s in _resting(broker, tag)) == held
+    assert broker.cancelled == [stop_t2] and len(broker.stops()) == 2          # t1's never went, nor was any doubled
+    assert _cuts(heard) == [("t2", 5.0, 15.0), ("t2", 0.0, 10.0), ("t1", 6.0, 6.0)]
+    assert "stop.failed" not in [topic for topic, _ in heard]                  # not said a second time in other words
+    broker.positions["AAA"] = 20                                               # the shares are back
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 10.0, "t2": 10.0}
+
+
+def test_stops_an_earlier_run_left_are_cut_to_the_shares_held_now():
+    left = [OrderResult(order_id=oid, status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT, tag=tag,
+                        order_type="STOP", stop_price=98.0) for oid, tag in (("77", "stop:t1"), ("78", "stop:t2"))]
+    broker, repo, ex, heard = _setup(positions={"AAA": 15})
+    broker.live.update({o.order_id: o for o in left})
+    repo.t["t2"] = _trade(id="t2", entry_time="2026-09-03T09:50:00")
+    ex.sync_open_orders()                                                      # both taken over
+    assert _sizes(ex) == {"t1": 10.0, "t2": 10.0}
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 10.0, "t2": 5.0} and broker.stops() == [] and broker.cancelled == []
+
+
+def test_the_shares_left_of_a_record_get_a_stop_when_none_rests():
+    broker, _, ex, heard = _setup(positions={"AAA": 4})                        # its stop was lost, six sold by hand
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    ex.sync_open_orders()
+    assert broker.stops() == []                                                # a fill may still be landing
+    ex.sync_open_orders()
+    assert [(s.quantity, s.stop_price) for s in broker.stops()] == [(4, 98.0)] and ex.unprotected() == []
+    assert _cuts(heard) == [("t1", 4.0, 4.0)]
+    broker.positions["AAA"] = 10
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 10.0} and len(broker.stops()) == 1
+
+
+@pytest.mark.parametrize("held, sent, resting", [(7, 5, {"t1": 2.0}), (4, 4, {})])
+def test_a_part_exit_beside_a_stop_cut_to_the_shares_held_never_adds_up_to_more_than_them(held, sent, resting):
+    broker, repo, ex, _ = _setup()
+    ex.sync_open_orders()
+    broker.positions["AAA"] = held
+    ex.sync_open_orders()
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": float(held)}
+    out = ex.close_trade("t1", reason="target-1", qty=5, after_fill={"stop_price": 100.05, "target_price": 106.0})
+    assert out["ok"] and [o.quantity for o in broker.exits()] == [sent] and _sizes(ex) == resting
+    broker.reports[out["order_id"]] = OrderResult(order_id=out["order_id"], status="FILLED", symbol="AAA",
+                                                  submitted_qty=sent, filled_qty=sent, avg_fill_price=104.0)
+    broker.positions["AAA"] = held - sent
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert repo.get_trade("t1")["quantity"] == 10 - sent and _sizes(ex) == resting
+
+
+def test_a_stop_goes_when_the_account_holds_none_of_its_shares_and_comes_back_with_them():
+    broker, _, ex, heard = _setup()
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    ex.sync_open_orders()
+    broker.positions["AAA"] = -3                                               # sold outside, and more than there were
+    for _ in range(4):
+        ex.sync_open_orders()
+    assert broker.cancelled == ["1"] and _sizes(ex) == {} and len(broker.stops()) == 1
+    assert _cuts(heard) == [("t1", 0.0, 0.0)] and "holds none of the shares" in heard[-1][1]["reason"]
+    broker.positions["AAA"] = 10
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 10.0}
+
+
+def test_a_stop_found_filled_as_it_is_let_go_is_booked():
+    broker, repo, ex, heard = _setup()
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 0                                                # the stop filled: the account says so...
+    ex.sync_open_orders()
+
+    def cancel(order_id):                                                      # ...before the order does
+        broker.live["1"].status, broker.live["1"].filled_qty, broker.live["1"].avg_fill_price = "FILLED", 10, 97.9
+
+    broker.cancel_order = cancel
+    ex.STAND_DOWN_S = 1.0
+    ex.sync_open_orders()
+    closed = repo.get_trade("t1")
+    assert (closed["status"], closed["exit_reason"], closed["exit_price"]) == ("CLOSED", "stop", 97.9)
+    assert _cuts(heard) == []
+
+
+def test_a_cut_the_broker_refuses_has_the_stop_placed_afresh_for_the_shares_held():
+    broker, _, ex, _ = _setup(can_modify=False)
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 4
+    ex.sync_open_orders()
+    ex.sync_open_orders()
+    assert broker.cancelled == ["1"] and ex.protective_stops() == []
+    ex._stop_retry.clear()
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": 4.0} and [s.quantity for s in broker.stops()] == [10, 4]
+
+
+def _unread_account(broker, repo, ex):
+    broker.get_account = _account_unanswered
+
+
+def _reloading(broker, repo, ex):
+    broker.connected_since = time.monotonic()
+
+
+def _entry_working(broker, repo, ex):
+    ex._pending["9"] = SimpleNamespace(order_id="9", kind="entry", trade_id=None, qty=5.0, left_seen=None,
+                                       play=SimpleNamespace(id="p9", symbol="AAA"))
+    broker.reports["9"] = OrderResult(order_id="9", status="SUBMITTED", symbol="AAA", submitted_qty=5)
+    ex.expire_entries = ex._on_order_update = lambda *a: []
+
+
+def _stop_filling(broker, repo, ex):
+    broker.live["1"].filled_qty = 2                                            # two sold, the account ahead of it
+
+
+def _records_both_ways(broker, repo, ex):
+    repo.t["p1"] = _trade(id="p1", side="SHORT", pair_id="pair1", quantity=6)   # a pair's leg: the account nets them
+
+
+@pytest.mark.parametrize("unsure", [_unread_account, _reloading, _entry_working, _stop_filling, _records_both_ways])
+def test_a_stop_is_left_at_its_size_while_the_shares_held_are_not_known_for_sure(unsure):
+    broker, repo, ex, heard = _setup()
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 4
+    unsure(broker, repo, ex)
+    for _ in range(4):
+        ex.sync_open_orders()
+    assert broker.modified == [] and broker.cancelled == [] and _sizes(ex) == {"t1": 10.0} and _cuts(heard) == []
+
+
+def test_a_shortfall_counts_only_once_two_passes_a_few_seconds_apart_have_seen_it(monkeypatch):
+    from autotradebot.execution import protective_stops as module
+
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    broker, _, ex, _ = _setup()
+    ex.SHORTFALL_S = type(ex).SHORTFALL_S
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 4
+    ex.sync_open_orders()
+    now[0] += 0.5
+    ex.sync_open_orders()                                                      # a Refresh right behind: no second look
+    broker.positions["AAA"] = 6
+    now[0] += 4.0
+    ex.sync_open_orders()                                                      # shares arriving: looked at afresh
+    assert broker.modified == []
+    now[0] += 4.0
+    ex.sync_open_orders()
+    assert broker.modified == [("1", 98.0, 6.0)]
 
 
 def test_an_exit_filled_whose_booking_waits_sells_nothing_more_so_another_record_keeps_a_stop_and_its_exit():

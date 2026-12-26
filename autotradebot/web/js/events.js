@@ -266,6 +266,13 @@ function handle(topic, p) {
     case "stop.lost":
       toast(`⚠ ${p.symbol}: the stop order at the broker is gone (${p.reason}) - placing it again`, "bad");
       break;
+    case "stop.cut":
+      // the account holds fewer shares than the records: the stops at the broker were brought down to them, so they
+      // can't open a position the other way. Said once for each size, and it stays up longer
+      toast("⚠ " + p.reason, "bad", 30000);
+      loadOrders();
+      if (tabVisible("open")) loadOpen();
+      break;
     case "stop.failed":
       toast("⚠ Protective stop: " + (p.reason || "could not be placed"), "warn");
       break;

@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .enums import (
     AssetClass,
@@ -45,6 +45,9 @@ class Quote:
     #: where the broker's quote came from: "stream" or "snapshot" (empty for a price read off a candle).
     #: Not part of its value: the same prices are the same quote wherever they came from
     source: str = field(default="", compare=False)
+    #: the sides nobody quoted, "bid" and / or "ask": filled in around the last price, so that whatever shows or
+    #: simulates a price has one. An entry takes them for missing - it can't be filled there (engine._chase_check)
+    made_up: Tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def mid(self) -> float:
