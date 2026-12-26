@@ -922,6 +922,39 @@ def test_an_entry_called_off_before_it_is_found_is_cancelled_as_it_is_found():
     assert broker.cancelled == ["1"] and [w["order_id"] for w in ex.working_entries()] == ["1"]   # followed to its end
 
 
+def test_an_entry_a_quit_cancels_is_followed_to_its_end_and_the_part_that_filled_is_booked(monkeypatch):
+    from autotradebot.execution import executor as executor_module
+
+    now = [1000.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    broker, repo = _Broker(), _Repo([])
+    ex = _executor(broker, repo)
+    assert ex.execute_play(_day_play(), Account(account_id="DU"), plan=PLAN)["ok"]
+    broker.reports["1"] = OrderResult(order_id="1", status="WORKING", symbol="AAA", submitted_qty=10, filled_qty=4,
+                                      avg_fill_price=100.02)
+    ex.sync_open_orders()                                                  # 4 of the 10 bought, the rest working
+    assert ex.cancel_pending_entries() == 1 and broker.cancelled == ["1"]
+    [w] = ex.working_entries()
+    assert (w["order_id"], w["filled"], w["calling_off"]) == ("1", 4, "cancelled when quitting")
+    assert ex.cancel_pending_entries() == 0 and broker.cancelled == ["1"]   # called off already: left to that
+    now[0] += ex.CANCEL_AGAIN_S
+    ex.sync_open_orders()                                                  # still working: the cancel didn't take
+    assert broker.cancelled == ["1", "1"] and repo.open_trades() == []
+
+    broker.reports["1"] = OrderResult(order_id="1", status="CANCELED", symbol="AAA", submitted_qty=10, filled_qty=4,
+                                      avg_fill_price=100.02)
+    ex.sync_open_orders()
+    assert [(t["symbol"], t["quantity"]) for t in repo.open_trades()] == [("AAA", 4)] and ex.working_entries() == []
+
+
+def test_the_simulators_entries_are_let_go_as_a_quit_cancels_them():
+    broker = _Broker()
+    ex = Executor(broker, _Repo([]), cfg=get_settings().config.execution, bus=SILENT, venue="paper")
+    assert ex.execute_play(_day_play(), Account(account_id="SIM"), plan=PLAN)["ok"]
+    assert ex.cancel_pending_entries() == 1                                # its reset wipes what they bought
+    assert broker.cancelled == ["1"] and ex.working_entries() == []
+
+
 def test_an_unanswered_entry_still_not_found_while_the_broker_is_disconnected_is_said(monkeypatch):
     from autotradebot.execution import executor as executor_module
 

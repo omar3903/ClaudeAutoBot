@@ -34,6 +34,7 @@ class QuitOps:
             "mode": self.mode, "paper": self.mode == "paper",
             "venue": self._venue, "venue_label": venue_label(self._venue),
             "positions": here, "left": len(here), "parked": [b for b in brief if b["venue"] != self._venue],
+            "entries": sorted({w["symbol"] for w in self.working_entries()}),
             "resets_simulator": self._venue == "paper",
             "reset_cash": self.settings.config.account.paper_start_cash,
             "quitting": bool(self.quit_state),
@@ -58,8 +59,9 @@ class QuitOps:
         """Paper: close everything, reset the simulator, shut down. Live: close
         everything and shut down once flat (``close_all=False`` cancels). ``keep``: leave the
         swing positions that have a stop resting at the broker open (_keepable_ids) and close only
-        the rest - the app picks them up again when it starts. Until the last position to be
-        closed is out, nothing but exits may change."""
+        the rest - the app picks them up again when it starts. The entry orders still working are called
+        off, and followed until the broker says how each ended: what one bought is closed too. Until the
+        last position to be closed is out, nothing but exits may change."""
         with self._switch_lock:
             if self.quit_state:
                 return {"ok": True, "note": "Already closing out before quitting.", "quit": self._quit_status()}
@@ -79,22 +81,25 @@ class QuitOps:
             # second round of closes beside this one - while the working entries are cancelled, too. (Set again once
             # the closes are out: the wait counts from then)
             self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
+            self._quit_entries_until = time.monotonic() + self.QUIT_ENTRY_WAIT_S
             self.quit_state = {"started_at": dt.datetime.now(dt.timezone.utc).isoformat(), "mode": self.mode,
                                "venue": self._venue, "by": operator, "reset_sim": self._venue == "paper",
-                               "keeping": sorted(kept)}
+                               "keeping": sorted(kept),
+                               "entries": sorted({w["symbol"] for w in self.working_entries()})}
             self._quit_rounds = 1
             self._save_runtime()
             cancelled = self.executor.cancel_pending_entries() if self.executor else 0
-            log.warning("quit by %s: closing %d position(s) on %s, cancelled %d working entr%s",
+            log.warning("quit by %s: closing %d position(s) on %s, called off %d working entr%s",
                         operator, len(held), self._venue, cancelled, "y" if cancelled == 1 else "ies")
             self._publish("quit.started", quit=self._quit_status())
             results = self._close_all(held, reason="quit")
             self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
         self._check_quit_progress()
         failed = [r for r in results if not r["ok"]]
-        unbooked = self._unbooked_left()
-        if not held and unbooked:
-            note = self._unbooked_note(unbooked) + " The app shuts down once it's out."
+        entries = self._entries_note(self._entries_left())
+        if not held and self.quit_state:
+            note = ((f"Keeping {len(kept)} swing position(s) open with their stops at the broker. " if kept else "")
+                    + (entries or "Closing what an entry order has just bought.") + " The app shuts down after that.")
         elif not held:
             note = (f"Keeping {len(kept)} swing position(s) open with their stops at the broker - shutting down."
                     if kept else "No open positions - shutting down.")
@@ -103,6 +108,8 @@ class QuitOps:
                     f"{', '.join(r['symbol'] for r in failed)}. The app stays locked until all are out.")
         else:
             note = f"Exit sent for {len(held)} position(s). Shutting down once they've all closed."
+        if held and entries:
+            note += " " + entries
         return {"ok": True, "note": note, "results": results, "quit": self._quit_status()}
 
     def _exits_cant_fill(self) -> Optional[str]:
@@ -130,33 +137,62 @@ class QuitOps:
     def _quit_status(self) -> Optional[Dict[str, Any]]:
         if not self.quit_state:
             return None
-        left, unbooked = self._to_close(), self._unbooked_left()
-        waiting = self._exits_cant_fill() if left else None
-        if unbooked:
-            said = self._unbooked_note(unbooked)
-            waiting = f"{waiting} {said}" if waiting else said
+        entries, left = self._entries_left(), self._to_close()
+        unbooked = [w for w in entries if w["unbooked"]]
+        waiting = [self._exits_cant_fill() if left else None, self._entries_note(entries)]
         return {**self.quit_state, "left": len(left) + len(unbooked),
-                "symbols": sorted({t["symbol"] for t in left} | {w["symbol"] for w in unbooked}), "waiting": waiting}
+                "symbols": sorted({t["symbol"] for t in left} | {w["symbol"] for w in unbooked}),
+                "entries": sorted({w["symbol"] for w in entries if not w["unbooked"]}),
+                "waiting": " ".join(w for w in waiting if w) or None}
 
     def _to_close(self) -> List[Dict[str, Any]]:
         """The positions a quit in progress still has to get out of - not the ones it keeps."""
         keeping = set((self.quit_state or {}).get("keeping") or ())
         return [t for t in self._positions_here() if t["id"] not in keeping]
 
-    def _unbooked_left(self) -> List[Dict[str, Any]]:
-        """The entries that filled whose booking the database has refused so far (the executor keeps them followed
-        through the quit's cancels): their shares are held, with no record and no stop yet, so the quit waits for the
-        record and closes it like any other - shut down first, the app would leave those shares behind with nothing
-        to protect them. Not on the simulator, whose reset at the end wipes them."""
-        if not self.quit_state or self.quit_state.get("reset_sim"):
+    def _entries_left(self) -> List[Dict[str, Any]]:
+        """The entries a quit in progress still has to hear the end of: the ones it called off, which may have filled
+        in part or fill before the cancel lands, and the ones that filled whose booking the database has refused so
+        far (``unbooked``). The executor follows both, and books what they bought: until then those shares have no
+        record and no stop, so the quit waits for the record and closes it like any other - shut down first, the app
+        would leave them behind with nothing to protect them. After a restart or a reconnect the ones the quit called
+        off are left until the broker's orders and executions have been looked through for them, too. Not on the
+        simulator, whose reset at the end wipes them. Read before the open records (_to_close): one the order sync
+        books in between is then found in both, not in neither."""
+        state = self.quit_state
+        if not state or state.get("reset_sim"):
             return []
-        return [w for w in self.working_entries() if w.get("unbooked")]
+        left, names = self.working_entries(), state.get("entries")
+        if names and self.executor.looking_for_entries(dt.datetime.fromisoformat(state["started_at"])):
+            followed = {w["symbol"] for w in left}
+            left += [{"symbol": s, "qty": 0.0, "filled": 0.0, "unbooked": False, "calling_off": "looked for"}
+                     for s in names if s not in followed]
+        return left
 
     @staticmethod
-    def _unbooked_note(unbooked: List[Dict[str, Any]]) -> str:
-        names = ", ".join(sorted({w["symbol"] for w in unbooked}))
-        return (f"The {names} entry fill couldn't be saved yet - its position is closed once it is (or exit it under "
-                f"Shares without a record).")
+    def _entries_note(entries: List[Dict[str, Any]]) -> str:
+        """What a quit waits for among ``entries`` (_entries_left), in words; "" when nothing."""
+        unbooked = ", ".join(sorted({w["symbol"] for w in entries if w["unbooked"]}))
+        working = sorted({w["symbol"] for w in entries if not w["unbooked"]})
+        said = []
+        if unbooked:
+            said.append(f"The {unbooked} entry fill couldn't be saved yet - its position is closed once it is (or exit "
+                        f"it under Shares without a record).")
+        if working:
+            are = "s are" if len(working) != 1 else " is"
+            said.append(f"Waiting for the broker to confirm that the {', '.join(working)} entry order{are} cancelled - "
+                        f"any shares bought are closed first.")
+        return " ".join(said)
+
+    def _still_live_note(self, entries: List[Dict[str, Any]]) -> str:
+        """What a quit that waited long enough for ``entries`` to end says of them as the app shuts down."""
+        names = sorted({w["symbol"] for w in entries})
+        were, they = ("s were", "they") if len(names) != 1 else (" was", "it")
+        held = ", ".join(f"{w['filled']:,.0f} of {w['qty']:,.0f} {w['symbol']}" for w in entries if w["filled"] > 0)
+        return (f"The broker never confirmed that the {', '.join(names)} entry order{were} cancelled: {they} may still "
+                f"be live at {venue_label(self._venue)}, and fill while the app is off. Check in TWS or IBKR Mobile, "
+                f"and cancel there what is still working."
+                + (f" Shares bought already, with no trade record and no stop: {held}." if held else ""))
 
     def _check_quit_progress(self) -> None:
         if not self.quit_state:
@@ -164,7 +200,7 @@ class QuitOps:
         with self._quit_lock:
             if not self.quit_state:
                 return
-            left = self._to_close()
+            entries, left = self._entries_left(), self._to_close()
             if left and time.monotonic() >= self._quit_retry_at:
                 # a simulator close can only fail on a missing price; after a retry the
                 # reset wipes those positions anyway, so don't stay stuck
@@ -178,7 +214,17 @@ class QuitOps:
                         self._quit_rounds += 1
                     self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
                     left = self._to_close()
-            if left or self._unbooked_left():
+            if any(not w["unbooked"] and not w["calling_off"] for w in entries):
+                # taken over after a restart in the middle of the quit, or sent as it began: called off like the rest
+                self.executor.cancel_pending_entries()
+                self._quit_entries_until = time.monotonic() + self.QUIT_ENTRY_WAIT_S
+            if left or any(w["unbooked"] for w in entries):
+                # the wait for the broker's word on the entries starts once nothing else is left to wait for
+                self._quit_entries_until = time.monotonic() + self.QUIT_ENTRY_WAIT_S
+                self._publish("quit.progress", quit=self._quit_status())
+                return
+            if entries and time.monotonic() < self._quit_entries_until:
+                self._quit_retry_at = 0.0               # what one bought is closed as soon as it is booked
                 self._publish("quit.progress", quit=self._quit_status())
                 return
 
@@ -187,6 +233,8 @@ class QuitOps:
             note = ("All positions are closed." if not keeping else
                     f"{keeping} swing position{'s stay' if keeping != 1 else ' stays'} open, each with its stop order "
                     "resting at the broker. The app picks them up again when it starts.")
+            if entries:         # never "all closed" while one of them may still fill, or has
+                note = self._still_live_note(entries) + (f" {note}" if keeping else "")
             if state.get("reset_sim") and self._venue == "paper":
                 cash = self.settings.config.account.paper_start_cash
                 self._reset_simulator(cash)
@@ -194,6 +242,6 @@ class QuitOps:
                 note += f" Paper account reset to ${cash:,.0f}."
             self._save_runtime()
         log.warning("quit finished: %s", note)
-        self._publish("quit.done", note=note)
+        self._publish("quit.done", note=note, warn=bool(entries))
         if self.on_shutdown is not None:
             threading.Timer(1.5, self.on_shutdown).start()      # let the message reach the browser

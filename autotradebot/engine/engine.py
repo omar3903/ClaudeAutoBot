@@ -146,6 +146,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     SCAN_RETRY_S = 60.0
     #: while quitting, re-send closes that haven't taken this often
     QUIT_RETRY_S = 30.0
+    #: ...and wait this long, once every position is out, for the broker to say how the entries it called off ended.
+    #: Longer than the minute an entry looked for after a restart takes: the executor leaves the broker's lists that
+    #: long to reload after a connect (Executor.RESYNC_GRACE_S)
+    QUIT_ENTRY_WAIT_S = 90.0
     WEIGHT_RANGE = (0.1, 3.0)
     BOARD_ROWS = 80
 
@@ -356,6 +360,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._quit_lock = threading.Lock()
         self._fix_lock = threading.Lock()          # a share-count fix books at most once, however many tabs click
         self._quit_retry_at = 0.0
+        self._quit_entries_until = 0.0
         self._quit_rounds = 0
         self._switch_lock = threading.RLock()
         self._stop = threading.Event()
@@ -380,6 +385,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._restore_day()
         if self.quit_state:
             log.warning("resuming an unfinished quit - closing the remaining positions first")
+            self._quit_entries_until = time.monotonic() + self.QUIT_ENTRY_WAIT_S
         self._threads = [threading.Thread(target=loop, name=name, daemon=True) for name, loop in (
             ("scan-loop", self._scan_loop), ("sync-loop", self._sync_loop), ("snapshot-loop", self._snapshot_loop),
             ("orders-loop", self._orders_loop), ("signals-loop", self._signals_loop),
@@ -741,7 +747,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """While quitting with positions open, only exits may happen."""
         if not self.quit_state:
             return None
-        n = len(self._positions_here())
+        entries, n = self._entries_note(self._entries_left()), len(self._positions_here())
+        if entries and not n:
+            return f"Quitting: nothing else can change until it's done. {entries}"
         return (f"Quitting: closing {n} open position{'' if n == 1 else 's'} first. "
                 "Nothing else can change until they're all closed.")
 

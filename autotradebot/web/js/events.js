@@ -388,7 +388,7 @@ function handle(topic, p) {
       if (topic === "quit.started") { closeModal(); loadOpen(); }
       break;
     case "quit.done":
-      showShutdown(p.note);
+      showShutdown(p.note, p.warn);
       break;
     case "quit.cancelled":
       S.state.quit = null;
