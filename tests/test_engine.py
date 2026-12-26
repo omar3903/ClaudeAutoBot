@@ -2366,15 +2366,56 @@ def test_a_re_priced_entry_is_held_to_the_reward_risk_floor_it_was_judged_by(eng
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 100.98)                                  # 101.05: (112 - 101.05) / 6.05 = 1.81
+    _live_tape(engine, monkeypatch, 100.98)                                 # it pays 100.99: 11.01 / 5.99 = 1.84
     why = engine._chase_check(p, plan, operator="autopilot")
-    assert why == ("re-priced to 101.05, the entry's reward:risk to the first target 112.00 is only 1.81 - below "
+    assert why == ("at the ask of 100.99, the entry's reward:risk to the first target 112.00 is only 1.84 - below "
                    "Autopilot's minimum of 2 (autopilot.min_reward_risk)")
     assert p.suggested_qty == 120 and plan["limit_price"] == 100.05         # refused before anything changed
     assert engine._chase_check(p, plan) is None                             # a click: risk.min_reward_risk, 1.5
-    p.targets = [110.0]                                                     # (110 - 101.05) / 6.05 = 1.48
+    p.targets = [109.9]                                                     # (109.9 - 100.99) / 5.99 = 1.49
     plan["limit_price"] = 100.05
     assert "below the minimum of 1.5 (risk.min_reward_risk)" in engine._chase_check(p, plan)
+
+
+@pytest.mark.parametrize("side, stop, target, sent", [("LONG", 99.0, 101.60, True), ("LONG", 99.0, 101.55, False),
+                                                      ("SHORT", 101.0, 98.40, True), ("SHORT", 101.0, 98.45, False)])
+def test_a_re_priced_entrys_reward_risk_is_judged_at_the_price_it_pays_and_its_size_at_its_limit(
+        engine, monkeypatch, side, stop, target, sent):
+    _plain_sizing(engine, monkeypatch)
+    p = Play(symbol="T07", side=Side[side], strategy="gap_and_go", kind=StrategyKind.TECHNICAL,
+             timeframe=Timeframe.INTRADAY, entry=100.0, stop=stop, targets=[target])
+    engine.board.replace([p])
+    engine.assess_play(p.id)
+    previewed = p.suggested_qty
+    # 0.04R past the entry on the side it pays: 1.60R there is exactly the floor of 1.5, 1.55R is 1.45
+    if side == "LONG":
+        _quoted(engine, monkeypatch, bid=100.02, ask=100.04, last=100.03)
+        limit, pays = 100.10, "at the ask of 100.04"                        # at the limit the first would be 1.36
+    else:
+        _quoted(engine, monkeypatch, bid=99.96, ask=99.98, last=99.97)
+        limit, pays = 99.91, "at the bid of 99.96"
+    plan = {**_limit_plan(), "limit_price": 100.05 if side == "LONG" else 99.95}
+    why = engine._chase_check(p, plan)
+    if sent:
+        assert why is None and plan["limit_price"] == limit
+        assert p.risk_per_share == pytest.approx(abs(limit - stop)) and 0 < p.suggested_qty <= previewed
+    else:
+        assert f"{pays}, the entry's reward:risk to the first target {target:.2f} is only 1.45 - below" in why
+
+
+def test_on_delayed_data_a_re_priced_entrys_reward_risk_is_judged_at_its_limit_as_before(engine, monkeypatch):
+    from autotradebot.core.models import Quote
+
+    _plain_sizing(engine, monkeypatch)
+    p = Play(symbol="T07", side=Side.LONG, strategy="gap_and_go", kind=StrategyKind.TECHNICAL,
+             timeframe=Timeframe.INTRADAY, entry=100.0, stop=99.0, targets=[101.60])
+    engine.board.replace([p])
+    engine.assess_play(p.id)
+    engine.md.attach(SimpleNamespace(quotes_from_bars=True, name="fake"))
+    monkeypatch.setattr(engine.md, "quote", lambda s: Quote(symbol=s, bid=100.02, ask=100.04, last=100.04))
+    # what it will pay isn't known: 100.09 is all that is sure, and 1.51 / 1.09 is under the floor
+    why = engine._chase_check(p, _limit_plan())
+    assert "re-priced to 100.09, the entry's reward:risk to the first target 101.60 is only 1.39" in why
 
 
 def test_an_approval_sends_the_size_re_priced_at_the_last_look_and_says_so(engine, monkeypatch):
@@ -2470,13 +2511,14 @@ def test_a_re_priced_entry_never_sends_more_shares_than_the_preview_sized(engine
 def test_a_re_priced_autopilot_entry_is_held_to_the_engines_floor_when_its_own_is_lower(engine, monkeypatch):
     _plain_sizing(engine, monkeypatch)
     monkeypatch.setattr(engine.autopilot, "min_reward_risk", 1.0)          # under risk.min_reward_risk, 1.5
-    p = _play("T07")                                                        # entry 100, stop 95, target 110: 2.0
+    p = _play("T07")                                                        # entry 100, stop 95
+    p.targets = [109.9]                                                     # 1.98 from the entry
     engine.board.replace([p])
     engine.assess_play(p.id)
     plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
-    _live_tape(engine, monkeypatch, 100.98)                                  # 101.05: (110 - 101.05) / 6.05 = 1.48
+    _live_tape(engine, monkeypatch, 100.98)                                 # it pays 100.99: 8.91 / 5.99 = 1.49
     assert engine._chase_check(p, plan, operator="autopilot") == (
-        "re-priced to 101.05, the entry's reward:risk to the first target 110.00 is only 1.48 - below the minimum "
+        "at the ask of 100.99, the entry's reward:risk to the first target 109.90 is only 1.49 - below the minimum "
         "of 1.5 (risk.min_reward_risk)")                                    # the floor assess_play held it to too
     assert p.suggested_qty == 120 and plan["limit_price"] == 100.05
 

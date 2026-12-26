@@ -1041,12 +1041,13 @@ it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
 live ask (for a short, no bid) - the offers are gone, or its quote was refused and
 only a candle's price is left - the entry is refused: nothing says what it would
 pay, or how wide the spread is. A quote with only the other side missing, and any
-quote on delayed data, is priced off its last trade as before. The entry is judged again at that price: it is re-sized there (the risk budget over the wider distance to the stop,
-the per-position cap at the price paid), so the shares that go out can be fewer
-than the order card's - never more - and it is refused when that comes to nothing
-or when its reward:risk to the first target falls under the floor —
-`risk.min_reward_risk` for a click, the higher of that and Autopilot's
-`min_reward_risk` for its entries. A price
+quote on delayed data, is priced off its last trade as before. The entry is then
+judged again: it is re-sized at that limit, the most it can cost (the risk budget
+over the wider distance to the stop, the per-position cap at the dearer price), so
+the shares that go out can be fewer than the order card's - never more - and it is
+refused when that comes to nothing or when its reward:risk to the first target, at
+the ask (the bid) it pays, falls under the floor — `risk.min_reward_risk` for a
+click, the higher of that and Autopilot's `min_reward_risk` for its entries. A price
 already at or through the play's stop refuses the entry outright: the setup is
 void. A day-trade entry still
 working after `execution.entry_timeout_min` (10) minutes is cancelled for the

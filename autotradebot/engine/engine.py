@@ -2798,8 +2798,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
           ``execution.max_chase_r`` of the distance to the stop, the reward:risk the play was judged
           on is gone. Within that, a limit entry is priced off the quote so it fills now instead of
           waiting for the price to come back through the entry, which is the move failing - and is
-          judged again at that price (_repriced_check): its reward:risk to the first target, and its
-          size, which then replaces the play's. A pullback under the entry is not a chase.
+          judged again there (_repriced_check): its reward:risk to the first target at the price it
+          pays, and its size at the limit, which then replaces the play's. A pullback under the entry
+          is not a chase.
 
           On live quotes the price that counts is the one the entry pays: the ask for a buy, the bid
           for a short (the touch), whenever the quote has both sides - the last trade can sit anywhere
@@ -2881,35 +2882,42 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                             f"not chasing (execution.max_chase_r {max_r:g})")
             else:
                 limit = round(px * (1 + sign * offset_bps / 1e4), 2)
-            refused = self._repriced_check(p, limit, operator, sized)
+            refused = self._repriced_check(p, limit, operator, sized, touch=touch)
             if refused:
                 return refused
             plan["limit_price"] = limit
         return None
 
     def _repriced_check(self, p: Play, limit: float, operator: str,
-                        sized: Optional[Dict[str, Any]] = None) -> Optional[str]:
-        """A limit entry the last look re-priced off the quote, judged again at that price - where the order
-        fills, not the play's entry: the further it runs, the more the risk to the stop and the less the reward to
-        the target. Refused when the reward:risk to the first target falls below the floor the entry was judged by
+                        sized: Optional[Dict[str, Any]] = None, touch: float = 0.0) -> Optional[str]:
+        """A limit entry the last look re-priced off the quote, judged again where the order fills, not at the
+        play's entry: the further it runs, the more the risk to the stop and the less the reward to the target.
+        Refused when the reward:risk to the first target falls below the floor the entry was judged by
         (risk.min_reward_risk for a click; for Autopilot's entries that or its own, whichever is higher - assess_play
-        held them to both), or when the size at that price - the risk budget over the wider stop distance, the
-        per-position cap at the dearer price - comes to nothing. Otherwise the play takes that size, never more
-        shares than the order preview sized it at (``decided_by`` "preview" when that count is what held it), so the
-        shares sent, and the risk and cost the trade records, are the re-priced entry's - and so is ``sized``, the
-        sizing record its entry context keeps. None when it passes."""
+        held them to both). That is measured at ``touch``, the ask a buy pays (the bid a short sells to), when a live
+        quote gave one: the limit goes a little beyond it only so the order still fills if the quote ticks away, and
+        judged there a setup close to its floor was refused for a cent it would not pay. With none, at the limit.
+
+        The size is the limit's, the most the entry can cost: refused when it - the risk budget over the wider stop
+        distance, the per-position cap at the dearer price - comes to nothing. Otherwise the play takes that size,
+        never more shares than the order preview sized it at (``decided_by`` "preview" when that count is what held
+        it), so the shares sent, and the risk and cost the trade records, are the re-priced entry's - and so is
+        ``sized``, the sizing record its entry context keeps. None when it passes."""
         sign = 1.0 if p.side is Side.LONG else -1.0
-        risk = (limit - float(p.stop)) * sign
+        pays = touch or limit
+        risk = (pays - float(p.stop)) * sign
         target = p.primary_target
         if target is not None and p.kind.value != "FUNDAMENTAL":     # assess_play leaves a valuation play's alone too
             floor, own = float(self.settings.config.risk.min_reward_risk), float(self.autopilot.min_reward_risk)
             whose = "the minimum of {:g} (risk.min_reward_risk)"
             if operator == "autopilot" and own > floor:
                 floor, whose = own, "Autopilot's minimum of {:g} (autopilot.min_reward_risk)"
-            rr = (float(target) - limit) * sign / risk if risk > 0 else 0.0
-            if rr < floor:
-                return (f"re-priced to {limit:.2f}, the entry's reward:risk to the first target {float(target):.2f} is "
-                        f"only {max(rr, 0.0):.2f} - below {whose.format(floor)}")
+            rr = (float(target) - pays) * sign / risk if risk > 0 else 0.0
+            if rr < floor - 1e-9:
+                where = (f"at the {'ask' if p.side is Side.LONG else 'bid'} of {touch:.2f}" if touch
+                         else f"re-priced to {limit:.2f}")
+                return (f"{where}, the entry's reward:risk to the first target {float(target):.2f} is only "
+                        f"{max(rr, 0.0):.2f} - below {whose.format(floor)}")
         sized_on = self.sizing_account(p.timeframe) or self._account
         if sized_on is None:
             return f"no account data - the entry re-priced to {limit:.2f} can't be sized"
