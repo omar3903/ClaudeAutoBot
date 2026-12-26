@@ -196,14 +196,17 @@ function renderBalances(s) {
 }
 
 /* The header's Unrealized: the positions held now, each at its latest price against its average cost - in US
-   dollars, like the trades. Drawn with the balances, and again by each streamed price (events.js). */
+   dollars, like the trades. One with no price from the broker or the app is left out, and the tooltip says so.
+   Drawn with the balances, and again by each streamed price (events.js). */
 export function renderOpenPL(s = S.state) {
   const foreign = (((s.account || {}).base || {}).currency || "USD") !== "USD";
   const held = s.positions || [], open = held.reduce((sum, p) => sum + (p.unrealized_pl || 0), 0);
+  const blank = held.filter(p => p.unrealized_pl == null).length;
   const upl = $("#a-pnl-open");
-  upl.textContent = held.length ? (foreign ? money(open, "USD") : usd(open)) : "–";
+  upl.textContent = held.length > blank ? (foreign ? money(open, "USD") : usd(open)) : "–";
   upl.title = held.length
     ? `The ${held.length} position${held.length === 1 ? "" : "s"} held now, at the latest price against the average cost - since each was bought, not since today's open`
+      + (blank ? `. ${blank} of them ${blank === 1 ? "has no price right now and isn't" : "have no price right now and aren't"} counted` : "")
     : "No positions held";
   upl.style.color = open > 0 ? "var(--long)" : open < 0 ? "var(--short)" : "var(--fg)";
 }

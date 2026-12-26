@@ -1777,6 +1777,24 @@ def test_asking_for_more_trades_than_a_number_can_hold_is_answered(engine, monke
     assert len(client.get("/api/trades", params={"limit": "9" * 21}).json()["trades"]) == 1
 
 
+def test_a_position_the_broker_gives_no_price_for_isnt_shown_as_a_total_loss(engine, monkeypatch):
+    """IBKR sends a mark of 0, or none, for a stock it has no price for: nothing is known of the position's gain."""
+    from autotradebot.engine import views
+
+    held = [Position("AAA", 1000, 50.0, market_price=0.0), Position("T07", 10, 50.0, market_price=float("nan")),
+            Position("T08", 10, 50.0, market_price=51.0)]
+    account = Account(account_id="SIM", equity=100_000.0, cash=50_000.0, positions=held)
+    rows = [(p["market_price"], p["unrealized_pl"]) for p in views.positions(account)]
+    assert rows == [(None, None), (None, None), (51.0, 10.0)]
+    [aaa, *_] = views.positions(account, {"AAA": (49.0, "2026-01-05T15:00:00+00:00")})
+    assert (aaa["market_price"], aaa["unrealized_pl"]) == (49.0, -1000.0)   # the app's own price does
+
+    tid = _open(engine, "AAA", qty=1000)
+    monkeypatch.setattr(engine, "_account", account)
+    at_broker = engine.trade_record(tid)["broker_position"]
+    assert at_broker == {"quantity": 1000, "market_price": None, "unrealized_pl": None}
+
+
 def test_a_trade_record_can_be_pulled_up_and_deleted(engine):
     tid = _open(engine, "AAPL")
     rec = engine.trade_record(tid)

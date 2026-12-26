@@ -127,3 +127,23 @@ def test_execute_refused_because_the_order_changed_shows_the_new_one(page):
     assert out["refused"] == {"shares": "120", "stop": "46.00", "risk": "$480"}
     assert out["toasts"][0] == "Not sent: the setup changed since you opened it"
     assert out["sent"] == {"entry": 50, "stop": 46, "target": 62, "qty": 120}
+
+
+# ---- the header --------------------------------------------------------------------------------- #
+def test_the_headers_unrealized_leaves_out_a_position_with_no_price_and_says_so(page):
+    out = page("""
+        const { S } = await load("state.js"), { renderOpenPL } = await load("topbar.js");
+        const shown = positions => {
+          S.state = { positions };
+          renderOpenPL();
+          return [el("#a-pnl-open").textContent, el("#a-pnl-open").title];
+        };
+        const priced = { symbol: "AAA", qty: 10, market_price: 51, unrealized_pl: 10 };
+        const blank = { symbol: "T07", qty: 1000, market_price: null, unrealized_pl: null };
+        return { both: shown([priced, blank]), none: shown([blank, blank]), all: shown([priced]) };
+    """)
+    text, title = out["both"]
+    assert text == "$10" and title.endswith("1 of them has no price right now and isn't counted")
+    text, title = out["none"]
+    assert text == "–" and title.endswith("2 of them have no price right now and aren't counted")
+    assert out["all"][0] == "$10" and "no price" not in out["all"][1]

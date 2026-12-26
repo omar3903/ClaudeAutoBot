@@ -3016,8 +3016,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if t["status"] == "OPEN" and rec["on_current_venue"] and self._account is not None:
             pos = self._account.position(t["symbol"])
             if pos is not None:
-                rec["broker_position"] = {"quantity": pos.quantity, "market_price": round(pos.market_price, 4),
-                                          "unrealized_pl": round(pos.unrealized_pl, 2)}
+                pl = pos.unrealized_pl                       # None: the broker gives no price, so neither is shown
+                rec["broker_position"] = {"quantity": pos.quantity,
+                                          "market_price": None if pl is None else round(pos.market_price, 4),
+                                          "unrealized_pl": None if pl is None else round(pl, 2)}
         return rec
 
     def set_autopilot(self, **kw: Any) -> Dict[str, Any]:
