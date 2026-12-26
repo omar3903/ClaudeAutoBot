@@ -3,9 +3,12 @@
 The replay re-tests the chart setups and nothing else. This bench takes any table of events - a
 stock, the moment the information was public, a side and a tag - and treats every one alike:
 
-* **entry** at the open of the first session that opens after the information was public. Never
-  the session it came out in: a time that is hours off can then put an event on the wrong day,
-  but it cannot let a test trade on something before the market knew it;
+* **entry** at the open of the first session that opens after the information was public, never the
+  session it came out in. The bench can only go by the time it is given. One that is too late puts
+  an event on a later day; one that is too early lets a test trade before the market knew, and
+  counts the jump on the news as profit. SEC's list of filings shows new ones four or five hours
+  early: read filing times through :mod:`..signals.accepted`, or set ``lead_minutes`` to the most
+  they can be early by;
 * **exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
   that is halted over an exit is left at its next close, and one that never trades again at its
   last: what happens after the entry can't take a trade out of the count;
@@ -59,7 +62,7 @@ class Settings:
     commission_min: float = 1.0             # ...at least this much...
     commission_max_pct: float = 1.0         # ...and at most this % of the order's value (0 = no cap)
     position_usd: float = 10_000.0          # the position the commission is worked out on
-    lead_minutes: float = 0.0               # how long before an open the information must have been public
+    lead_minutes: float = 0.0               # how long before an open it must be public: the most a time can be early by
     draws: int = 10_000                     # resamples of the calendar
     block_weeks: int = 4                    # ...in runs of this many weeks in a row: a trade runs on into the next week
     shuffles: int = 1_000                   # reshuffles of the tags, for the "not something else" mark
@@ -166,6 +169,8 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     horizons = tuple(sorted(int(h) for h in settings.horizons))
     if not horizons or horizons[0] < 1:
         raise ValueError("exits are counted in sessions, from 1")
+    if settings.lead_minutes < 0:
+        raise ValueError("lead_minutes cannot be below zero: it would enter before the information was public")
     stamps = [pd.Timestamp(moment) for moment in events["known_at"]]
     if any(moment.tzinfo is None for moment in stamps):
         raise ValueError("known_at needs a time zone: the moment the information was public")
@@ -466,9 +471,9 @@ def run(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[
     if not result or result.get("note") == "a group is empty":
         raise LedgerError("a group has no events, which only broken inputs cause: nothing was written, "
                           "and the test has not been run")
-    moved = table[table["exit_moved"] != ""]
+    moved = table[table["exit_moved"] != ""].groupby("tag")["exit_moved"]
     result.update(events_given=int(len(events)), events_traded=int(len(table)), left_out=dropped,
-                  moved_exits={str(tag): rows["exit_moved"].value_counts().to_dict() for tag, rows in moved.groupby("tag")},
+                  moved_exits={str(tag): how.value_counts().to_dict() for tag, how in moved},
                   every_exit=every_exit(table, test.settings))
     if side_lines is not None:
         result["reported, deciding nothing"] = dict(side_lines(table))

@@ -1739,9 +1739,11 @@ The replay can only re-test the chart setups. A question of another kind - *what
 over the days after something became known?* - goes to `research/event_study.py`. It takes a table
 of events (a stock, the moment the information was public, a side, a tag) and treats every one alike:
 
-* **Entry** at the open of the first session that opens after the information was public - never
-  the session it came out in, so a time that is hours off can put an event on the wrong day but
-  cannot let a test trade before the market knew.
+* **Entry** at the open of the first session that opens after the information was public, never the
+  session it came out in. The bench goes by the time it is given: one that is too late puts an event
+  on a later day, but one that is too early lets a test trade before the market knew. SEC's list
+  shows new filings four or five hours early: read filing times through `signals/accepted.py`, or
+  set `lead_minutes` to the most they can be early by.
 * **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
   that is halted over an exit is left at its next close, and one that never trades again at its
   last. The result counts these, and the events that could not be entered, for each group.

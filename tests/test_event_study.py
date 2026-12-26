@@ -147,6 +147,17 @@ def test_the_information_can_be_required_some_minutes_before_the_open():
     assert now.iloc[0]["entry_day"] == DAYS[2] and later.iloc[0]["entry_day"] == DAYS[3]
 
 
+def test_a_time_that_may_be_hours_early_is_kept_out_by_the_lead_and_the_lead_cannot_be_negative():
+    listed = _events(("AAA", _at(DAYS[2], "08:00"), 1, "x"))             # really public at 13:00, listed five hours early
+    believed, _ = es.outcomes(listed, {"AAA": AAA}, FLAT, NO_COSTS)
+    assert believed.iloc[0]["entry_day"] == DAYS[2]                      # before the news: the bench can't know
+    careful, _ = es.outcomes(listed, {"AAA": AAA}, FLAT, dataclasses.replace(NO_COSTS, lead_minutes=300))
+    assert careful.iloc[0]["entry_day"] == DAYS[3]
+    after_the_close = _events(("AAA", _at(DAYS[2], "16:05"), 1, "x"))
+    with pytest.raises(ValueError, match="lead_minutes"):                # it would enter at 09:30 on news from 16:05
+        es.outcomes(after_the_close, {"AAA": AAA}, FLAT, dataclasses.replace(NO_COSTS, lead_minutes=-600))
+
+
 def test_events_without_a_time_zone_or_a_side_are_refused():
     with pytest.raises(ValueError):
         es.outcomes(_events(("AAA", pd.Timestamp("2021-03-02 16:00"), 1, "x")), {"AAA": AAA}, FLAT)
