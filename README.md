@@ -1011,7 +1011,7 @@ shown so you can see where live would stop you.
 ## Market sessions, order types & holidays
 
 `autotradebot/util/clock.py` knows the four sessions and the NYSE calendar
-(full-day holidays **and** 1:00 pm half-days) through 2028.
+(full-day holidays **and** 1:00 pm half-days) from 2023 through 2028.
 
 * **Regular hours** → the order type from `execution.default_order_type`
   (`LIMIT` / `MARKET` / `STOP_LIMIT`). A `STOP_LIMIT` entry rests at IBKR as a
