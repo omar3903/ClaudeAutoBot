@@ -1,9 +1,11 @@
 """Every test run gets its own database, .env, data folder, log folder and runtime
-file, so nothing a test does can touch yours."""
+file, so nothing a test does can touch yours - and the settings of config.example.yaml,
+so nothing in your own config.yaml changes how a test ends."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 
 import pytest
@@ -14,6 +16,9 @@ os.environ["ATB_ENV_PATH"] = os.path.join(_RUN_DIR, "tests.env")
 os.environ["ATB_DATA_DIR"] = os.path.join(_RUN_DIR, "data")
 os.environ["ATB_RUNTIME_PATH"] = os.path.join(_RUN_DIR, "runtime.json")
 os.environ["ATB_LOG_DIR"] = os.path.join(_RUN_DIR, "logs")    # an engine started in a test logs here, not logs/
+os.environ["ATB_CONFIG_DIR"] = os.path.join(_RUN_DIR, "config")
+os.makedirs(os.environ["ATB_CONFIG_DIR"])
+shutil.copy(os.path.join(os.path.dirname(__file__), "..", "config", "config.example.yaml"), os.environ["ATB_CONFIG_DIR"])
 os.environ["OPEN_BROWSER_ON_START"] = "0"
 os.environ["PAPER_PERSIST"] = "0"
 os.environ["SIGNALS_ENABLED"] = "0"            # no test reaches SEC, IBKR news or Finnhub

@@ -282,9 +282,13 @@ def test_a_setup_confirming_on_the_closed_bar_fires_on_the_same_bar_in_the_repla
     assert pd.Timestamp(t.entered_at) == session.index[7] and t.entry == pytest.approx(100.95)
 
 
-def test_the_candle_just_begun_shows_its_open_and_nothing_of_how_it_went_on():
+def test_the_candle_just_begun_shows_its_open_and_nothing_of_how_it_went_on(monkeypatch):
     import fakes
     from autotradebot.indicators import ta
+    from autotradebot.util import clock
+
+    # a full session: the latest one may have been a half day, which the replay ends at 13:00
+    monkeypatch.setattr(clock, "now_ny", lambda: dt.datetime(2026, 9, 10, 17, 0, tzinfo=clock.NY))
 
     class _Reader(Strategy):
         key, kind, timeframe, title, thesis = "reader", StrategyKind.TECHNICAL, Timeframe.INTRADAY, "Test", "t"

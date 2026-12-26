@@ -102,7 +102,8 @@ def premarket_bars(symbol: str) -> pd.DataFrame:
     """Today's pre-market 5-minute candles, 08:00-09:25: flat at yesterday's close on a trickle of
     volume, or drifting to the gap in GAPS on heavy volume."""
     today = clock.session_date(clock.now_ny())
-    prev = float(daily_bars(symbol)["close"].iloc[-1])
+    daily = daily_bars(symbol)
+    prev = float(daily[daily.index.date < today]["close"].iloc[-1])      # after the close, today's candle is in it too
     gap = GAPS.get(symbol, 0.0)
     n = 18
     path = prev * (1 + gap / 100.0 * np.linspace(0.2, 1.0, n))

@@ -36,7 +36,7 @@ from autotradebot.util import clock
 
 @pytest.fixture
 def scanner(tmp_path):
-    settings = get_settings()
+    settings = get_settings().model_copy(deep=True)        # a test changes these, never the ones the others read
     md = MarketData(DailyBarStore(tmp_path / "bars"))
     md.attach(fakes.FakeGateway(fakes.SYMBOLS + [BENCHMARK]))
     return Scanner(settings, md, SymbolMaster(tmp_path / "symbols.json"), fakes.FakeListings(fakes.SYMBOLS),
