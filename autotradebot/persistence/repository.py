@@ -652,7 +652,7 @@ class Repository:
     def pair_trades_closed_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Pair trades closed during the New York sessions ``first`` .. ``last``, oldest first. ``excluded``: the
         pair is left out of statistics - the mark is kept on its legs' records (set_trade_excluded)."""
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(PairTradeLog).where(PairTradeLog.status == "CLOSED",
                                                         PairTradeLog.closed_at >= start, PairTradeLog.closed_at < end)
@@ -676,7 +676,7 @@ class Repository:
         """Trades closed during the New York sessions ``first`` .. ``last``, oldest first, each
         with the play it came from - its evidence holds what the trade was taken on - and its exit
         fills averaged (exit_avg_price, exit_parts)."""
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(Trade, PlayLog).outerjoin(PlayLog, Trade.play_id == PlayLog.id)
                              .where(Trade.status == "CLOSED", Trade.exit_time >= start, Trade.exit_time < end)
@@ -688,7 +688,7 @@ class Repository:
     def trades_opened_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Trades opened during the New York sessions ``first`` .. ``last`` - still open or closed
         since - oldest first, each with the play it came from and its exit fills so far averaged."""
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(Trade, PlayLog).outerjoin(PlayLog, Trade.play_id == PlayLog.id)
                              .where(Trade.entry_time >= start, Trade.entry_time < end)
@@ -729,7 +729,7 @@ class Repository:
 
     def trades_on(self, day: dt.date) -> List[Dict[str, Any]]:
         """Trades opened or closed during the New York session ``day``, oldest first."""
-        start, end = _ny_bounds(day)
+        start, end = _session_bounds(day, day)
         with session_scope() as s:
             rows = s.execute(select(Trade).where(or_(and_(Trade.entry_time >= start, Trade.entry_time < end),
                                                      and_(Trade.exit_time >= start, Trade.exit_time < end)))
@@ -998,6 +998,13 @@ def _ny_bounds(day: dt.date):
     def utc(d: dt.date) -> dt.datetime:
         return dt.datetime.combine(d, dt.time(0), tzinfo=clock.NY).astimezone(dt.timezone.utc).replace(tzinfo=None)
     return utc(day), utc(day + dt.timedelta(days=1))
+
+
+def _session_bounds(first: dt.date, last: dt.date):
+    """The New York sessions ``first`` .. ``last`` as naive-UTC bounds. A session runs to the next one's day: a trade
+    booked on a weekend or a holiday - shares found gone from the account then, say - belongs to the session before
+    it, as clock.session_date has it and as the P/L summary and the Results page count it."""
+    return _ny_bounds(first)[0], _ny_bounds(clock.next_trading_day(last))[0]
 
 
 #: a trade with no exit fills on record (a record older than the fills, or one still whole)

@@ -437,3 +437,37 @@ def test_the_results_the_session_report_and_the_replay_report_all_carry_the_yard
     engine.replay._results = {"ran_at": dt.datetime.combine(clock.next_trading_day(day), dt.time(12, 0),
                                                             tzinfo=clock.NY).isoformat(), "sessions": 1}
     assert engine.replay_state()["yardstick"]["INTRADAY"]["first"] == day.isoformat()
+
+
+def test_a_close_booked_on_a_weekend_is_in_the_report_of_the_session_before_it_and_in_no_other(engine):
+    repo = engine.repo
+    friday = clock.prev_trading_day(clock.session_date() - dt.timedelta(days=7))     # well before the entry made now
+    while friday.weekday() != 4:
+        friday = clock.prev_trading_day(friday)
+    monday = clock.next_trading_day(friday)
+    saturday = dt.datetime.combine(friday + dt.timedelta(days=1), dt.time(10, 0), tzinfo=clock.NY)
+    play = Play(symbol="AAA", side=Side.LONG, strategy="setup_a", kind=StrategyKind.TECHNICAL, timeframe=Timeframe.SWING,
+                entry=100.0, stop=98.0, targets=[104.0])
+    repo.record_play(play)
+    tid = repo.open_trade(play, 100.0, 10, "paper")
+    repo.close_trade(tid, exit_price=104.0, exit_reason="closed-outside", exit_time=saturday)     # found gone, booked late
+    stamp = saturday.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    repo.create_pair_trade({"id": "pair_1", "pair": "PXA/PXB", "first": "PXA", "second": "PXB", "side": "LONG_SPREAD",
+                            "status": "CLOSED", "realized_pl": 50.0, "r_multiple": 0.5, "closed_at": stamp,
+                            "created_at": stamp})
+
+    [row] = engine.results()["venues"][0]["rows"]
+    assert (row["session"], row["trades"]) == (friday.isoformat(), 1)           # the Results page has it on the Friday
+    assert [t["id"] for t in repo.closed_trades_between(friday, friday)] == [tid]       # ...and so have the reports
+    assert [t["id"] for t in repo.trades_on(friday)] == [tid]
+    assert [r["id"] for r in repo.pair_trades_closed_between(friday, friday)] == ["pair_1"]
+    assert not (repo.closed_trades_between(monday, monday) or repo.trades_on(monday)
+                or repo.pair_trades_closed_between(monday, monday))
+    review = engine.review_session(friday)["review"]
+    assert (review["day"]["trades"], review["day"]["realized_pl"], len(review["pairs"])) == (1, 40.0, 1)
+    assert engine.review_session(monday)["ok"] is False                         # nothing was traded on the Monday
+
+    # the mark of such a record reaches the same session's row in the Reports list
+    engine.set_trade_excluded(tid, True)
+    [listed] = engine.journal_state()["days"]
+    assert (listed["session"], listed["trades"], listed["left_out"]) == (friday.isoformat(), 0, 1)

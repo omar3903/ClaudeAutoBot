@@ -1809,7 +1809,9 @@ follows every play the way the automatic exits would. Its settings are in
 
 At `journal.review_at` (16:15 ET) the bot writes a report on the session, kept in
 the database (`daily_reviews`) and in `data/journal/`. **Reports** in the header opens
-it — the newest first, every earlier one a click away.
+it — the newest first, every earlier one a click away. A trade booked on a weekend or a
+holiday belongs to the session before it, here as on the Results page and in the P/L
+summary; one booked after its session's report was written is in it once it is rebuilt.
 
 ### The market's movers
 

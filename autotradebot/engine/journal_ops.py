@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..research.replay import ReplaySettings
 from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, counted, first_sightings, review_day,
                                 trade_rows, with_money, without_left_out)
-from ..research.results import session_open
+from ..research.results import session_of, session_open
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
 from .chart import candles
@@ -26,16 +26,6 @@ from ..util import clock
 from .support import movers_built
 
 log = logging.getLogger(__name__)
-
-
-def _session_of(trade: Mapping[str, Any]) -> Optional[str]:
-    """The New York day a closed trade's exit was booked on - the session whose review lists it."""
-    stamp = trade.get("exit_time")
-    if not stamp:
-        return None
-    at = dt.datetime.fromisoformat(str(stamp))
-    at = at.replace(tzinfo=dt.timezone.utc) if at.tzinfo is None else at
-    return at.astimezone(clock.NY).date().isoformat()
 
 
 def _pairs_sentence(rows: Sequence[Mapping[str, Any]]) -> str:
@@ -412,7 +402,7 @@ class JournalOps:
         closed trades, R and P/L. A review keeps the figures it was written with; a mark set afterwards is
         applied here, from the trade records, to the sessions it touches, and a session whose review was written
         without a marked record is counted again too - its mark may be lifted since. The rest stay as written."""
-        marked = {_session_of(t) for t in self._left_out() if not t.get("pair_id")}
+        marked = {str(session_of(t)) for t in self._left_out() if not t.get("pair_id")}
         out = []
         for row in days:
             if row["session"] in marked or row.get("wrote_left_out"):
