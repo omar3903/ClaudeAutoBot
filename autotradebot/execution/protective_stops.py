@@ -830,8 +830,8 @@ class ProtectiveStops:
         for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
         earlier in this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders
         of other records that this run doesn't follow - an earlier run's, not taken over yet. A record on the
-        other side of the stock is no claim on these shares; one whose side can't be read is counted, the
-        cautious way."""
+        other side of the stock is no claim on these shares, nor is one opened in another account - IBKR lists the
+        orders of every account of the login; one that can't be read is counted, the cautious way."""
         stops: Dict[str, float] = {}
         targets: Dict[str, float] = {}
         for other, st in list(self._stops.items()):
@@ -869,6 +869,8 @@ class ProtectiveStops:
                 record = None
             if record and record.get("side") and record["side"] != side:
                 continue                                 # a record the other way: its orders close other shares
+            if record and record.get("other_account"):
+                continue                                 # opened in another account: they sell the shares held there
             total += shares
         return total
 

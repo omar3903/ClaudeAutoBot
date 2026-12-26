@@ -221,6 +221,46 @@ def test_nothing_is_sent_for_a_position_of_another_account(engine, monkeypatch):
     assert engine.open_risk_usd() == 0.0
 
 
+# ---------------------------------------------------------------- the same stock held in the account connected now
+class Orders:
+    """The orders working at IBKR, of every account of the login, and what is sent and called off."""
+
+    def __init__(self, engine, *working):
+        self.working, self.sent, self.cancelled = list(working), [], []
+        engine._broker.place_order, engine._broker.cancel_order = self.place, self.cancelled.append
+        engine._broker.list_orders = lambda status=None: list(self.working)
+
+    def place(self, req):
+        order = _order(f"new{len(self.sent) + 1}", req.client_tag, req.quantity, stop_price=req.stop_price)
+        self.sent.append(order)
+        self.working.append(order)
+        return order
+
+
+def _order(order_id, tag, qty, **kw):
+    return OrderResult(order_id=order_id, status="SUBMITTED", symbol="AAA", side=Side.SHORT, submitted_qty=qty,
+                       tag=tag, **kw)
+
+
+def _in_both(engine, monkeypatch, here=5.0):
+    """5 AAA open in the first account, then the second one connected, which holds ``here`` AAA of its own."""
+    away = _opened(engine)
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0)], SECOND: [("AAA", here)]})
+    _log_in(engine, monkeypatch, SECOND)
+    engine._broker.connected_since -= 120
+    engine._refresh_account()
+    return away
+
+
+def test_the_stop_of_another_account_covers_none_of_the_shares_held_here(engine, monkeypatch):
+    away = _in_both(engine, monkeypatch)
+    mine = _opened(engine)
+    orders = Orders(engine, _order("7", f"stop:{away}", 5, stop_price=95.0))
+    engine.executor._protect_positions()
+    assert [(o.tag, o.submitted_qty) for o in orders.sent if o.tag.startswith("stop:")] == [(f"stop:{mine}", 5)]
+    assert orders.cancelled == [] and engine.executor.unprotected() == []
+
+
 def test_a_quit_doesnt_wait_for_a_position_of_another_account(engine, monkeypatch):
     tid = _opened(engine)
     _log_in(engine, monkeypatch, SECOND)
