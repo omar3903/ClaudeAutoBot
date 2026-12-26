@@ -288,11 +288,16 @@ class ResearchOps:
         return share if key in self._practice and share < 1.0 else None
 
     def practice_note(self) -> str:
-        """What practice size comes to, in a few words, for the status strip and the settings: the risk, and the
-        most one position may hold."""
+        """What practice size comes to, in a few words, for the status strip and the settings: the risk, as the
+        position size factor scales it (size_play), and the most one position may hold, which the factor doesn't
+        raise."""
         risk = self.settings.config.risk
         share = float(getattr(risk, "practice_position_pct", 100.0))
-        words = f"{PRACTICE_RISK * float(risk.max_risk_per_trade_pct):g}% of the account at risk a trade"
+        factor = float(self.size_factor)
+        pct = round(PRACTICE_RISK * float(risk.max_risk_per_trade_pct) * factor, 4)
+        words = f"{pct:g}% of the account at risk a trade"
+        if factor != 1.0:
+            words = f"at position size factor {factor:g}x, {words}"
         if share < 100.0:
             words += f", {float(risk.max_position_pct_of_equity) * share / 100.0:g}% of it at most in one position"
         return words

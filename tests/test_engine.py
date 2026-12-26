@@ -787,6 +787,24 @@ def test_an_unproven_setups_position_holds_a_share_of_the_position_cap_until_it_
     assert "practice" not in engine.assess_play(p.id)["order_preview"]["sizing"]["limits"]["per_position"]
 
 
+def test_the_practice_risk_the_strip_states_is_the_one_a_trade_is_sized_on_at_any_size_factor(engine, monkeypatch):
+    risk = engine.settings.config.risk
+    monkeypatch.setattr(risk, "max_position_pct_of_equity", 12.0)
+    monkeypatch.setattr(risk, "practice_position_pct", 25.0)
+    engine.autopilot.configure(enabled=True, require_proven=False)
+    engine._refresh_account()
+    engine.board.replace([_play("T04")], None)
+    [p] = engine.board.plays.values()
+    for factor, budget in ((1.0, 0.25), (3.0, 0.75), (0.5, 0.125)):
+        assert engine.set_size_factor(factor)["ok"]
+        limits = engine.assess_play(p.id)["order_preview"]["sizing"]["limits"]
+        assert (limits["risk_budget"]["pct"], limits["per_position"]["pct"]) == (budget, 3.0)
+        note = engine.practice_note()
+        assert f"{budget:g}% of the account at risk a trade, 3% of it at most in one position" in note
+        assert ("size factor" in note) == (factor != 1.0) and engine.autopilot.status()["practice_note"] == note
+    assert note.startswith("at position size factor 0.5x, ")
+
+
 def test_a_play_the_practice_cap_sizes_to_nothing_says_so(engine, monkeypatch):
     risk = engine.settings.config.risk
     monkeypatch.setattr(risk, "max_position_pct_of_equity", 12.0)
