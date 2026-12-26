@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_order_follow_up import VENUE, _AuditedRepo, _Broker, _executor, _refuses_once, _Repo, _trade
-from autotradebot.brokers.base import BrokerError
+from autotradebot.brokers.base import BrokerError, OrderOutcomeUnknown, OrderRejected
 from autotradebot.core.enums import OrderType, PlayStatus, Side, TimeInForce
 from autotradebot.core.models import Fill, OrderResult
 
@@ -1477,6 +1477,62 @@ def test_closing_an_unbooked_entrys_shares_without_a_record_settles_it_so_no_rec
     ex.sync_open_orders()
     # no record for shares being sold - so no stop beside the close, and no exit of the record's own after it
     assert repo.open_trades() == [] and broker.stops() == [] and len(broker.orders) == 2
+
+
+def _answer_closes_with(broker, error):
+    """The broker answers every order closing shares without a record with ``error``. Returns the ones it was sent."""
+    sent, place = [], broker.place_order
+
+    def place_order(req):
+        if req.client_tag.startswith("unwind:"):
+            sent.append(req)
+            raise error
+        return place(req)
+
+    broker.place_order = place_order
+    return sent
+
+
+def test_a_refused_close_of_shares_without_a_record_says_why_and_their_entry_is_still_booked():
+    from test_order_follow_up import _unbooked_entry
+
+    broker, repo = _StopBroker({"AAA": 10}), _AuditedRepo([])
+    ex, play, allow = _unbooked_entry(broker, repo)
+    sent = _answer_closes_with(broker, OrderRejected("AAA can't be sold right now"))
+    assert ex.close_untracked("AAA", "LONG", 10) == {"ok": False, "reason": "AAA can't be sold right now"}
+    row = repo.rows("PLACE")[-1]
+    assert (row["ok"], row["request"]["tag"], row["message"]) == (False, "unwind:AAA", "AAA can't be sold right now")
+    assert not ex.flatten_untracked("AAA", "LONG", 10) and len(sent) == 2      # refused, so it may be tried again
+    # nothing was sold, so the entry stays followed: with the database back its shares get their record and their stop
+    assert [w["unbooked"] for w in ex.working_entries()] == [True] and play.status is not PlayStatus.ERROR
+    allow()
+    ex.sync_open_orders()
+    [t] = repo.open_trades()
+    assert (t["symbol"], t["quantity"], play.status) == ("AAA", 10, PlayStatus.FILLED)
+    assert [s.quantity for s in broker.stops()] == [10]
+
+
+@pytest.mark.parametrize("error, why", [(OrderOutcomeUnknown("no answer within 10 s"), "no answer within 10 s"),
+                                        (TimeoutError(), "no answer from the broker in time")])
+def test_an_unanswered_close_of_shares_without_a_record_may_have_sold_them_so_their_entry_is_let_go(error, why):
+    from test_order_follow_up import _unbooked_entry
+
+    broker, repo = _StopBroker({"AAA": 10}), _AuditedRepo([])
+    ex, play, allow = _unbooked_entry(broker, repo)
+    sent = _answer_closes_with(broker, error)
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out == {"ok": False, "sent_unknown": True,
+                   "reason": f"{why}. Check the AAA position before closing it again."}
+    row = repo.rows("PLACE")[-1]
+    assert (row["ok"], row["message"], row["response"]["outcome"]) == (False, why, "unknown")
+    # it may have reached the broker: a record opened now would get a stop and an exit that sell those shares again
+    assert ex.working_entries() == [] and ex._unbooked == {} and play.status is PlayStatus.ERROR
+    allow()
+    ex.sync_open_orders()
+    assert repo.open_trades() == [] and broker.stops() == [] and len(sent) == 1    # nor is it sent again by itself
+    broker.positions["AAA"] = 0                                                # it had gone through
+    out = ex.close_untracked("AAA", "LONG", 10)                                # an Exit on a list not refreshed yet
+    assert not out["ok"] and "nothing sent" in out["reason"] and len(sent) == 1
 
 
 def test_shares_booked_since_they_were_listed_without_a_record_are_not_closed_again_by_that_exit():
