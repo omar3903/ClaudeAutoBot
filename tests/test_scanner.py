@@ -348,9 +348,10 @@ def test_the_previous_close_is_the_last_sessions_or_none():
     assert prev_close(stale, held.iloc[:20], day) is None           # bars read during that session, and not since
 
 
-def test_a_weekday_the_market_was_shut_that_the_calendar_doesnt_list_isnt_taken_for_a_missed_session():
-    # the session after a closure the holiday calendar doesn't hold, as for a national day of mourning
+def test_a_weekday_the_market_was_shut_that_the_calendar_doesnt_list_isnt_taken_for_a_missed_session(monkeypatch):
+    # the session after a closure announced since the holiday calendar was written, as for a national day of mourning
     day, shut, last = dt.date(2025, 1, 10), dt.date(2025, 1, 9), dt.date(2025, 1, 8)
+    monkeypatch.delitem(clock._HOLIDAYS, shut)                      # that one is in it by now
     assert clock.prev_trading_day(day) == shut
     sessions = [dt.date(2025, 1, 6), dt.date(2025, 1, 7), last, day]                 # no bars on the day it was shut
     index = pd.DatetimeIndex([t for d in sessions
