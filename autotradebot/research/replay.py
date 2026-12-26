@@ -200,13 +200,10 @@ def replay_intraday(strategies: Sequence[Strategy], symbol: str, bars: pd.DataFr
                     sessions: Any = None, market: Optional[Mapping[dt.date, float]] = None,
                     earnings: Sequence[str] = (), news: Sequence[Mapping[str, Any]] = (),
                     benchmark_bars: Optional[pd.DataFrame] = None,
-                    benchmark_daily: Optional[pd.DataFrame] = None,
-                    records: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[SimTrade]:
+                    benchmark_daily: Optional[pd.DataFrame] = None) -> List[SimTrade]:
     """``bars``: 5-minute candles over several sessions; ``daily``: completed daily candles;
     ``sessions``: how many of the latest sessions in ``bars`` to replay, or the very sessions (dates) -
     the days the stock was in play; the other sessions in ``bars`` are only looked back over;
-    ``records``: each strategy's pooled record (research/weights.py pooled_odds), so the plays state
-    the same calibrated odds they state live;
     ``market``: the probability of the turbulent regime for each day, known before it opened;
     ``earnings``: when SEC accepted the stock's earnings filings (8-K item 2.02), ISO times in UTC;
     ``news``: the stock's stored stories, each with ``at`` (ISO, UTC) - the news checks see, at
@@ -230,8 +227,7 @@ def replay_intraday(strategies: Sequence[Strategy], symbol: str, bars: pd.DataFr
         flatten_at = _at(day, clock.regular_close_time(day)) - pd.Timedelta(minutes=settings.flatten_before_close_min)
         benchmark = _Benchmark(benchmark_daily, benchmark_bars, day)
         trades += _replay_session(day_trades, symbol, session, bars, prior_daily, flatten_at, settings, noise,
-                                  regime(market, day), earnings_signals(earnings, day), stories, benchmark, records,
-                                  drift)
+                                  regime(market, day), earnings_signals(earnings, day), stories, benchmark, drift)
     return trades
 
 
@@ -239,8 +235,7 @@ def _replay_session(strategies: Sequence[Strategy], symbol: str, session: pd.Dat
                     prior_daily: pd.DataFrame, flatten_at: pd.Timestamp, settings: ReplaySettings,
                     noise: NoiseSettings, market: Dict[str, Any], signals: Any,
                     stories: Sequence[Tuple[pd.Timestamp, Mapping[str, Any]]] = (),
-                    benchmark: Optional["_Benchmark"] = None,
-                    records: Optional[Mapping[str, Mapping[str, Any]]] = None, drift: float = 0.0) -> List[SimTrade]:
+                    benchmark: Optional["_Benchmark"] = None, drift: float = 0.0) -> List[SimTrade]:
     trades: List[SimTrade] = []
     open_positions: Dict[str, _Position] = {}
     waited: Dict[str, _Position] = {}               # the same setups, entered Autopilot's way (entry_rule "second")
@@ -248,7 +243,6 @@ def _replay_session(strategies: Sequence[Strategy], symbol: str, session: pd.Dat
     entered: set = set()                            # ...and entered on sight: the board offers a setup once a
                                                     # session, so one that shows again later isn't a new trade
     seen_before: set = set()
-    records = {k: dict(v) for k, v in (records or {}).items()}
     shared = session_series(history, strategies)
     for i in range(settings.warmup_bars, len(session) - 1):
         closed_at, next_at, next_bar = session.index[i] + BAR, session.index[i + 1], session.iloc[i + 1]
@@ -265,7 +259,7 @@ def _replay_session(strategies: Sequence[Strategy], symbol: str, session: pd.Dat
                               now=closed_at.to_pydatetime(), signals=signals, market=dict(market),
                               news=news_at(stories, closed_at),
                               benchmark=benchmark.closes_at(closed_at) if benchmark is not None else None,
-                              shared=_shared_through(shared, start, end, window.index), records=records)
+                              shared=_shared_through(shared, start, end, window.index))
         signals_now = _signals(strategies, ctx, noise, settings.min_reward_risk)
         activity = intraday_metrics(symbol, window, prior_daily) if signals_now else None
         for strategy, play, flags in signals_now:
@@ -311,13 +305,11 @@ def replay_swing(strategies: Sequence[Strategy], symbol: str, daily: pd.DataFram
                  settings: ReplaySettings = ReplaySettings(), noise: NoiseSettings = NoiseSettings(),
                  sessions: int = 250, market: Optional[Mapping[dt.date, float]] = None,
                  news: Sequence[Mapping[str, Any]] = (),
-                 benchmark_daily: Optional[pd.DataFrame] = None,
-                 records: Optional[Mapping[str, Mapping[str, Any]]] = None) -> List[SimTrade]:
+                 benchmark_daily: Optional[pd.DataFrame] = None) -> List[SimTrade]:
     """Signals at each session's close, fills at the next open. Trades still open
     when the candles run out are left out - their result isn't known yet."""
     swing = [s for s in strategies if s.kind is StrategyKind.TECHNICAL and s.timeframe is Timeframe.SWING]
     stories = _stories(news)
-    records = {k: dict(v) for k, v in (records or {}).items()}
     trades: List[SimTrade] = []
     open_positions: Dict[str, _Position] = {}
     drift = drift_per_bar(daily.iloc[max(60, len(daily) - sessions - 1):], intraday=False)
@@ -330,8 +322,7 @@ def replay_swing(strategies: Sequence[Strategy], symbol: str, daily: pd.DataFram
         ctx = StrategyContext(symbol=symbol, intraday=None, daily=history,
                               quote=quote_from_price(symbol, float(history["close"].iloc[-1])),
                               now=close_at.to_pydatetime(), market=regime(market, next_at.date()),
-                              news=news_at(stories, close_at), benchmark=benchmark.closes_at(close_at, whole_day=True),
-                              records=records)
+                              news=news_at(stories, close_at), benchmark=benchmark.closes_at(close_at, whole_day=True))
         signals_now = _signals(swing, ctx, noise, settings.min_reward_risk) if swing else []
         activity = daily_metrics(symbol, history) if signals_now else None
         for strategy, play, flags in signals_now:
@@ -438,9 +429,10 @@ def _stories(news: Sequence[Mapping[str, Any]]) -> List[Tuple[pd.Timestamp, Mapp
 def news_at(stories: Sequence[Tuple[pd.Timestamp, Mapping[str, Any]]], now: pd.Timestamp,
             days: int = 5) -> Optional[Dict[str, Any]]:
     """The stock's news as it stood at ``now``: the stories out by then (the last few days), read
-    just now. None when the replay was given no stories for the stock - then, as live, the news
-    checks stay silent rather than claim the move came without news."""
-    if not stories:
+    just now. None when the replay was given no stories for the stock, or none from so far back: before a
+    stock's first kept story its news wasn't being read. Then, as live, the news checks stay silent rather than
+    claim the move came without news."""
+    if not stories or now < stories[0][0]:
         return None
     since = now - pd.Timedelta(days=days)
     return {"checked_at": now.to_pydatetime(),
@@ -689,15 +681,21 @@ def flagged(trade: SimTrade, check: str) -> bool:
 def noise_report(trades: Sequence[SimTrade], split: Optional[Mapping[str, Optional[str]]] = None) -> Dict[str, Dict[str, Any]]:
     """For each check: the trades it removes and how they did against the ones it keeps -
     over every session, and over the held-out sessions alone when ``split`` says which. Measured on
-    the entries made on sight: one trade per setup."""
+    the entries made on sight: one trade per setup. ``by_kind`` holds the same for the day trades and the swing
+    trades alone: costs weigh more on a day trade, so in one table a flag seen mostly on day trades looks like
+    it removes losers when it only removes day trades."""
     trades = on_sight(trades)
-    late = [t for t in trades if held_out(t, split)] if split else []
+
+    def compare(some: Sequence[SimTrade], test) -> Dict[str, Any]:
+        out = _compare(*_partition(some, test))
+        if split:
+            out["held_out"] = _compare(*_partition([t for t in some if held_out(t, split)], test))
+        return out
+
+    kinds = {kind: [t for t in trades if t.timeframe == kind] for kind in sorted({t.timeframe for t in trades})}
 
     def measure(test) -> Dict[str, Any]:
-        out = _compare(*_partition(trades, test))
-        if split:
-            out["held_out"] = _compare(*_partition(late, test))
-        return out
+        return {**compare(trades, test), "by_kind": {kind: compare(some, test) for kind, some in kinds.items()}}
 
     report = {check: measure(lambda t, c=check: flagged(t, c)) for check in MEASURED_CHECKS}
     report["all_checks"] = measure(lambda t: any(flagged(t, c) for c in MEASURED_CHECKS))
@@ -717,19 +715,25 @@ def learned_skips(report: Optional[Mapping[str, Mapping[str, Any]]]) -> List[str
     """The checks from the books' statistics and the news that the replay shows are worth
     skipping: over every session the trades they remove did clearly worse - LEARN_MIN_GAP_R a
     trade or more, and LEARN_MAX_T standard errors or further below the ones they keep - and over
-    the held-out sessions they did worse too. A result from before the replay measured its t
-    teaches nothing until the next replay."""
+    the held-out sessions they did worse too. A skip covers day and swing trades alike, so it has to be earned
+    on each kind it removes enough of to judge, never on the two in one table. A result from before the replay
+    measured its t, or each kind alone, teaches nothing until the next replay."""
     out = []
     for check in LEARNABLE_CHECKS:
-        row = (report or {}).get(check) or {}
-        removed, kept, t = row.get("removed_avg_r"), row.get("kept_avg_r"), row.get("t")
-        if removed is None or kept is None or t is None:
-            continue
-        # the averages are kept to a thousandth, so a gap of exactly the margin isn't lost to rounding
-        clear = kept - removed >= LEARN_MIN_GAP_R - 1e-9 and t <= LEARN_MAX_T
-        if clear and str((row.get("held_out") or {}).get("verdict", "")).startswith("helps"):
+        kinds = (((report or {}).get(check) or {}).get("by_kind") or {}).values()
+        judged = [row for row in kinds if int(row.get("removes") or 0) >= MIN_SAMPLE]
+        if judged and all(_worth_skipping(row) for row in judged):
             out.append(check)
     return out
+
+
+def _worth_skipping(row: Mapping[str, Any]) -> bool:
+    removed, kept, t = row.get("removed_avg_r"), row.get("kept_avg_r"), row.get("t")
+    if removed is None or kept is None or t is None:
+        return False
+    # the averages are kept to a thousandth, so a gap of exactly the margin isn't lost to rounding
+    clear = kept - removed >= LEARN_MIN_GAP_R - 1e-9 and t <= LEARN_MAX_T
+    return clear and str((row.get("held_out") or {}).get("verdict", "")).startswith("helps")
 
 
 def _compare(removed: Sequence[SimTrade], kept: Sequence[SimTrade]) -> Dict[str, Any]:
