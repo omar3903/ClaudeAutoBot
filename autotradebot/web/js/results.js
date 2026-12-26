@@ -83,9 +83,9 @@ function feesNote(v, t) {
   const since = data.fees_since
     ? `The app has recorded the broker's commissions since ${escapeHtml(data.fees_since)}`
     : "No commission from a broker is on record yet";
-  return `<p class="muted"><b>${plural(t.estimated, "trade")} here ${t.estimated === 1 ? "was" : "were"} booked before commissions</b>:
-    no commission is on record for ${t.estimated === 1 ? "it" : "them"}. ${since}; a broker keeps a fill's commission report for the day only,
-    so the earlier ones can't be fetched afterwards. For those trades the page shows an <b>estimate</b> at IBKR's fixed rate
+  return `<p class="muted"><b>${plural(t.estimated, "trade")} here ${t.estimated === 1 ? "has" : "have"} an order with no commission on record.</b>
+    ${since}; a broker keeps a fill's commission report for the day only, so one the app didn't get that day
+    can't be fetched afterwards. For those orders the page shows an <b>estimate</b> at IBKR's fixed rate
     (${rateText(data.rate)}), marked <span class="badge warn" data-term="fees_estimate">est.</span>, and every figure with an estimate in it starts with ≈.</p>`;
 }
 
@@ -173,7 +173,7 @@ function setupsHTML(rows) {
 
 function sessionRow(r) {
   const notes = [
-    r.estimated ? `<span class="badge warn" title="${escapeHtml(`${plural(r.estimated, "trade")} of this session ${r.estimated === 1 ? "has" : "have"} no commission on record: booked before commissions, shown with an estimate`)}">before commissions</span>` : "",
+    r.estimated ? `<span class="badge warn" title="${escapeHtml(`${plural(r.estimated, "trade")} of this session ${r.estimated === 1 ? "has" : "have"} an order with no commission on record: an estimate stands in for it`)}">commission missing</span>` : "",
     r.left_out ? `<span class="badge warn" data-term="left_out" title="${escapeHtml(`Not counted in this row: ${usd(r.left_out_net)} after commissions`)}">${r.left_out} left out</span>` : "",
   ].filter(Boolean).join(" ");
   return `<tr><td>${escapeHtml(longDate(r.session))} ${notes}</td><td class="num">${count(r.trades)}</td>

@@ -66,6 +66,24 @@ def test_a_broker_trade_with_no_fee_on_record_gets_an_estimate_and_a_recorded_fe
     assert dollars_at_risk(_trade("t5", MON, 0.0, qty=200, entry=20.0, stop=19.5)) == 100.0
 
 
+def test_an_order_with_no_fee_on_record_is_estimated_beside_the_one_that_has_its_fee():
+    # the entry's $5 is on record, the exit's never came in: the shares were found gone on a later session
+    whole = _trade("t1", MON, 995.0, fees=5.0)
+    whole["fills"] = [{"leg": "ENTRY", "quantity": 1000, "price": 50.0, "commission": 5.0},
+                      {"leg": "EXIT", "quantity": 1000, "price": 51.0, "commission": 0.0}]
+    assert costed(whole, RATE) == {"gross": 1000.0, "fees": 5.0, "fees_est": 5.0, "net": 990.0, "risk": 1000.0, "r": 0.99}
+    total = build_results([whole], RATE)["venues"][0]["total"]
+    assert (total["fees"], total["fees_est"], total["net"], total["estimated"]) == (5.0, 5.0, 990.0, 1)
+
+    parts = {**whole, "fills": [whole["fills"][0], {"leg": "EXIT", "quantity": 100, "price": 51.0, "commission": 0.0},
+                                {"leg": "EXIT", "quantity": 900, "price": 51.0, "commission": 0.0}]}
+    assert costed(parts, RATE)["fees_est"] == pytest.approx(1.0 + 4.5)          # each part without a fee, by itself
+    assert costed({**whole, "broker": "paper"}, RATE)["fees_est"] == 0.0        # the simulator's own fills: nothing
+    # a fee kept on the trade and on none of its fills can't be told apart, so it counts as the whole of them
+    assert costed({**parts, "fees": 10.0, "fills": [{**f, "commission": 0.0} for f in parts["fills"]]}, RATE)["fees_est"] == 0.0
+    assert costed({**whole, "fills": []}, RATE)["fees_est"] == 0.0
+
+
 # ---------------------------------------------------------------- one row per session
 def test_a_session_row_adds_up_its_trades_and_keeps_the_running_total():
     trades = [_trade("t1", MON, 500.0), _trade("t2", MON, -300.0), _trade("t3", TUE, -200.0, fees=10.0)]

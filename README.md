@@ -838,19 +838,20 @@ one row for every session a trade closed in:
 |---|---|
 | Trades | how many closed that session |
 | Gross | what they made before any commission |
-| Commissions | the ones on record, or an estimate (see below) |
+| Commissions | the ones on record, and an estimate for the missing ones (see below) |
 | Net | gross less the commissions |
 | % of account | net against what the account was worth when the session opened |
 | R | the trades' result in R, after the same commissions |
 | Running total | net, added up from the first session to this one |
 
-* **Before commissions.** A trade at a broker with no commission on record was
-  booked before commissions: a broker keeps a fill's commission report for the
-  day only, so one the app didn't record at the time can't be fetched later.
-  For those trades the page shows an **estimate** at IBKR's fixed rate — the
+* **Missing commissions.** Some orders at a broker have no commission on record:
+  those of the trades booked before the app recorded commissions, or the exit of
+  shares found gone on a later session. A broker keeps a fill's commission report
+  for the day only, so one the app didn't record at the time can't be fetched later.
+  For each such order the page shows an **estimate** at IBKR's fixed rate — the
   rate the replay assumes (`replay.commission_per_share`, `commission_min`,
   `commission_max_pct`: $0.005 a share, at least $1 an order, at most 1% of its
-  value) — marked **est.**, with a *before commissions* badge on the session
+  value) — marked **est.**, with a *commission missing* badge on the session
   and a leading **≈** on every figure the estimate went into. It is an
   estimate, never what the account paid. The simulator's trades are never
   estimated: they paid what it charges.

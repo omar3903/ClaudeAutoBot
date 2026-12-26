@@ -5,7 +5,7 @@ This reads the same trade records and says, for each account apart - the IBKR pa
 the built-in simulator - and for each session a trade closed in:
 
 * how many trades closed, and what they made **before** commissions (gross);
-* the commissions: the ones on record, or - for a trade at a broker with none on record - an
+* the commissions: the ones on record, and - for an order at a broker with none on record - an
   **estimate** at IBKR's fixed rate, marked as an estimate wherever it is shown. IBKR keeps only the
   current day's executions, so a fee the app didn't record at the time can't be had afterwards;
 * what was left **after** them (net), as money, as a percentage of what the account was worth when
@@ -68,12 +68,17 @@ def _shares(t: Mapping[str, Any]) -> float:
 
 
 def estimated_fees(t: Mapping[str, Any], rate: FeeRate) -> float:
-    """What a trade's orders would have cost at ``rate``: one order for each fill on record (the entry, and
-    every exit - a position taken off in parts paid for each part), or the entry and one exit when the record
-    has no fills on file."""
-    fills = t.get("fills") or []
+    """What a trade's orders with no commission on record would have cost at ``rate``: one order for each such
+    fill (the entry, and every exit - a position taken off in parts paid for each part), or the entry and one exit
+    when the record has no fills on file. A trade can have the fee of one order and not of another: shares found
+    gone on a later session are booked with none. Fees kept on the trade and on none of its fills can't be put
+    down to an order, so they count as the whole of them: nothing is estimated."""
+    fills, fees = t.get("fills") or [], float(t.get("fees") or 0.0)
+    if abs(fees - sum(float(f.get("commission") or 0.0) for f in fills)) > 0.005:
+        return 0.0
     if fills:
-        return sum(rate.order(f.get("quantity") or 0.0, f.get("price") or 0.0) for f in fills)
+        return sum(rate.order(f.get("quantity") or 0.0, f.get("price") or 0.0) for f in fills
+                   if not f.get("commission"))
     exit_price = t.get("exit_avg_price") or t.get("exit_price") or 0.0
     return rate.order(_shares(t), t.get("entry_price") or 0.0) + rate.order(_shares(t), exit_price)
 
@@ -89,11 +94,11 @@ def dollars_at_risk(t: Mapping[str, Any]) -> float:
 
 def costed(t: Mapping[str, Any], rate: FeeRate) -> Dict[str, Any]:
     """One closed trade's money: before commissions, the commissions, and after them. A record's P/L is kept
-    after the fees on record, so they are added back for the gross. A trade at a broker with no fee on record
-    gets an estimate (``fees_est``), which comes off its net and its R the way a recorded fee would have."""
+    after the fees on record, so they are added back for the gross. An order at a broker with no fee on record
+    gets an estimate (``fees_est``), which comes off the net and the R the way a recorded fee would have."""
     pl, fees = float(t.get("realized_pl") or 0.0), float(t.get("fees") or 0.0)
     venue = t.get("broker") or SIMULATOR
-    estimate = estimated_fees(t, rate) if venue != SIMULATOR and fees == 0.0 else 0.0
+    estimate = estimated_fees(t, rate) if venue != SIMULATOR else 0.0
     risk, r = dollars_at_risk(t), t.get("r_multiple")
     return {"gross": pl + fees, "fees": fees, "fees_est": estimate, "net": pl - estimate, "risk": risk,
             "r": None if r is None else float(r) - (estimate / risk if risk else 0.0)}
