@@ -863,7 +863,76 @@ The header's **P/L today** and the **P/L summary**'s *Realized today* and
 *Realized week* add up the trades closed this session and in the last five, by
 when they closed — a swing trade entered last week and closed today is today's —
 on the account orders go to now (the simulator, the IBKR paper account or the
-live one). The summary's other figures cover every closed trade.
+live one). The summary's other figures — the closed trades by type and the
+records left out of statistics among them — are that account's own trades too,
+with the other accounts listed beside it: the simulator's trades and a broker's
+were never the same money, so they are never added together.
+
+### Results — what the trading really made
+
+**Results** (top bar) is the honest ledger. For each account by itself it lists
+one row for every session a trade closed in:
+
+| Column | What it is |
+|---|---|
+| Trades | how many closed that session |
+| Gross | what they made before any commission |
+| Commissions | the ones on record, and an estimate for the missing ones (see below) |
+| Net | gross less the commissions |
+| % of account | net against what the account was worth when the session opened |
+| R | the trades' result in R, after the same commissions |
+| Running total | net, added up from the first session to this one |
+
+* **Missing commissions.** Some orders at a broker have no commission on record:
+  those of the trades booked before the app recorded commissions, or the exit of
+  shares found gone on a later session. A broker keeps a fill's commission report
+  for the day only, so one the app didn't record at the time can't be fetched later.
+  For each such order the page shows an **estimate** at IBKR's fixed rate — the
+  rate the replay assumes (`replay.commission_per_share`, `commission_min`,
+  `commission_max_pct`: $0.005 a share, at least $1 an order, at most 1% of its
+  value) — marked **est.**, with a *commission missing* badge on the session
+  and a leading **≈** on every figure the estimate went into. It is an
+  estimate, never what the account paid. The simulator's trades are never
+  estimated: they paid what it charges.
+* **Against the market.** From the session of the first closed trade to the last
+  one's, on the same starting capital, two yardsticks: holding SPY (the S&P 500
+  fund), and SPY bought at each open and sold at each close — the only part of
+  the market's move a bot that is flat by every close could have had. They count
+  every session in between, also those the account closed no trade in; the page
+  says in how many it did. Price only, from the fund's daily candles on disk. The
+  same two lines are on each session's report and on the replay's report in the
+  Strategies panel.
+* **By setup.** Each setup's trades at the account: their average R, and beside
+  it the **R per dollar risked** (the total made over the total put at risk)
+  and the **dollars a session**. An average R counts every trade alike; when
+  the size differs from trade to trade the two can point opposite ways, and the
+  R per dollar risked is the one the account felt. The dollars a session are
+  over the sessions that had one of the setup's trades closing, here, in the
+  session's report and in the replay's line in the Strategies panel alike.
+* The account's value is the app's own reading of it. An account kept in
+  another currency moves with the exchange rate too, so it is the base for the
+  percentage and not a check on the trades' P/L.
+
+### Leaving a record out of statistics
+
+A trade record has a **Statistics** switch (open it from Trade history):
+**Leave out**, with an optional reason, and **Count it again**. It is your call,
+record by record — nothing in the app sets it. Use it for a record that doesn't
+show how a setup trades: one made by a fault in the order handling, say, or a
+test. The record stays as it is, with its fills and orders, and stays in every
+list with a *left out* badge. A pair trade counts as one trade, so the switch on
+either of its legs sets or lifts the mark on both. It stops counting toward:
+
+* the P/L summary's statistics and the Results page (both say how many records
+  they leave out and what those came to; Results can count them again);
+* its setup's real-trade record, and so the evidence weight, the odds the
+  setup's plays state, its half-Kelly size and the "losing in real trades" check;
+* the session's report — a report written before the mark is counted again as it
+  is read, and says so — and the model's training set.
+
+Today's and the week's P/L, the daily loss limit, the cooling off after a loss
+and the day-trade count still count every trade: they are the account's money
+and its rules, not statistics.
 
 The reverse case is shown too: **shares without a record** — held at the broker
 beyond what the open-trade records cover, because they were bought or sold
@@ -1631,8 +1700,11 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   while it stays open and the tab is in view.
 * **Replay record** (plays table, beside the setup) — the setup's replayed average R a trade and how many
   trades, over the ones Autopilot would take: green proven, amber not proven yet, red losing, grey no replayed
-  trades. The tooltip adds the held-out sessions and why it isn't proven. The play's detail panel sets what the
-  replayed wins average beside the play's expected R (which counts a win at the full target), and **Switch
+  trades. The tooltip adds the held-out sessions and why it isn't proven. The line under a play's name states the setup's
+  **measured record** — "this setup has averaged -0.10R over 357 replayed trades", every replayed trade of it,
+  entered on sight and after costs — where it used to state the play's expected R. The expected R counts every
+  win at the full target, so it says what the play would make if it worked, not how the setup has done; it still
+  ranks the plays, and the detail panel says what it assumes beside what the replayed wins average. **Switch
   this setup off** is the Strategies switch: the setup stays off, through a restart, until it's switched back on.
 * **R now** and **Protection** (Open positions) — where each trade stands at its Mark in R, against the risk it
   was opened with (entry to the original stop), as the exit manager measures it; and what stands ready to close
@@ -1652,6 +1724,8 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
 * **Exit** / **Exit all** — close one position, or all of them, at the market. A position's Exit says
   *Sending…* and stays off until the app answers.
 * **Quit** — close out, then shut down.
+* **Results** — each account's closed trades session by session, after commissions, with the running total
+  and the market yardsticks (see *Results* under Trade records).
 * Bottom tabs: **Open positions**, **Active orders**, **Trade history**, **P/L summary**, **Watchlist**, **Pairs**.
 
 ---
@@ -1838,7 +1912,9 @@ follows every play the way the automatic exits would. Its settings are in
 
 At `journal.review_at` (16:15 ET) the bot writes a report on the session, kept in
 the database (`daily_reviews`) and in `data/journal/`. **Reports** in the header opens
-it — the newest first, every earlier one a click away.
+it — the newest first, every earlier one a click away. A trade booked on a weekend or a
+holiday belongs to the session before it, here as on the Results page and in the P/L
+summary; one booked after its session's report was written is in it once it is rebuilt.
 
 ### The market's movers
 
@@ -2124,7 +2200,8 @@ autotradebot/
   strategies/              base (shared indicators, Douglas-framed explanations) + registry + technical + fundamental
                            + insider + statistical (Chan's gap and earnings setups)
   quant/                   the books' models in numpy: stationarity, cointegration, volatility, regime, sizing, bands, readings
-  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report
+  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report,
+                           and results.py: the Results page's arithmetic (commissions, estimates, yardsticks)
   signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, the signal book
   pairs/                   pairs trading: the model, the finder, the backtest and the desk that trades both legs
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans

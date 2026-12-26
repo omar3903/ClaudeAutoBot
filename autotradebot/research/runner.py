@@ -193,6 +193,7 @@ class ReplayRunner:
             trades = self._replay(jobs, header, resume)
             data = {
                 "ran_at": dt.datetime.now(dt.timezone.utc).isoformat(), "sessions": sessions,
+                "last_session": last.isoformat(),            # the latest session replayed: both windows end on it
                 "swing_sessions": swing_sessions, "swing_symbols": len(swing_symbols),
                 "intraday_symbols": sum(1 for s in intraday_symbols if s in bars),
                 # with the stocks chosen session by session: how many stock-days the day-trade setups ran on
@@ -327,6 +328,11 @@ class ReplayRunner:
                             "autopilot": self.records(skip_noise, min_confirmations, min_reward_risk,
                                                       confidence_floors)}}
 
+    def all_records(self) -> Dict[str, Dict[str, Any]]:
+        """Each setup's record over every replayed trade of it, entered on sight - whatever Autopilot's own
+        checks would have made of the play. The largest sample the replay has of a setup."""
+        return self._records_of_all()
+
     def _records_of_all(self) -> Dict[str, Dict[str, Any]]:
         """Every replayed trade's records - judged for luck with a few thousand resamples, so made
         once per replay rather than on every look at the panel."""
@@ -369,6 +375,7 @@ class ReplayRunner:
         summary = {k: data[k] for k in ("ran_at", "sessions", "swing_sessions", "intraday_symbols", "swing_symbols",
                                          "held_out_from", "costs", "market_regime_days", "earnings_stocks")}
         summary["news_stocks"] = data.get("news_stocks", 0)
+        summary["last_session"] = data.get("last_session")
         summary["trade_count"] = len(trades)
         summary["records"] = strategy_records(trades, split=data["held_out_from"])
         summary["noise"] = {check: {"removes": row["removes"], "removed_avg_r": row["removed_avg_r"],
