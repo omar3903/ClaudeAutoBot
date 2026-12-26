@@ -291,15 +291,31 @@ class Executor(ProtectiveStops):
         (_unwound): booked once it takes, each would open a record for shares already sold - or still being sold by
         this order - and get a stop and an exit of its own beside it. Never more than the account holds beyond the
         records, read again here: a booking that took since the shares were listed has a record, and a stop, of its
-        own."""
+        own. Nor what closing orders already working will sell: a second Exit while the first waits for the open
+        would open a position the other way."""
         with self._lock:                # not beside an order sync, nor an exit counting the shares held
-            beyond = self._held_beyond_records(symbol, position_side)
+            held = self._held_quantity(symbol)
+            beyond = self._held_beyond_records(symbol, position_side, held)
             if beyond is not None and beyond < qty - 1e-9:
                 if beyond <= 1e-9:
                     return {"ok": False, "reason": f"{venue_label(self.venue)} holds no {symbol} shares beyond the "
                                                    f"trade records now - nothing sent."}
                 qty = beyond
-            req = build_exit_order(symbol, position_side, qty, cfg=self.cfg, tag=f"unwind:{symbol}")
+            working = self._working_or_none()
+            if working is None:
+                log.warning("order list unavailable - the close of %s shares without a record goes out without "
+                            "checking %s for one already working", symbol, venue_label(self.venue))
+                working = []
+            side = _exit_side(position_side)
+            left = qty - sum(_remaining(o) for o in working if o.symbol == symbol and o.side is side
+                             and o.tag == unwind_tag(symbol))
+            if held is not None:
+                left = min(left, abs(held) - self._closing_quantity(symbol, side, working))
+            if left <= 1e-9:
+                return {"ok": False, "reason": f"An order closing those {symbol} shares is already working at "
+                                               f"{venue_label(self.venue)} - nothing sent."}
+            qty = min(qty, left)
+            req = build_exit_order(symbol, position_side, qty, cfg=self.cfg, tag=unwind_tag(symbol))
             sent_at = dt.datetime.now(dt.timezone.utc)
             try:
                 res = self.broker.place_order(req)
@@ -324,10 +340,10 @@ class Executor(ProtectiveStops):
                     res.status)
         return {"ok": True, "status": res.status or "WORKING", "order_id": res.order_id, "qty": qty}
 
-    def _held_beyond_records(self, symbol: str, position_side: str) -> Optional[float]:
-        """Shares of ``symbol`` the account holds on ``position_side`` beyond this venue's open records of that side
-        (negative when it holds fewer), or None when the account or the records can't be read."""
-        held = self._held_quantity(symbol)
+    def _held_beyond_records(self, symbol: str, position_side: str, held: Optional[float]) -> Optional[float]:
+        """How many of the ``held`` shares of ``symbol`` (signed, _held_quantity) on ``position_side`` are beyond this
+        venue's open records of that side (negative when it holds fewer), or None when the account or the records
+        can't be read."""
         if held is None:
             return None
         try:
@@ -1960,6 +1976,11 @@ def _pair_leg(play: Play) -> bool:
 
 def _remaining(o: OrderResult) -> float:
     return max(0.0, float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
+
+
+def unwind_tag(symbol: str) -> str:
+    """The tag on the order closing shares of ``symbol`` held without a trade record (close_untracked)."""
+    return f"unwind:{symbol}"
 
 
 def exit_tag(trade_id: str) -> str:

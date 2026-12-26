@@ -1629,6 +1629,29 @@ def test_shares_booked_since_they_were_listed_without_a_record_are_not_closed_ag
     assert repo.get_trade(t["id"])["status"] == "OPEN"
 
 
+def test_shares_without_a_record_already_being_closed_are_not_closed_a_second_time():
+    def closing(qty, tag):
+        return OrderResult(order_id="c1", status="SUBMITTED", symbol="AAA", submitted_qty=qty, side=Side.SHORT, tag=tag,
+                           raw={"mine": True})
+
+    # ten without a record, their close waiting for the open: another Exit would leave the account ten short
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(10, "unwind:AAA")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert not out["ok"] and "already working" in out["reason"] and broker.orders == []
+    broker.working[:] = [closing(4, "unwind:AAA")]                             # four of them on their way: the other six
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and (out["qty"], broker.orders[-1].quantity) == (6, 6)
+
+    # one placed by hand may be selling any of the shares held: never more than are left beside it
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(15, "")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and broker.orders[-1].quantity == 5
+    # the record's own exit sells the record's shares, not these
+    broker, _, ex, _ = _setup(positions={"AAA": 20}, working=[closing(10, "exit:t1")])
+    out = ex.close_untracked("AAA", "LONG", 10)
+    assert out["ok"] and broker.orders[-1].quantity == 10
+
+
 def test_a_closing_order_working_at_the_broker_is_no_cover_for_a_stop_nor_room_for_an_exit():
     # a close of shares without a record still working when a record for those shares appears
     unwind = OrderResult(order_id="u1", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
