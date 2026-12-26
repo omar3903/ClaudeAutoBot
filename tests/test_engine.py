@@ -2168,6 +2168,19 @@ def test_a_crossing_entry_is_priced_off_the_ask_not_the_last_trade(engine, monke
     assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.05
 
 
+def test_a_locked_quote_has_both_sides_and_is_priced_off_them(engine, monkeypatch):
+    engine._refresh_account()
+    p = _play("T07")
+    p.suggested_qty = 10
+    _quoted(engine, monkeypatch, bid=100.50, ask=100.50, last=100.41)       # the bid meets the ask: a spread of zero
+    plan, seen = _limit_plan(), {}
+    assert engine._chase_check(p, plan, seen) is None
+    assert plan["limit_price"] == 100.56                                    # 5 bps over the last trade would rest
+    assert (seen["mid"], seen["spread_bps"]) == (100.5, 0.0)
+    _quoted(engine, monkeypatch, bid=101.30, ask=101.30, last=101.20)       # and the run is the ask's: 0.26R, not 0.24
+    assert "the ask (101.30) has run 0.26R past the entry" in engine._chase_check(p, _limit_plan())
+
+
 def test_a_short_entry_is_priced_off_the_bid(engine, monkeypatch):
     engine._refresh_account()
     short = Play(symbol="T08", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
@@ -2214,7 +2227,7 @@ def test_a_quote_missing_the_side_the_entry_doesnt_pay_is_priced_off_its_last_tr
     assert "the price (102.00) has run 0.40R past the entry" in engine._chase_check(p, _limit_plan())
 
 
-def test_an_entry_whose_own_side_nobody_quotes_is_refused_on_live_data_and_no_made_up_price_is_kept(engine, monkeypatch):
+def test_an_entry_whose_own_side_nobody_quotes_is_refused_on_live_data_and_no_made_up_price_kept(engine, monkeypatch):
     from autotradebot.brokers.ibkr_adapter import _quote_from_ticker
 
     def ibkr(bid, ask):                                                     # as IBKR sends it: NaN for no price

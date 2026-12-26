@@ -2840,8 +2840,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         made_up = getattr(q, "made_up", ())              # a side nobody quoted: no price to trade at, nor a spread
         bid = 0.0 if "bid" in made_up else float(q.bid or 0.0)
         ask = 0.0 if "ask" in made_up else float(q.ask or 0.0)
-        spread = ask - bid if 0 < bid < ask else 0.0
-        mid = (bid + ask) / 2.0 if spread else px
+        two_sided = 0 < bid <= ask                       # (equal: a locked quote, whose spread is zero)
+        spread = ask - bid if two_sided else 0.0
+        mid = (bid + ask) / 2.0 if two_sided else px
         source, age_ms = _quote_origin(q)
         log.info("entry check for %s on a %s quote %s old: last %.4f, bid %s, ask %s (%s data)", p.symbol,
                  source, f"{age_ms} ms" if age_ms is not None else "of unknown age", px,
@@ -2849,7 +2850,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                  "live" if live else "delayed")
         if seen is not None:
             seen.update(mid=round(mid, 4), bid=bid or None, ask=ask or None, live=live,
-                        spread_bps=round(spread / mid * 1e4, 2) if spread and mid else None,
+                        spread_bps=round(spread / mid * 1e4, 2) if two_sided else None,
                         quote_source=source, quote_age_ms=age_ms)
         sign = 1.0 if p.side is Side.LONG else -1.0
         if (px - float(p.stop)) * sign <= 0:
@@ -2867,7 +2868,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if max_r <= 0:
             return None
         # what a crossing entry pays: the ask for a buy, the bid for a short - with a two-sided live quote
-        touch = (ask if p.side is Side.LONG else bid) if spread and live else 0.0
+        touch = pays if two_sided and live else 0.0
         at, what = (touch, "ask" if p.side is Side.LONG else "bid") if touch else (px, "price")
         run = (at - float(p.entry)) * sign / risk
         if run > max_r:
