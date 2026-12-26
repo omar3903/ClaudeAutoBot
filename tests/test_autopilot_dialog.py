@@ -74,3 +74,32 @@ def test_unticking_the_last_kind_of_trade_saves_nothing_and_says_what_to_do(page
     assert out["none"]["posted"] == 0 and out["none"]["open"]
     assert "at least one kind of trade" in out["none"]["toasts"][0] and "turn Autopilot off" in out["none"]["toasts"][0]
     assert out["then"] == [["/api/autopilot", ["PAIRS"]]] and not out["open"]
+
+
+def test_a_strategy_list_that_did_not_load_leaves_the_allowed_setups_as_they_are(page):
+    out = page("""
+        S.strategies = {};                                                    // the one request at page load failed
+        answers["/api/strategies"] = () => { throw new Error("the app is restarting"); };
+        await open(); const shown = el("#modal-body").innerHTML;
+        tick(false, true, false); await save();
+        const failed = posted.at(-1)[1];
+        answers["/api/strategies"] = { strategies: [abcd, { key: "failure_test", title: "Failure test", kind: "TECHNICAL" }] };
+        await open(); const boxes = drawn();                                  // asked for again when the dialog opens
+        tick(false, true, false); await save();
+        return { shown, failed, boxes, then: posted.at(-1)[1].strategies };
+    """)
+    assert "strategies" not in out["failed"]                                 # the app keeps the setups it has
+    assert out["failed"]["trade_types"] == ["SWING"]                         # everything else is saved
+    assert "couldn't be loaded" in out["shown"] and "<b>abcd pattern</b>" in out["shown"]
+    assert out["boxes"] == [{"value": "abcd_pattern", "checked": True}, {"value": "failure_test", "checked": False}]
+    assert out["then"] == ["abcd_pattern"]
+
+
+def test_an_allowed_setup_missing_from_the_strategy_list_is_shown_and_kept(page):
+    out = page("""
+        await open({ strategies: ["old_setup"] }); const boxes = drawn();
+        tick(false, true, false); await save();
+        return { boxes, posted: posted.at(-1)[1].strategies };
+    """)
+    assert out["boxes"] == [{"value": "abcd_pattern", "checked": False}, {"value": "old_setup", "checked": True}]
+    assert out["posted"] == ["old_setup"]                                    # an empty list would mean every setup

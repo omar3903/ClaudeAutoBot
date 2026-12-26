@@ -2,6 +2,7 @@
 import { $, $$, escapeHtml, money, num, plural, post, pretty, usd } from "./util.js";
 import { S, emit, on } from "./state.js";
 import { openModal, toast } from "./ui.js";
+import { loadStrategies } from "./strategies.js";
 
 const typeName = t => ({ INTRADAY: "day", SWING: "swing", PAIRS: "pairs" })[t] || String(t).toLowerCase();
 
@@ -185,8 +186,20 @@ function toggle() {
 const tickedTypes = () => [["#ap-type-day", "INTRADAY"], ["#ap-type-swing", "SWING"], ["#ap-type-pairs", "PAIRS"]]
   .filter(([box]) => $(box).checked).map(([, type]) => type);
 
-function configure() {
-  const ap = S.state.autopilot || {};
+/* The setups "Only these setups" offers: the strategy list's, and any saved setup the list doesn't have - left out
+   of the boxes it would be dropped by the next save, and an empty list means every setup. null = no list. */
+function setupBoxes(saved) {
+  const all = Object.values(S.strategies || {});
+  if (!all.length) return null;
+  const known = all.filter(s => s.kind !== "FUNDAMENTAL").map(s => ({ key: s.key, title: s.title || pretty(s.key) }));
+  const missing = saved.filter(key => !known.some(s => s.key === key)).map(key => ({ key, title: `${pretty(key)} (saved earlier, not in this list)` }));
+  return [...known.sort((a, b) => String(a.title).localeCompare(String(b.title))), ...missing];
+}
+
+async function configure() {
+  // the page asks for the strategies once, when it opens: missed then (the app was busy), they are asked for again
+  if (!Object.keys(S.strategies || {}).length) await loadStrategies().catch(() => { /* said in the dialog */ });
+  const ap = S.state.autopilot || {}, setups = setupBoxes(ap.strategies || []);
   const live = S.state.mode === "live";
   // each limit's range is the server's (config.yaml's ceilings), which holds a save to it whatever is typed here
   const range = (name, min, max) => { const r = (ap.limit_ranges || {})[name] || {}; return `min="${r.min ?? min}" max="${r.max ?? max}"`; };
@@ -204,9 +217,10 @@ function configure() {
         Autopilot may take of it. Untick day trades here to keep day plays on the board for the review without trading them.
         Taking now: <b>${(ap.trade_types || []).map(typeName).join(", ") || "none"}</b>.</p>
       <label title="Tick the setups Autopilot may take; none ticked = every setup. The others stay on the board for you to click - the Strategies panel is where a setup is switched off everywhere.">Only these setups <span class="muted">(none ticked = every setup)</span></label>
-      <div class="ap-noise">${Object.values(S.strategies || {}).filter(s => s.kind !== "FUNDAMENTAL")
-        .sort((a, b) => String(a.title || a.key).localeCompare(String(b.title || b.key))).map(s =>
-        `<label><input type="checkbox" class="ap-strat-check" value="${escapeHtml(s.key)}" ${(ap.strategies || []).includes(s.key) ? "checked" : ""}> ${escapeHtml(s.title || pretty(s.key))}</label>`).join("")}</div>
+      ${setups ? `<div class="ap-noise">${setups.map(s =>
+        `<label><input type="checkbox" class="ap-strat-check" value="${escapeHtml(s.key)}" ${(ap.strategies || []).includes(s.key) ? "checked" : ""}> ${escapeHtml(s.title)}</label>`).join("")}</div>`
+        : `<p class="small warn-text">⚠ The setups couldn't be loaded, so they can't be chosen here now. Saving leaves this choice as it is:
+        <b>${escapeHtml((ap.strategies || []).map(pretty).join(", ") || "every setup")}</b>. Close this and open it again to try once more.</p>`}
       ${(() => { const sp = splitSlots(); return sp.text ? `<p class="muted small">Positions follow the day / swing split of the trading capital (the slider above the plays): <b>${escapeHtml(sp.text)}</b> of ${ap.max_auto_positions ?? 0}, and the day's entries the same way.</p>${sp.warnings.map(w => `<p class="small warn-text">⚠ ${escapeHtml(w)}</p>`).join("")}` : ""; })()}
       <label>Minimum confidence, day trades <b id="ap-conf-v">${ap.min_confidence ?? 0.5}</b></label>
       <input type="range" id="ap-conf" min="0.4" max="0.9" step="0.01" value="${ap.min_confidence ?? 0.5}">
@@ -269,7 +283,7 @@ function configure() {
       const int = sel => parseInt($(sel).value, 10);
       await postAutopilot({
         trade_types: tickedTypes(),
-        strategies: $$(".ap-strat-check").filter(c => c.checked).map(c => c.value),
+        ...(setups ? { strategies: $$(".ap-strat-check").filter(c => c.checked).map(c => c.value) } : {}),   // not shown: not touched
         min_confidence: parseFloat($("#ap-conf").value),
         min_swing_confidence: parseFloat($("#ap-sconf").value),
         min_reward_risk: parseFloat($("#ap-rr").value),
