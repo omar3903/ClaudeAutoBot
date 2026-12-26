@@ -878,7 +878,8 @@ A trade record has a **Statistics** switch (open it from Trade history):
 record by record — nothing in the app sets it. Use it for a record that doesn't
 show how a setup trades: one made by a fault in the order handling, say, or a
 test. The record stays as it is, with its fills and orders, and stays in every
-list with a *left out* badge. It stops counting toward:
+list with a *left out* badge. A pair trade counts as one trade, so the switch on
+either of its legs sets or lifts the mark on both. It stops counting toward:
 
 * the P/L summary's statistics and the Results page (both say how many records
   they leave out and what those came to; Results can count them again);

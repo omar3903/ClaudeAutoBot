@@ -2975,7 +2975,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The trade record's "left out of statistics" switch - the owner's call, record by record; nothing in
         the app sets it. A record left out counts toward no record and no average: the P/L summary, the Results
         page, its setup's real-trade record and what is made from that - the evidence weight, the stated odds,
-        the half-Kelly size. Those are read again at once, so the plays on the board follow."""
+        the half-Kelly size. Those are read again at once, so the plays on the board follow. A pair's two legs
+        carry the mark together."""
         locked = self._locked()
         if locked:
             return {"ok": False, "reason": locked}
@@ -2985,9 +2986,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._live_stats_at = float("-inf")                # each setup's real trades are read again
         self._settings_changed()                           # ...and the sizes and verdicts made from them
         self._publish("trade.statistics", trade_id=trade_id, excluded=bool(on))
+        what = t["symbol"] if not t.get("pair_id") else (
+            " and ".join(leg["symbol"] for leg in self.repo.trades_for_pair(t["pair_id"])) + " (both legs of the pair)")
         return {"ok": True, "trade_id": trade_id, "excluded": bool(on),
-                "note": (f"{t['symbol']}: left out of statistics. The record itself is kept as it is." if on
-                         else f"{t['symbol']}: counted in statistics again.")}
+                "note": (f"{what}: left out of statistics. The record itself is kept as it is." if on
+                         else f"{what}: counted in statistics again.")}
 
     def trade_record(self, trade_id: str) -> Optional[Dict[str, Any]]:
         """The stored record of one trade, plus what the broker holds for it now."""

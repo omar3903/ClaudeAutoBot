@@ -220,6 +220,63 @@ def test_the_switch_takes_a_record_out_of_its_setups_real_trades_at_once(engine)
     assert engine.repo.get_trade(lost)["excluded"] is False
 
 
+def _closed_pair(repo, pair_id="pair_1"):
+    """A pair trade closed at -$500 (-1R): its long leg made $1,000 and its short leg lost $1,500."""
+    at = dt.datetime.combine(clock.session_date(), dt.time(15, 0), tzinfo=clock.NY)
+    legs = []
+    for symbol, side, out in (("PXA", Side.LONG, 110.0), ("PXB", Side.SHORT, 115.0)):
+        up = side is Side.LONG
+        leg = Play(symbol=symbol, side=side, strategy="pairs_reversion", kind=StrategyKind.TECHNICAL,
+                   timeframe=Timeframe.SWING, entry=100.0, stop=98.0 if up else 102.0, targets=[104.0 if up else 96.0])
+        leg.suggested_qty, leg.pair_id = 100, pair_id
+        repo.record_play(leg)
+        legs.append(repo.open_trade(leg, 100.0, 100, "paper"))
+        repo.close_trade(legs[-1], exit_price=out, exit_reason="pair", exit_time=at)
+    closed_at = at.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    repo.create_pair_trade({"id": pair_id, "pair": "PXA/PXB", "first": "PXA", "second": "PXB", "side": "LONG_SPREAD",
+                            "status": "CLOSED", "realized_pl": -500.0, "r_multiple": -1.0, "opened_at": closed_at,
+                            "closed_at": closed_at, "created_at": closed_at})
+    return legs
+
+
+def test_leaving_one_leg_out_leaves_the_whole_pair_out(engine):
+    made, lost = _closed_pair(engine.repo)
+    assert engine.live_stats()["pairs_reversion"]["r"] == [-1.0]
+    assert engine.pnl_summary()["by_type"]["PAIRS"] == {"closed": 1, "profit": 0, "loss": 1, "even": 0}
+
+    # a pair is one trade: with only its losing leg left out it would read as a winner
+    out = engine.set_trade_excluded(lost, True, "a test order")
+    assert out["ok"] and "PXA" in out["note"] and "PXB" in out["note"]
+    kept = engine.repo.trades_for_pair("pair_1")
+    assert [(t["excluded"], t["excluded_note"]) for t in kept] == [(True, "a test order")] * 2
+    assert engine.pnl_summary()["by_type"]["PAIRS"]["closed"] == 0
+    assert "pairs_reversion" not in engine.live_stats()                         # nor in the record its size rests on
+    day = clock.session_date()
+    assert [r["excluded"] for r in engine.repo.pair_trades_closed_between(day, day)] == [True]
+    assert engine.pnl_summary()["realized_today"] == -500.0                     # the account's money is as it was
+
+    assert engine.set_trade_excluded(made, False)["ok"]                         # the other leg's switch lifts both
+    assert not any(t["excluded"] or t["excluded_note"] for t in engine.repo.trades_for_pair("pair_1"))
+    assert engine.live_stats()["pairs_reversion"]["r"] == [-1.0]
+    assert engine.pnl_summary()["by_type"]["PAIRS"]["closed"] == 1
+
+
+def test_a_report_lists_a_pair_left_out_and_counts_it_in_no_total(engine):
+    legs = _closed_pair(engine.repo)
+    day = clock.session_date()
+
+    def pairs_said(review):
+        return [r["excluded"] for r in review["pairs"]], [line for line in review["lessons"] if "pair trade" in line]
+
+    assert pairs_said(engine.review_session(day)["review"]) == ([False], ["1 pair trade closed: -1.00R in all."])
+    engine.set_trade_excluded(legs[0], True)                                    # after the report was written
+    out = ([True], ["1 pair trade closed, left out of statistics."])
+    assert pairs_said(engine.journal_review(day)) == out
+    assert pairs_said(engine.review_session(day)["review"]) == out              # ...and before it was written again
+    engine.set_trade_excluded(legs[0], False)
+    assert pairs_said(engine.journal_review(day)) == ([False], ["1 pair trade closed: -1.00R in all."])
+
+
 def test_the_reports_page_reads_a_stored_review_with_the_marks_as_they_stand(engine):
     won, lost = _closed(engine.repo, "AAA", 104.0), _closed(engine.repo, "BBB", 99.0)
     day = clock.session_date()                                                  # the session the exits were booked on

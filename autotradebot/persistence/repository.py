@@ -351,13 +351,16 @@ class Repository:
     def set_trade_excluded(self, trade_id: str, on: bool, note: str = "") -> Optional[Dict[str, Any]]:
         """Mark a record as left out of statistics, or count it again - the owner's switch on the trade record.
         Nothing else of the record changes: its fills, its P/L and its orders stay. ``note``: why, kept with the
-        mark and dropped with it. None when there is no such record."""
+        mark and dropped with it. A pair is one trade, so a leg's mark goes on both of its legs: one leg counted
+        without the other would make a losing pair read as a winner. None when there is no such record."""
         with session_scope() as s:
             t = s.get(Trade, trade_id)
             if t is None:
                 return None
-            t.excluded = bool(on)
-            t.excluded_note = str(note or "").strip()[:200] if on else ""
+            legs = s.execute(select(Trade).where(Trade.pair_id == t.pair_id)).scalars().all() if t.pair_id else [t]
+            for leg in legs:
+                leg.excluded = bool(on)
+                leg.excluded_note = str(note or "").strip()[:200] if on else ""
             out = trade_to_dict(t)
         log.info("trade record %s %s", trade_id, "left out of statistics" if on else "counted in statistics again")
         return out
@@ -647,12 +650,16 @@ class Repository:
             return [trade_to_dict(r) for r in rows]
 
     def pair_trades_closed_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
+        """Pair trades closed during the New York sessions ``first`` .. ``last``, oldest first. ``excluded``: the
+        pair is left out of statistics - the mark is kept on its legs' records (set_trade_excluded)."""
         start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
         with session_scope() as s:
             rows = s.execute(select(PairTradeLog).where(PairTradeLog.status == "CLOSED",
                                                         PairTradeLog.closed_at >= start, PairTradeLog.closed_at < end)
                              .order_by(PairTradeLog.closed_at)).scalars().all()
-            return [pair_to_dict(r) for r in rows]
+            marked = set(s.execute(select(Trade.pair_id).where(Trade.excluded.is_(True), Trade.pair_id.is_not(None)))
+                         .scalars().all())
+            return [{**pair_to_dict(r), "excluded": r.id in marked} for r in rows]
 
     def pair_trades_opened_on(self, day: dt.date) -> int:
         """Pair trades entered during the New York session ``day`` - failed attempts aside."""

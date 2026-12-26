@@ -13,8 +13,8 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..research.replay import ReplaySettings
-from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, first_sightings, review_day, trade_rows,
-                                with_money, without_left_out)
+from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, counted, first_sightings, review_day,
+                                trade_rows, with_money, without_left_out)
 from ..research.results import session_open
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
@@ -36,6 +36,30 @@ def _session_of(trade: Mapping[str, Any]) -> Optional[str]:
     at = dt.datetime.fromisoformat(str(stamp))
     at = at.replace(tzinfo=dt.timezone.utc) if at.tzinfo is None else at
     return at.astimezone(clock.NY).date().isoformat()
+
+
+def _pairs_sentence(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The report's sentence on the pair trades closed that session, with the R of the ones that count: a pair
+    left out of statistics is said, and is in no total."""
+    kept = counted(rows)
+    said = f"{len(rows)} pair trade{'s' if len(rows) != 1 else ''} closed"
+    total = f"{sum(float(r.get('r_multiple') or 0.0) for r in kept):+.2f}R"
+    if len(kept) == len(rows):
+        return f"{said}: {total} in all."
+    return f"{said}, left out of statistics." if not kept else (
+        f"{said}, {len(rows) - len(kept)} of them left out of statistics: {total} in all for the rest.")
+
+
+def _pairs_as_marked(review: Dict[str, Any], marked: set) -> Dict[str, Any]:
+    """A stored review with its pair trades' marks as they stand now (``marked``: the pairs left out of
+    statistics), and the sentence on them written again when one has changed since."""
+    was = review.get("pairs") or []
+    rows = [{**r, "excluded": r.get("id") in marked} for r in was]
+    if all(r["excluded"] == bool(w.get("excluded")) for r, w in zip(rows, was)):
+        return review
+    said = _pairs_sentence(was)
+    return {**review, "pairs": rows,
+            "lessons": [_pairs_sentence(rows) if line == said else line for line in review.get("lessons") or []]}
 
 
 class JournalOps:
@@ -136,11 +160,10 @@ class JournalOps:
             fees_since=self.repo.first_fee_day())
         if pair_trades:
             review["pairs"] = [{k: r.get(k) for k in ("id", "pair", "side", "opened_at", "closed_at", "entry_z",
-                                                   "exit_z_at", "exit_reason", "realized_pl", "r_multiple", "by")}
+                                                   "exit_z_at", "exit_reason", "realized_pl", "r_multiple", "by",
+                                                   "excluded")}
                               for r in pair_trades]
-            total = sum(float(r.get("r_multiple") or 0.0) for r in pair_trades)
-            review["lessons"].append(f"{len(pair_trades)} pair trade{'s' if len(pair_trades) != 1 else ''} "
-                                     f"closed: {total:+.2f}R in all.")
+            review["lessons"].append(_pairs_sentence(pair_trades))
         if cfg.journal.movers > 0:
             built = earlier.get("movers")
             review["movers"] = self._movers(day, review, plays) or (self._stale_movers(day, built)
@@ -408,6 +431,7 @@ class JournalOps:
     def _as_marked(self, day: dt.date, review: Dict[str, Any]) -> Dict[str, Any]:
         """A stored review with the marks as they stand now (research/journal.py without_left_out)."""
         marked = self._left_out()
+        review = _pairs_as_marked(review, {t["pair_id"] for t in marked if t.get("pair_id")})
         touched = marked or any((review.get("left_out") or {}).get(k) for k in ("day", "window"))
         # a review from before the per-setup table had its money columns gets them from the same trades
         bare = any(row.get("live_trades") and "live_pl_a_session" not in row for row in review.get("strategies") or [])

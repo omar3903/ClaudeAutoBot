@@ -138,7 +138,7 @@ function pairsHTML(rows) {
   if (!rows.length) return "";
   return `<h4>Pair trades</h4><table class="ev-table">
     <tr><th>Pair</th><th>Side</th><th class="num">z in → out</th><th>How</th><th class="num">P/L</th><th class="num">R</th></tr>
-    ${rows.map(t => `<tr><td>${escapeHtml(t.pair)}</td><td>${t.side === "LONG_SPREAD" ? "long the spread" : "short the spread"}</td>
+    ${rows.map(t => `<tr><td>${escapeHtml(t.pair)}${t.excluded ? ` <span class="badge warn" data-term="left_out">left out</span>` : ""}</td><td>${t.side === "LONG_SPREAD" ? "long the spread" : "short the spread"}</td>
       <td class="num">${num(t.entry_z, 2)} → ${num(t.exit_z_at, 2)}</td><td>${escapeHtml(t.exit_reason || "")}</td>
       <td class="num ${tone(t.realized_pl)}">${usd(t.realized_pl)}</td><td class="num ${tone(t.r_multiple)}">${inR(t.r_multiple)}</td></tr>`).join("")}</table>`;
 }

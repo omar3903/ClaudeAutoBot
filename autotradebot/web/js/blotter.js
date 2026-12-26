@@ -603,6 +603,7 @@ function confirmStatistics(t) {
       <p class="muted">It stops counting toward the P/L summary, the Results page, its setup's real-trade record, and the odds and
         evidence weight made from that record. Use it for a record that doesn't show how the setup trades: one made by a fault
         in the order handling, say, or a test. You can count it again at any time.</p>
+      ${t.pair_id ? `<p class="muted">This is one leg of a pair trade. A pair counts as one trade, so <b>both legs</b> are left out together.</p>` : ""}
       <label class="field">Why (optional) <input type="text" id="stats-note" maxlength="200" placeholder="e.g. order-handling fault"></label>`,
     okText: "Leave out", okClass: "",
     onOk: async () => done(await post(`/api/trades/${encodeURIComponent(t.id)}/statistics`,

@@ -258,7 +258,7 @@ class ResearchOps:
             try:
                 first = min(clock.last_n_sessions(today, self.LIVE_SESSIONS))
                 closed = self.repo.closed_trades_between(first, today)
-                closed += [{"strategy": PAIRS_KEY, "r_multiple": r["r_multiple"]}
+                closed += [{"strategy": PAIRS_KEY, "r_multiple": r["r_multiple"], "excluded": r.get("excluded")}
                            for r in self.repo.pair_trades_closed_between(first, today)]
                 self._live_stats = live_records(closed)
             except Exception:  # noqa: BLE001
