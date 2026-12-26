@@ -1795,6 +1795,19 @@ def test_a_position_the_broker_gives_no_price_for_isnt_shown_as_a_total_loss(eng
     assert at_broker == {"quantity": 1000, "market_price": None, "unrealized_pl": None}
 
 
+def test_the_automatic_exit_switch_says_when_there_is_no_open_trade_to_manage(engine):
+    """A record can go, or close, while its row is still on the screen: nothing would be managed, so it isn't a yes."""
+    tid = _open(engine, "AAPL")
+    assert engine.set_trade_managed(tid, False)["ok"] and not engine.repo.get_trade(tid)["managed_exit"]
+    assert engine.set_trade_managed(tid, True)["ok"] and engine.repo.get_trade(tid)["managed_exit"]
+    engine.repo.close_trade(tid, exit_price=101.0, exit_reason="stop")
+    closed = engine.set_trade_managed(tid, False)
+    assert not closed["ok"] and "closed" in closed["reason"] and engine.repo.get_trade(tid)["managed_exit"]
+    engine.repo.delete_trade(tid)
+    gone = engine.set_trade_managed(tid, True)
+    assert not gone["ok"] and "isn't in the records any more" in gone["reason"]
+
+
 def test_a_trade_record_can_be_pulled_up_and_deleted(engine):
     tid = _open(engine, "AAPL")
     rec = engine.trade_record(tid)

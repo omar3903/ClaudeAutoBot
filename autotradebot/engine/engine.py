@@ -3000,6 +3000,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         locked = self._locked()
         if locked:
             return {"ok": False, "reason": locked}
+        t = self.repo.get_trade(trade_id)
+        if t is None or t["status"] != "OPEN":        # its row can still be on the screen; nothing would be managed
+            return {"ok": False, "reason": "that trade isn't in the records any more" if t is None
+                    else "that trade is closed already"}
         self.repo.update_trade_risk(trade_id, managed_exit=bool(on))
         return {"ok": True, "trade_id": trade_id, "managed_exit": bool(on)}
 
