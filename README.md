@@ -1745,13 +1745,16 @@ of events (a stock, the moment the information was public, a side, a tag) and tr
 * **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st.
 * **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
 * **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings.
-* **Ranges from whole weeks**: events bunch in earnings seasons and on days the whole market
-  moves, so every range and chance of luck comes from resampling calendar weeks, not single trades.
+* **Ranges from runs of whole weeks**: events bunch in earnings seasons and on days the whole
+  market moves, and a trade held five sessions is mostly still open the week after. So every range
+  and chance of luck comes from resampling runs of four calendar weeks in a row, not single trades
+  or single weeks, which would make the ranges too narrow.
 
 A test passes four marks or it doesn't: its group beats the control by more than luck; the group
 itself makes money after costs; the gap survives dealing the tags out again within the same week
 and stratum (so the tag isn't standing in for, say, a bigger move); and it is still above zero
-without its best stock and its best week. Too few events is "cannot say".
+without its best stock and its best week. Too few events (300 in a group unless the test says
+otherwise), or events in too few weeks (40), is "cannot say".
 
 Nothing runs unless it was written down first. `research/ledger.py` keeps
 `data/research/ledger.jsonl`, a file that only grows: a line when a rule is written down (the

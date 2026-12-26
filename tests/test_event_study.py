@@ -162,6 +162,54 @@ def test_a_range_comes_from_whole_weeks_so_events_that_move_together_count_for_l
     assert es.describe(apart and _outcomes(1).iloc[:0], "edge_5", FAST) == {"events": 0}
 
 
+def _held_five_sessions(rng, weeks, count, shared):
+    """Made-up trades with no edge, entered on any day of ``weeks`` weeks and held five sessions. Part of what they
+    make (``shared``, as a share of its variance) is the group's own daily swing, so a trade that is still open on
+    Monday has days in common with the ones entered that week. Returns each trade's week and what it made."""
+    swing = rng.normal(0.0, 0.09 * np.sqrt(shared / 5), weeks * 5 + 4)
+    held = np.convolve(swing, np.ones(5), mode="valid")                   # the five sessions from each entry day on
+    day = rng.integers(0, weeks * 5, count)
+    return day // 5, held[day] + rng.normal(0.0, 0.09 * np.sqrt(1 - shared), count)
+
+
+@pytest.mark.parametrize("weeks, shared", [(139, 0.25), (139, 0.0), (40, 0.05), (40, 0.0)])
+def test_trades_that_are_still_open_the_next_week_do_not_make_the_range_too_narrow(weeks, shared):
+    """Weeks drawn one by one, as if they had nothing in common, gave about 0.84 of the true spread in the first of
+    these, and runs of weeks without the widening for a short calendar about 0.91 in the third."""
+    rng, count = np.random.default_rng(40), 25 * weeks
+    true = np.std([_held_five_sessions(rng, weeks, count, shared)[1].mean() for _ in range(3000)])
+    settings = dataclasses.replace(FAST, draws=500)
+    names = [(dt.date(2021, 1, 4) + dt.timedelta(weeks=w)).isoformat() for w in range(weeks)]
+    seen = []
+    for _ in range(80):
+        week, made = _held_five_sessions(rng, weeks, count, shared)
+        table = pd.DataFrame({"symbol": "S00", "week": np.array(names)[week], "edge_5": made})
+        low, high = es.describe(table, "edge_5", settings)["range"]
+        seen.append((high - low) / (2 * 1.96))
+    assert 0.93 * true <= np.mean(seen) <= 1.07 * true
+
+
+def test_weeks_without_an_event_stay_in_the_calendar():
+    """Two bunches of events a year apart are not neighbours, and a run of weeks may well hold no event at all."""
+    early = _outcomes(23, weeks=6, per_week=10, edge=0.05, noise=0.001)
+    late = _outcomes(24, weeks=6, per_week=10, edge=0.0, noise=0.001)
+    late["week"] = [(dt.date.fromisoformat(w) + dt.timedelta(weeks=52)).isoformat() for w in late["week"]]
+    draws = es._resampled([pd.concat([early, late]), early], "edge_5", FAST)
+    assert np.isnan(draws[:, 1]).any()                                   # some draws met no week of the early bunch
+    low, high = es._range(draws[:, 0])
+    assert low < 0.005 and high > 0.045                                  # one bunch alone is a likely draw
+    one_week = es.describe(early[early["week"] == "2021-01-04"], "edge_5", FAST)
+    assert np.isnan(one_week["range"]).all() and one_week["chance_of_luck"] == 1.0     # one week has no spread
+
+
+def test_too_few_weeks_is_cannot_say_however_many_events_they_hold():
+    crowded = pd.concat([_outcomes(25, weeks=30, per_week=40, edge=0.03), _outcomes(26, weeks=60, tag="control")])
+    result = es.verdict(crowded, es.Decides("news", "control"), FAST)
+    assert result["verdict"] == es.CANNOT_SAY and result["group"]["weeks"] == 30 and result["enough_events"]
+    assert "30 weeks" in result["note"] and all(result["marks"].values())
+    assert es.verdict(crowded, es.Decides("news", "control", min_weeks=30), FAST)["verdict"] == es.PASS
+
+
 def test_a_real_gap_is_told_from_luck():
     control = _outcomes(2, edge=0.0, tag="control")
     real = es.compare(_outcomes(3, edge=0.012), control, "edge_5", FAST)
@@ -236,7 +284,7 @@ def test_too_few_events_is_cannot_say_and_every_earlier_test_lowers_the_bar():
     assert small["verdict"] == es.CANNOT_SAY and not small["enough_events"]
     empty = es.verdict(control, es.Decides("news", "control"), FAST)
     assert empty["verdict"] == es.CANNOT_SAY and empty["note"] == "a group is empty"
-    table = pd.concat([_outcomes(19, edge=0.0052), control])
+    table = pd.concat([_outcomes(19, edge=0.006), control])
     first = es.verdict(table, es.Decides("news", "control"), FAST, tests=1)
     fortieth = es.verdict(table, es.Decides("news", "control"), FAST, tests=40)
     assert 0.05 / 40 < first["chance_of_luck"] <= 0.05                   # good enough once, not after 40 tries
@@ -286,7 +334,7 @@ def _rule_file(tmp_path, text="MOVE_IN_ATRS = 2.0\n"):
 def _test(tmp_path, **changes):
     base = dict(question="Do made-up stocks keep going after made-up news?", sources=(_rule_file(tmp_path),),
                 first_session=LONG[0], last_session=LONG[-1], stocks=STOCKS,
-                decides=es.Decides("news", "control", min_events=100), settings=FAST)
+                decides=es.Decides("news", "control", min_events=100, min_weeks=20), settings=FAST)
     return es.EventTest(**{**base, **changes})
 
 
@@ -321,7 +369,7 @@ def test_a_rule_changed_after_it_was_written_down_is_a_rule_the_ledger_has_not_s
     es.register(test, ledger)
     cheaper = dataclasses.replace(FAST, half_spread_bps=1.0)
     for changed in (_test(tmp_path, settings=cheaper),                                   # kinder costs
-                    _test(tmp_path, decides=es.Decides("news", "control", horizon=3, min_events=100)),   # another exit
+                    _test(tmp_path, decides=es.Decides("news", "control", horizon=3, min_events=100, min_weeks=20)),   # another exit
                     _test(tmp_path, last_session=LONG[-20]),                              # other sessions
                     _test(tmp_path, stocks=STOCKS[:20])):                                 # fewer stocks
         with pytest.raises(es.NotRegistered):

@@ -11,8 +11,10 @@ stock, the moment the information was public, a side and a tag - and treats ever
   market earns nothing for being long (Aronson, *Evidence-Based Technical Analysis*, ch. 1);
 * **costs**: half a spread and the broker's commission, each way (Carver, *Systematic Trading*,
   ch. 12: costs are the one number known in advance);
-* **ranges from whole weeks**: events bunch - earnings seasons, days when the whole market moves -
-  so every range and every chance of luck comes from resampling calendar weeks, not single trades.
+* **ranges from runs of whole weeks**: events bunch - earnings seasons, days when the whole market
+  moves - and a trade held five sessions is mostly still open the week after, so neighbouring weeks
+  share days. Every range and every chance of luck comes from resampling runs of four calendar
+  weeks in a row, not single trades and not single weeks.
 
 Results are fractions of the position's value: 0.004 is 0.4%.
 
@@ -42,6 +44,7 @@ NY = "America/New_York"
 COLUMNS = ("symbol", "known_at", "side", "tag")
 SIDES = {1: 1, -1: -1, "long": 1, "short": -1}
 PASS, FAIL, CANNOT_SAY = "PASS", "FAIL", "CANNOT SAY"
+_CHUNK = 1000                               # resamples worked out at a time, to stay small in memory
 
 
 @dataclass(frozen=True)
@@ -53,7 +56,8 @@ class Settings:
     commission_max_pct: float = 1.0         # ...and at most this % of the order's value (0 = no cap)
     position_usd: float = 10_000.0          # the position the commission is worked out on
     lead_minutes: float = 0.0               # how long before an open the information must have been public
-    draws: int = 10_000                     # resamples of whole weeks
+    draws: int = 10_000                     # resamples of the calendar
+    block_weeks: int = 4                    # ...in runs of this many weeks in a row: a trade runs on into the next week
     shuffles: int = 1_000                   # reshuffles of the tags, for the "not something else" mark
     seed: int = SEED
     alpha: float = 0.05                     # the chance of luck allowed, shared by every test on the same sessions
@@ -67,6 +71,7 @@ class Decides:
     horizon: int = 5                        # the one exit that decides; the others are reported
     strata: Tuple[str, ...] = ()            # event columns the tag must not merely stand in for
     min_events: int = 300                   # fewer than this in a group: "cannot say"
+    min_weeks: int = 40                     # nor with events in fewer weeks than this: too few to resample
 
 
 @dataclass(frozen=True)
@@ -200,22 +205,48 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     return pd.DataFrame(rows), dropped
 
 
-# ---- averages, with ranges from whole weeks -------------------------------- #
+# ---- averages, with ranges from runs of whole weeks ------------------------ #
 def _resampled(groups: Sequence[pd.DataFrame], column: str, settings: Settings) -> np.ndarray:
-    """The average of ``column`` in each group, over ``settings.draws`` resamples of whole weeks -
+    """The average of ``column`` in each group, over ``settings.draws`` resamples of the calendar -
     the same weeks drawn for every group, so the groups can be compared draw by draw. A draw that
-    leaves a group without an event has no average for it (nan)."""
-    weeks = sorted(set().union(*(set(g["week"]) for g in groups)))
-    code = {w: i for i, w in enumerate(weeks)}
-    picks = np.random.default_rng(settings.seed).integers(0, len(weeks), size=(settings.draws, len(weeks)))
-    out = np.empty((settings.draws, len(groups)))
-    for k, group in enumerate(groups):
-        at = group["week"].map(code).to_numpy()
-        total, count = np.zeros(len(weeks)), np.zeros(len(weeks))
-        np.add.at(total, at, group[column].to_numpy(float))
-        np.add.at(count, at, 1.0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out[:, k] = total[picks].sum(axis=1) / count[picks].sum(axis=1)
+    leaves a group without an event has no average for it (nan).
+
+    The calendar is drawn in runs of ``settings.block_weeks`` weeks in a row, its end joined to its
+    start. A trade entered on a Tuesday is still open the next Monday, so two neighbouring weeks
+    hold some of the same days, and weeks drawn one by one as if they had nothing in common give a
+    range that is too narrow. Weeks without an event keep their place in the calendar.
+
+    Only a few runs fit into a short calendar, and averages of so few spread too little around the
+    average of them all, by the factor sqrt(1 - run / weeks); each draw is moved away from it to
+    make up for that. Below forty weeks (``Decides.min_weeks``) it isn't enough: on made-up trades
+    without an edge, 20 to 26 weeks passed a 5% bar 6 to 9% of the time."""
+    monday = [dt.date.fromisoformat(w) for g in groups for w in pd.unique(g["week"])]
+    first = min(monday)
+    weeks = (max(monday) - first).days // 7 + 1
+    out = np.full((settings.draws, len(groups)), np.nan)
+    if weeks < 2:
+        return out                                                     # one week says nothing about the others
+    run = max(1, min(int(settings.block_weeks), weeks // 4))           # a short calendar: at least four runs
+    runs = -(-weeks // run)
+    last = weeks - (runs - 1) * run                                    # the last run is cut to the calendar's length
+    sums = []
+    for group in groups:
+        at = group["week"].map(lambda w: (dt.date.fromisoformat(w) - first).days // 7).to_numpy()
+        total = np.bincount(at, weights=group[column].to_numpy(float), minlength=weeks)
+        count = np.bincount(at, minlength=weeks).astype(float)
+        ahead = (np.arange(weeks)[:, None] + np.arange(run)) % weeks    # the weeks of the run that starts at each week
+        sums.append([(x[ahead].sum(axis=1), x[ahead[:, :last]].sum(axis=1)) for x in (total, count)])
+    widen = np.sqrt(weeks / (weeks - run))
+    rng = np.random.default_rng(settings.seed)
+    for begin in range(0, settings.draws, _CHUNK):
+        size = min(_CHUNK, settings.draws - begin)
+        starts = rng.integers(0, weeks, size=(size, runs))
+        for k, group in enumerate(groups):
+            total, count = (whole[starts[:, :-1]].sum(axis=1) + cut[starts[:, -1]] for whole, cut in sums[k])
+            with np.errstate(invalid="ignore", divide="ignore"):
+                average = total / count
+            middle = float(group[column].mean())
+            out[begin:begin + size, k] = middle + (average - middle) * widen
     return out
 
 
@@ -226,12 +257,13 @@ def _chance(draws: np.ndarray) -> float:
 
 
 def _range(draws: np.ndarray) -> List[float]:
-    return [float(v) for v in np.nanpercentile(draws, [2.5, 97.5])]
+    draws = draws[np.isfinite(draws)]
+    return [float(v) for v in np.percentile(draws, [2.5, 97.5])] if len(draws) else [float("nan")] * 2
 
 
 def describe(table: pd.DataFrame, column: str, settings: Settings = Settings()) -> Dict[str, Any]:
-    """One group's average of ``column``, the range the true average is likely in (95%, whole weeks
-    resampled) and the chance a true average of zero or less would look like this."""
+    """One group's average of ``column``, the range the true average is likely in (95%, runs of whole
+    weeks resampled) and the chance a true average of zero or less would look like this."""
     if not len(table):
         return {"events": 0}
     values = table[column].to_numpy(float)
@@ -303,7 +335,7 @@ def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings
        the same week and strata.
     4. **Not one stock or week**: still above zero without its best stock and its best week.
 
-    Too few events in a group is "cannot say", which is not a pass."""
+    Too few events in a group, or events in too few weeks, is "cannot say", which is not a pass."""
     column = f"edge_{decides.horizon}"
     if column not in table.columns:
         raise ValueError(f"no exit after {decides.horizon} sessions in these outcomes")
@@ -333,9 +365,17 @@ def verdict(table: pd.DataFrame, decides: Decides, settings: Settings = Settings
         marks["2 makes money after costs"] = bool(own["average"] > 0)
     rest = without_the_best(group, column)
     marks["4 not one stock or week"] = bool(rest["events"] > 0 and rest["average"] > 0)
+    weeks = min(own["weeks"], out["control_group"]["weeks"] if control is not None else own["weeks"])
     enough = bool(min(sizes) >= decides.min_events)
+    cannot = []
+    if not enough:
+        cannot.append(f"a group has {min(sizes)} events, fewer than the {decides.min_events} asked for")
+    if weeks < decides.min_weeks:
+        cannot.append(f"a group has events in {weeks} weeks, fewer than the {decides.min_weeks} asked for")
+    if cannot:
+        out["note"] = "; ".join(cannot)
     out.update(without_the_best=rest, marks=marks, enough_events=enough,
-               verdict=CANNOT_SAY if not enough else (PASS if all(marks.values()) else FAIL))
+               verdict=CANNOT_SAY if cannot else (PASS if all(marks.values()) else FAIL))
     return out
 
 
