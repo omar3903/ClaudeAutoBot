@@ -301,3 +301,23 @@ def test_the_reports_page_reads_a_stored_review_with_the_marks_as_they_stand(eng
     engine.set_trade_excluded(won, False)
     assert engine.journal_state()["days"][0]["trades"] == 2
     assert engine.journal_review(day)["day"]["trades"] == 2
+
+
+def test_a_record_counted_again_is_back_in_the_reports_list_when_the_report_was_written_without_it(engine):
+    won, _ = _closed(engine.repo, "AAA", 104.0), _closed(engine.repo, "BBB", 99.0)
+    day = clock.session_date()
+    engine.set_trade_excluded(won, True)                                        # during the day, before the report
+    trades = engine.repo.closed_trades_between(day, day)
+    review = _review(trades=trades, plays=[], bars={}, rolling=trades)
+    review["session"] = day.isoformat()
+    engine.journal.save(review)
+
+    def listed():
+        row = engine.journal_state()["days"][0]
+        return row["trades"], row["total_r"], row["realized_pl"], row.get("left_out", 0)
+
+    assert listed() == (1, -0.5, -10.0, 1)
+    engine.set_trade_excluded(won, False)                                       # nothing is marked any more
+    assert listed() == (2, 1.5, 30.0, 0)
+    read = engine.journal_review(day)["day"]                                    # as the report beside the list says
+    assert (read["trades"], read["total_r"], read["realized_pl"], read["left_out"]) == listed()

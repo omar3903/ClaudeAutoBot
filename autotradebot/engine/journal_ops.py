@@ -410,13 +410,12 @@ class JournalOps:
     def _days_as_marked(self, days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """The Reports list with the records marked as left out of statistics taken out of each session's
         closed trades, R and P/L. A review keeps the figures it was written with; a mark set afterwards is
-        applied here, from the trade records, to the sessions it touches - the rest stay as written."""
+        applied here, from the trade records, to the sessions it touches, and a session whose review was written
+        without a marked record is counted again too - its mark may be lifted since. The rest stay as written."""
         marked = {_session_of(t) for t in self._left_out() if not t.get("pair_id")}
-        if not marked:
-            return days
         out = []
         for row in days:
-            if row["session"] in marked:
+            if row["session"] in marked or row.get("wrote_left_out"):
                 try:
                     day = dt.date.fromisoformat(row["session"])
                     stats = closed_stats(trade_rows([t for t in self.repo.closed_trades_between(day, day)

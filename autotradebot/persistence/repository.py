@@ -841,12 +841,15 @@ class Repository:
             return dict(row.review) if row is not None and row.review else None
 
     def list_reviews(self, limit: int = 60) -> List[Dict[str, Any]]:
+        """The reviews kept, newest first, each with its session's figures as they were written - and how many
+        closed trades it was written without, as left out of statistics (``wrote_left_out``)."""
         with session_scope() as s:
             rows = s.execute(select(DailyReviewLog).order_by(DailyReviewLog.session_date.desc())
                              .limit(limit)).scalars().all()
             return [{"session": r.session_date.isoformat(), "trades": r.trades, "total_r": r.total_r,
                      "realized_pl": _f(r.realized_pl), "mistakes": r.mistakes,
                      "opened": int(r.opened or 0), "open_r": float(r.open_r or 0.0),
+                     "wrote_left_out": int(((r.review or {}).get("left_out") or {}).get("day") or 0),
                      "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
 
     # -------------------------------------------------------------- #
