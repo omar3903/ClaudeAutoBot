@@ -176,6 +176,7 @@ def play_to_dict(p: PlayLog) -> Dict[str, Any]:
         "noise": list(getattr(p, "noise", None) or []), "confirmations": int(getattr(p, "confirmations", None) or 1),
         "probability": _f(getattr(p, "probability", None)),
         "status": p.status, "decided_by": getattr(p, "decided_by", None),
+        "decided_at": p.decided_at.isoformat() if getattr(p, "decided_at", None) else None,
     }
 
 

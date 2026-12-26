@@ -1281,6 +1281,67 @@ def test_a_quit_resumed_by_the_next_start_waits_for_what_its_entry_bought_while_
     assert t["quantity"] == 4 and [o.client_tag for o in broker.orders] == [f"exit:{t['id']}"]
 
 
+def _sent_by_autopilot(engine, monkeypatch):
+    """An entry Autopilot sent in an earlier run, through the engine's own approval, on its way when the app stopped.
+    Returns the play and the context its trade was to have."""
+    p, told, now = _play("AAA"), {}, clock.now_ny()
+    p.suggested_qty, p.noise, p.confirmations = 10, ["thin"], 3
+    engine.board.replace([p])
+    with monkeypatch.context() as m:
+        m.setattr(clock, "now_ny", lambda: now)
+        m.setattr(engine, "assess_play",
+                  lambda pid: {"ok": True, "can_execute": True, "reasons": [], "order_plan": {},
+                               "order_preview": {"sizing": {"qty": 10, "est_risk": 50.0, "decided_by": "per_position"}}})
+        m.setattr(engine, "_chase_check", lambda p, plan, seen, **kw: None)
+        m.setattr(engine.executor, "execute_play",
+                  lambda play, account, **kw: told.update(kw["context"]) or {"ok": True, "status": "SUBMITTED"})
+        assert engine.approve_play(p.id, operator="autopilot")["ok"]
+    engine.repo.set_play_status(p.id, "SUBMITTED", "autopilot")
+    return p, told
+
+
+def _next_start(engine, broker):
+    """The app started again on ``broker``: nothing remembered but what is on record."""
+    from autotradebot.execution.autopilot import AutoPilot
+
+    engine._broker, engine._venue = broker, "ibkr-paper"
+    engine.executor.rebind(broker, venue="ibkr-paper")
+    again = AutoPilot(engine, engine.settings.config.autopilot)
+    again.load_runtime(engine.autopilot.to_runtime())
+    engine.autopilot = again
+    engine.executor.on_entries_adopted = again.recognise_entries
+    return again
+
+
+def test_an_autopilot_entry_that_filled_while_the_app_was_off_is_still_counted_as_its_own(engine, monkeypatch):
+    play, told = _sent_by_autopilot(engine, monkeypatch)
+    broker = _EntryAccount({"AAA": 10}, fills=[Fill(order_id="1", symbol="AAA", side=Side.LONG, quantity=10,
+                                                    price=100.0, tag=play.id)])
+    autopilot = _next_start(engine, broker)
+    engine.executor.sync_open_orders()
+    [t] = engine.repo.open_trades()
+    assert t["entry_context"] == told and told["by"] == "autopilot"         # as the approval made it: a model learns it
+    assert told["sizing"]["qty"] == 10 and (told["noise"], told["confirmations"]) == (["thin"], 3)
+    assert t["submitted_at"] == engine.repo.get_play(play.id)["decided_at"]  # when it was really sent
+    assert [x["id"] for x in autopilot._open_auto_trades()] == [t["id"]]
+
+
+def test_an_autopilot_entry_taken_over_at_a_restart_is_still_its_own_after_the_next_one(engine, monkeypatch):
+    play, told = _sent_by_autopilot(engine, monkeypatch)
+    broker = _EntryAccount(working=[OrderResult(order_id="1", status="SUBMITTED", symbol="AAA", submitted_qty=10,
+                                                side=Side.LONG, tag=play.id)])
+    autopilot = _next_start(engine, broker)
+    engine.executor.adopt_working_orders()
+    assert [w["play_id"] for w in autopilot._working_auto_entries()] == [play.id]
+    _ends(broker, "CANCELED", 4)                                            # it ends with 4 of the 10 bought
+    engine.executor.sync_open_orders()
+    [t] = engine.repo.open_trades()
+    assert (t["quantity"], t["entry_context"]) == (4, told)
+    assert t["submitted_at"] == engine.repo.get_play(play.id)["decided_at"]  # not when it was taken over
+    broker.working = []
+    assert [x["id"] for x in _next_start(engine, broker)._open_auto_trades()] == [t["id"]]
+
+
 def _server_in_live(monkeypatch, **preview):
     """run.py's server in Live with nothing open, whose quit preview says ``preview`` beside that. Returns it, its
     engine, and what it did: "asked" in the dashboard, or "gone" for good."""

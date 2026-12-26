@@ -100,7 +100,8 @@ class _Pending:
     expired: str = ""               # why the app cancelled this entry itself (a day trade not filled in time)
     decision: Optional[Dict[str, Any]] = None       # an entry: the quote at the decision (mid, spread_bps)
     decision_price: Optional[float] = None          # an exit: the price that triggered it
-    adopted: bool = False           # left working by an earlier run: when it was really sent isn't known
+    adopted: bool = False           # left working by an earlier run: submitted_at is when it was taken over...
+    decided_at: Optional[dt.datetime] = None        # ...and this when it was decided on, just before it was sent
     first_fill_at: Optional[float] = None   # an entry: when (monotonic) the broker first reported part of it filled
     filled_seen: float = 0.0        # an entry: the most the broker has reported filled while it worked...
     avg_seen: float = 0.0           # ...and at what average price
@@ -547,13 +548,15 @@ class Executor(ProtectiveStops):
                                     "trade_id": t["id"], "qty": _remaining(order)})
             for order in working:
                 # (one whose send got no answer in time is the order syncs' to find: _look_for_unknown)
-                play = self._play_for(order) if order.order_id not in self._pending and \
+                row = self._play_row_for(order) if order.order_id not in self._pending and \
                     order.tag not in self._unknown else None
-                if play is not None:
+                if row is not None:
+                    play = _play_from_row(row)
                     # its clock starts again from here: a day-trade entry gets entry_timeout_min more minutes
                     self._pending[order.order_id] = _Pending(order.order_id, play, "entry", qty=_remaining(order),
+                                                             context=_context_from_row(row),
                                                              submitted_at=dt.datetime.now(dt.timezone.utc),
-                                                             adopted=True)
+                                                             adopted=True, decided_at=_decided_at(row))
                     adopted.append({"kind": "entry", "symbol": play.symbol, "order_id": order.order_id,
                                     "play_id": play.id, "qty": _remaining(order)})
             cancelled = self._cancel_extra_exits(working, trades)
@@ -597,14 +600,12 @@ class Executor(ProtectiveStops):
                                                  trade_id=t["id"], qty=left, reason=reason,
                                                  partial=left < abs(float(t["quantity"])) - 1e-9)
 
-    def _play_for(self, order: OrderResult) -> Optional[Play]:
-        """The play an entry order left working was sent for, from the play log."""
+    def _play_row_for(self, order: OrderResult) -> Optional[Dict[str, Any]]:
+        """The play log's row of the play an entry order left working was sent for."""
         if not order.tag.startswith("play_"):
             return None
         row = self.repo.get_play(order.tag)
-        if row is None or Side(row["side"]) is not order.side:
-            return None
-        return _play_from_row(row)
+        return row if row is not None and Side(row["side"]) is order.side else None
 
     def _book_entries_filled_while_off(self) -> List[str]:
         """Book the entries an earlier run sent that finished while the app was off - their plays still SUBMITTED
@@ -685,7 +686,8 @@ class Executor(ProtectiveStops):
             log.warning("an entry for %s (play %s) filled while the app was off, but the account holds none of "
                         "its shares beyond the records - not booked", row["symbol"], row["id"])
             return ""
-        tid = self._open_trade(_play_from_row(row), price, take, order_id, commission=commission * take / qty)
+        tid = self._open_trade(_play_from_row(row), price, take, order_id, context=_context_from_row(row),
+                               submitted_at=_decided_at(row), commission=commission * take / qty)
         log.warning("ENTRY FILLED WHILE THE APP WAS OFF  %s %s x%s @ %.4f (play %s) - booked from the broker's "
                     "executions", row["symbol"], side.value, take, price, row["id"])
         return tid
@@ -1507,10 +1509,9 @@ class Executor(ProtectiveStops):
                             "its record is left to the position check", p.play.symbol, res.order_id)
                 return
         if p.kind == "entry":
-            # an adopted entry's clock restarted at the restart (for its time-out) - it isn't when it went out
             self._open_trade(p.play, px, res.filled_qty or p.qty, res.order_id,
                              p.order_type, p.order_session, context=p.context,
-                             submitted_at=None if p.adopted else p.submitted_at, decision=p.decision,
+                             submitted_at=_went_out_at(p), decision=p.decision,
                              commission=order_fees(res))
         else:
             self._book_exit(res.symbol, p.trade_id, float(px), res.filled_qty or p.qty, p.reason or "order",
@@ -1532,7 +1533,7 @@ class Executor(ProtectiveStops):
             if filled > 0:
                 px = res.avg_fill_price or (res.fills[-1].price if res.fills else (p.avg_seen or p.play.entry))
                 self._open_trade(p.play, px, filled, res.order_id, p.order_type, p.order_session,
-                                 context=p.context, submitted_at=p.submitted_at, decision=p.decision,
+                                 context=p.context, submitted_at=_went_out_at(p), decision=p.decision,
                                  commission=order_fees(res))
             else:
                 self._note(p.play, PlayStatus.CANCELED if res.status in ("CANCELED", "EXPIRED") else PlayStatus.ERROR,
@@ -1895,6 +1896,40 @@ def _play_from_row(row: dict) -> Play:
                 targets=[float(x) for x in (row.get("targets") or [])],
                 confidence=float(row.get("confidence") or 0.5), sector=row.get("sector") or "",
                 tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED)
+
+
+def _context_from_row(row: dict) -> Optional[Dict[str, Any]]:
+    """What an entry an earlier run sent was taken on, for its trade's record (entry_context): built from its play's row
+    in the play log as engine.approve_play built it when it sent it - the play's features then, how it was sized, and
+    who took it, by which Autopilot knows its own positions after a restart (AutoPilot._open_auto_trades). None for a
+    pair leg, which carries none: the desk's, its stop a placeholder. A row whose features can't be read says who took
+    it and no more: its shares must get their record either way."""
+    from ..research.features import play_features
+
+    if "pair-leg" in (row.get("tags") or []):
+        return None
+    at_entry = (row.get("evidence") or {}).get("at_entry") or {}
+    by = at_entry.get("by") or row.get("decided_by") or ""
+    try:
+        context = play_features(row, now=at_entry.get("at") or _decided_at(row), market=at_entry.get("market_regime"),
+                                at_entry=at_entry, by=by)
+    except Exception:  # noqa: BLE001
+        log.exception("what the entry of %s was taken on couldn't be read from the play log", row.get("id"))
+        return {"by": by}
+    context["sizing"] = at_entry.get("sizing")
+    return context
+
+
+def _decided_at(row: dict) -> Optional[dt.datetime]:
+    """When a play was decided on, from its row in the play log - its order went out a moment later."""
+    at = dt.datetime.fromisoformat(row["decided_at"]) if row.get("decided_at") else None
+    return at.replace(tzinfo=dt.timezone.utc) if at is not None and at.tzinfo is None else at
+
+
+def _went_out_at(p: _Pending) -> Optional[dt.datetime]:
+    """When an entry went out, for its trade's record: one taken over after a restart had its clock started again then
+    (for its time-out), so the play log says."""
+    return p.decided_at if p.adopted else p.submitted_at
 
 
 def _sized_at(play: Play) -> Tuple[float, float]:

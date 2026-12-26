@@ -685,8 +685,10 @@ The app is built to be left running:
   positions and their resting stop and target orders are found again from the trade records and the
   order tags. An entry sent before the restart that filled while the app was off (its play still
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
-  read of them that fails is tried again), and gets its stop. A replay the restart cut short resumes
-  from its last finished job (see *The replay*).
+  read of them that fails is tried again), and gets its stop. Its record, like that of an entry still
+  working that the app takes over, says what it was taken on and who took it, from the play log: one
+  Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. A replay the
+  restart cut short resumes from its last finished job (see *The replay*).
 * **An open dashboard tab updates itself.** After the app is updated and restarted, a tab that was already
   open reconnects - and would go on running the scripts it loaded before. The server stamps the dashboard's
   files in its first message; a tab that started on another stamp reloads (or, with a dialog open, asks you to).
@@ -1841,7 +1843,8 @@ ranking of the previous day's candles can't see them, and the report says so.
   feeling. The review measures entries on fills within 60 s; a limit entry that rested longer was
   waiting for its price, and is counted apart. Every exit counts, however slow - the app sends
   exits at market - and the ones over 60 s are counted. A stop or target resting at the broker has
-  no such time, nor an entry taken back after a restart (when it really went out isn't known);
+  no such time; an entry taken back after a restart is timed from the decision to take it, a moment
+  before it went out;
 * **lessons**, in plain sentences. **Rebuild the last session** writes it again on demand,
   the movers too: after a restart it first downloads the session's daily candles again - only
   while the market is closed, since the download shares IB Gateway with the orders. When it

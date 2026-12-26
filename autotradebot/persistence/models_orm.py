@@ -123,8 +123,8 @@ class Trade(Base):
     entry_context: Mapped[Optional[dict]] = mapped_column(sa.JSON, nullable=True)
     #: seconds from the order going out to the fill coming back - the entry's, and the app's own exit's.
     #: A marketable order's is the broker's speed; a limit's includes the time it rested for its price
-    #: (the daily review tells the two apart). A stop or target resting at the broker has none, nor an
-    #: entry taken back after a restart, whose send time isn't known
+    #: (the daily review tells the two apart). A stop or target resting at the broker has none; an entry
+    #: taken back after a restart is timed from when its play was decided on, just before it went out
     entry_latency_s: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)
     exit_submitted_at: Mapped[Optional[dt.datetime]] = mapped_column(sa.DateTime, nullable=True)
     exit_latency_s: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)
