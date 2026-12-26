@@ -31,7 +31,8 @@ commission looks a tenth of what it was. A rule with a price in it needs the pri
 Results are fractions of the position's value: 0.004 is 0.4%.
 
 A real test is an :class:`EventTest`. Its rule is written to the ledger (:mod:`.ledger`) before it
-runs, and :func:`run` refuses a rule the ledger has not seen, or one that has its result. The
+runs, with a hash of the events and prices it is for, once it has been tried on made-up prices.
+:func:`run` refuses a rule the ledger has not seen, one that has its result, and other inputs. The
 pieces underneath (:func:`outcomes`, :func:`describe`, :func:`compare`, :func:`verdict`) are open,
 for made-up data and for recounting a result by another route.
 """
@@ -41,6 +42,8 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import datetime as dt
+import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -134,6 +137,14 @@ def _good(price: float) -> bool:
     return bool(np.isfinite(price) and price > 0)
 
 
+def _known_at(events: pd.DataFrame) -> pd.DatetimeIndex:
+    """When each event was public, in UTC."""
+    stamps = [pd.Timestamp(moment) for moment in events["known_at"]]
+    if any(moment.tzinfo is None for moment in stamps):
+        raise ValueError("known_at needs a time zone: the moment the information was public")
+    return pd.DatetimeIndex([moment.tz_convert("UTC") for moment in stamps])
+
+
 def _way_out(closing: Sequence[dt.date], due: dt.date) -> Tuple[dt.date, str]:
     """The session a trade is left on that is ``due`` out on a certain one, from the days its stock has a close:
     that session, or the next with a close, or the last one when there is none after it."""
@@ -187,10 +198,7 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
         raise ValueError("exits are counted in sessions, from 1")
     if settings.lead_minutes < 0:
         raise ValueError("lead_minutes cannot be below zero: it would enter before the information was public")
-    stamps = [pd.Timestamp(moment) for moment in events["known_at"]]
-    if any(moment.tzinfo is None for moment in stamps):
-        raise ValueError("known_at needs a time zone: the moment the information was public")
-    known = pd.DatetimeIndex([moment.tz_convert("UTC") for moment in stamps])
+    known = _known_at(events)
     bad_side = [s for s in pd.unique(events["side"]) if s not in SIDES]
     if bad_side:
         raise ValueError(f"side is 1 / -1 or 'long' / 'short', not {bad_side[:3]}")
@@ -462,23 +470,123 @@ def every_exit(table: pd.DataFrame, settings: Settings = Settings()) -> Dict[str
 
 
 # ---- the one door a real test goes through --------------------------------- #
-def register(test: EventTest, ledger: Ledger, files: Optional[Mapping[str, str]] = None,
-             note: str = "") -> Dict[str, Any]:
-    """Write a test's rule to the ledger. Nothing is computed."""
+SideLines = Callable[[pd.DataFrame], Mapping[str, Any]]
+CANDLES, SPY, EVENTS = "candles", "SPY", "events"
+
+
+def _what_it_reads(test: EventTest, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: pd.DataFrame,
+                   ) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame, Dict[str, str]]:
+    """The candles a run of ``test`` reads - those of the events' stocks and SPY's, up to the last session - and a
+    hash each of the events, the candles and SPY. Of a candle only the day, the open and the close are read."""
+    strangers = sorted(set(events["symbol"]) - set(test.stocks))
+    if strangers:
+        raise LedgerError(f"{len(strangers)} stocks among the events are not in the test: {strangers[:5]}")
+    last = pd.Timestamp(test.last_session)
+    upto = lambda frame: frame[frame.index.tz_localize(None).normalize() <= last]     # noqa: E731
+    read = {s: upto(candles[s]) for s in sorted(set(events["symbol"])) if candles.get(s) is not None}
+    spy = upto(market)
+
+    def prices(frames: Mapping[str, pd.DataFrame]) -> str:
+        seen = hashlib.sha256()
+        for symbol, frame in frames.items():
+            seen.update(f"{symbol} {len(frame)}\n".encode("utf-8"))
+            seen.update(np.array([d.toordinal() for d in frame.index.date], dtype="<i8").tobytes())
+            seen.update(frame[["open", "close"]].to_numpy("<f8").tobytes())
+        return seen.hexdigest()
+
+    told = events.assign(known_at=[moment.isoformat() for moment in _known_at(events)])
+    text = told[sorted(told.columns)].to_csv(index=False, na_rep="(blank)", lineterminator="\n")
+    return read, spy, {EVENTS: hashlib.sha256(text.encode("utf-8")).hexdigest(), CANDLES: prices(read),
+                       SPY: prices({SPY: spy})}
+
+
+def _answer(test: EventTest, settings: Settings, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame],
+            market: pd.DataFrame, tests: int) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """The verdict on ``test`` with all that is reported beside it, and the outcomes it was worked out from."""
+    table, dropped = outcomes(events, candles, market, settings)
+    if len(table) and min(table["entry_day"]) < test.first_session:
+        raise LedgerError("an event is entered before the test's first session: nothing was written")
+    result = verdict(table, test.decides, settings, tests=tests) if len(table) else {}
+    if not result or result.get("note") == "a group is empty":
+        raise LedgerError("a group has no events, which only broken inputs cause: nothing was written, "
+                          "and the test has not been run")
+    moved = table[table["exit_moved"] != ""].groupby("tag")["exit_moved"]
+    result.update(events_given=int(len(events)), events_traded=int(len(table)), left_out=dropped,
+                  moved_exits={str(tag): how.value_counts().to_dict() for tag, how in moved},
+                  every_exit=every_exit(table, settings))
+    return result, table
+
+
+def _reported(side_lines: SideLines, table: pd.DataFrame) -> Dict[str, Any]:
+    """What ``side_lines`` says about the outcomes, as it goes into the ledger."""
+    return json.loads(json.dumps(dict(side_lines(table)), default=str))
+
+
+def _made_up(frames: Mapping[str, pd.DataFrame], seed: int) -> Dict[str, pd.DataFrame]:
+    """Prices drawn at random on the same days as ``frames``, whose own prices are not looked at."""
+    rng = np.random.default_rng(seed)
+    out: Dict[str, pd.DataFrame] = {}
+    for symbol, frame in frames.items():
+        close = 50.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, len(frame))))
+        out[symbol] = pd.DataFrame({"open": np.r_[50.0, close][:len(frame)], "close": close}, index=frame.index)
+    return out
+
+
+def _try_out(test: EventTest, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: pd.DataFrame,
+             tests: int, side_lines: Optional[SideLines]) -> None:
+    """Refuse a test that could not be run, or could only answer "cannot say", by running it from end to
+    end on made-up prices: the real events on their real days, and nothing about what they made."""
+    settings, longest = test.settings, max(test.settings.horizons, default=0)
+    if type(test.first_session) is not dt.date or type(test.last_session) is not dt.date:
+        raise LedgerError("the first and last session are plain dates (datetime.date), without a time")
+    if test.first_session > test.last_session:
+        raise LedgerError("the first session is after the last")
+    if not test.stocks:
+        raise LedgerError("the test names no stocks")
+    if test.decides.horizon not in settings.horizons:
+        raise LedgerError(f"the exit that decides, after {test.decides.horizon} sessions, is not among the exits "
+                          f"{list(settings.horizons)}")
+    if settings.block_weeks * 5 < 2 * longest:
+        raise LedgerError(f"trades held {longest} sessions need resamples in longer runs of weeks than "
+                          f"{settings.block_weeks}: twice as long as the trade at least (Settings.block_weeks)")
+    quick = dataclasses.replace(settings, draws=min(settings.draws, 200), shuffles=min(settings.shuffles, 20))
+    prices, spy = _made_up(candles, settings.seed), _made_up({SPY: market}, settings.seed + 1)[SPY]
+    result, table = _answer(test, quick, events, prices, spy, tests)
+    if result["verdict"] == CANNOT_SAY:
+        raise LedgerError(f"this test could only answer 'cannot say': {result['note']}")
+    if side_lines is not None:
+        _reported(side_lines, table)
+
+
+def register(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame],
+             market: pd.DataFrame, side_lines: Optional[SideLines] = None,
+             files: Optional[Mapping[str, str]] = None, note: str = "") -> Dict[str, Any]:
+    """Write a test's rule to the ledger, with a hash of what it will be run on: give it the same
+    inputs as :func:`run`. No result is worked out from them. First the rule is tried on made-up
+    prices, side lines and all: a slip found only at the run would have to be put right in the
+    rule, and that is another test, which lowers the bar for the one real run."""
+    try:
+        read, spy, hashes = _what_it_reads(test, events, candles, market)
+        _try_out(test, events, read, spy, ledger.tests_on(test.first_session, test.last_session) + 1, side_lines)
+    except LedgerError:
+        raise
+    except Exception as exc:
+        raise LedgerError(f"the test cannot be run as it stands ({type(exc).__name__}: {exc}): nothing was written, "
+                          "and it has not been counted") from exc
     return ledger.write_rule(question=test.question, rule=test.rule(), code=code_hashes(test.code()),
                              settings=test.fixed(), first_session=test.first_session,
-                             last_session=test.last_session, stocks=test.stocks, files=files, note=note)
+                             last_session=test.last_session, stocks=test.stocks, inputs=hashes, files=files, note=note)
 
 
 def run(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[str, pd.DataFrame],
-        market: pd.DataFrame, side_lines: Optional[Callable[[pd.DataFrame], Mapping[str, Any]]] = None,
-        ) -> Tuple[Dict[str, Any], pd.DataFrame]:
+        market: pd.DataFrame, side_lines: Optional[SideLines] = None) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Run a test once and write its result to the ledger; returns the result line and the
     outcomes it was worked out from. Refuses a rule the ledger has not seen - one whose code,
-    settings, sessions or stocks differ in any way from what was written down - and a rule that
-    has its result. No price after the test's last session is read. ``side_lines``: given the
-    outcomes, returns whatever else is reported with the result and decides nothing; it belongs
-    to the rule's code."""
+    settings, sessions or stocks differ in any way from what was written down - a rule that has its
+    result, and events or prices that are not the ones it was registered with. No price after the
+    test's last session is read. ``side_lines``: given the outcomes, returns whatever else is
+    reported with the result and decides nothing; it belongs to the rule's code. When it fails, the
+    result is written with the error in its place: it can be worked out again from the outcomes."""
     rule = test.rule()
     written = ledger.rule(rule)
     if written is None:
@@ -486,23 +594,16 @@ def run(test: EventTest, ledger: Ledger, events: pd.DataFrame, candles: Mapping[
                             "sessions or stocks have changed since it was")
     if ledger.result(rule) is not None:
         raise AlreadyRun(f"rule {rule[:16]} has its result: a rule runs once")
-    strangers = sorted(set(events["symbol"]) - set(test.stocks))
-    if strangers:
-        raise LedgerError(f"{len(strangers)} stocks among the events are not in the test: {strangers[:5]}")
-    last = pd.Timestamp(test.last_session)
-    upto = lambda frame: frame[frame.index.tz_localize(None).normalize() <= last]     # noqa: E731
-    table, dropped = outcomes(events, {s: upto(f) for s, f in candles.items()}, upto(market), test.settings)
-    if len(table) and min(table["entry_day"]) < test.first_session:
-        raise LedgerError("an event is entered before the test's first session: nothing was written")
-    tests = written["tests_on_these_sessions"]
-    result = verdict(table, test.decides, test.settings, tests=tests) if len(table) else {}
-    if not result or result.get("note") == "a group is empty":
-        raise LedgerError("a group has no events, which only broken inputs cause: nothing was written, "
-                          "and the test has not been run")
-    moved = table[table["exit_moved"] != ""].groupby("tag")["exit_moved"]
-    result.update(events_given=int(len(events)), events_traded=int(len(table)), left_out=dropped,
-                  moved_exits={str(tag): how.value_counts().to_dict() for tag, how in moved},
-                  every_exit=every_exit(table, test.settings))
+    read, spy, hashes = _what_it_reads(test, events, candles, market)
+    changed = [name for name, seen in hashes.items() if seen != (written.get("inputs") or {}).get(name)]
+    if changed:
+        raise LedgerError(f"not what the rule was registered with: {', '.join(changed)}. Nothing was worked out or "
+                          "written. Run it on the same events and candles; on others it is another test")
+    result, table = _answer(test, test.settings, events, read, spy, written["tests_on_these_sessions"])
+    result["inputs"] = hashes
     if side_lines is not None:
-        result["reported, deciding nothing"] = dict(side_lines(table))
+        try:
+            result["reported, deciding nothing"] = _reported(side_lines, table)
+        except Exception as exc:                            # the verdict stands, and the rule has had its one run
+            result["reported, deciding nothing"] = {"could not be worked out": f"{type(exc).__name__}: {exc}"}
     return ledger.write_result(rule, result), table

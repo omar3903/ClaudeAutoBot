@@ -5,8 +5,8 @@ Financial Machine Learning*, ch. 11: every trial counts against a backtest). So 
 here, and the file only ever grows:
 
 * a **rule** line, written before the test runs: the question in plain words, a hash of the rule's
-  code and settings, the sessions and stocks it will use, and how many tests those sessions have
-  already carried, this one included;
+  code and settings, the sessions and stocks it will use, a hash of what it will be run on, and how
+  many tests those sessions have already carried, this one included;
 * a **result** line, written once when it has run: the answer with its range.
 
 An **earlier** line records tests made before the ledger existed, so the count starts honest.
@@ -170,10 +170,11 @@ class Ledger:
 
     def write_rule(self, *, question: str, rule: str, code: Mapping[str, str], settings: Mapping[str, Any],
                    first_session: Union[str, dt.date], last_session: Union[str, dt.date],
-                   stocks: Sequence[str], files: Optional[Mapping[str, str]] = None,
-                   note: str = "") -> Dict[str, Any]:
-        """Write a rule down before it is run. ``files``: hashes of the data files it will read, so
-        the run can show they are the same ones."""
+                   stocks: Sequence[str], inputs: Optional[Mapping[str, str]] = None,
+                   files: Optional[Mapping[str, str]] = None, note: str = "") -> Dict[str, Any]:
+        """Write a rule down before it is run. ``inputs``: hashes of what it will be run on, which the
+        run compares with what it is given. ``files``: hashes of the files those came from, for
+        whoever wants to find them again; nothing compares these."""
         if not str(question).strip():
             raise LedgerError("a test needs its question in plain words")
         if self.rule(rule) is not None:
@@ -186,7 +187,7 @@ class Ledger:
                              "settings": json.loads(_canonical(settings)), "first_session": first,
                              "last_session": last, "stocks": {"count": len(names), "hash": stocks_hash(names),
                                                               "symbols": names},
-                             "files": dict(files or {}), "note": note,
+                             "inputs": dict(inputs or {}), "files": dict(files or {}), "note": note,
                              "tests_on_these_sessions": self.tests_on(first, last) + 1})
 
     def write_result(self, rule: str, result: Mapping[str, Any]) -> Dict[str, Any]:

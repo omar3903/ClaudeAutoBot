@@ -1766,10 +1766,14 @@ otherwise), or events in too few weeks (40), is "cannot say".
 
 Nothing runs unless it was written down first. `research/ledger.py` keeps
 `data/research/ledger.jsonl`, a file that only grows: a line when a rule is written down (the
-question in plain words, a hash of the rule's code and settings, the sessions and stocks, and how
-many tests those sessions have carried so far) and a line with the result once it has run.
-`event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or the
-settings is a new rule - and a rule that already has its result. A first test may have a 5% chance
+question in plain words, a hash of the rule's code and settings, the sessions and stocks, a hash of
+the events and prices it will be run on, and how many tests those sessions have carried so far) and
+a line with the result once it has run. `event_study.register` is given the same events and candles
+as the run. Before it writes anything it tries the rule from end to end on made-up prices, so a slip
+that would stop the run, or a test that could only answer "cannot say", is found before it counts
+as a test. `event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or
+the settings is a new rule - a rule that already has its result, and events or prices other than
+the registered ones. A first test may have a 5% chance
 of luck, and the k-th on the same sessions 5% divided by k, because the more rules are tried the
 luckier the best one looks. That is each test's own bar, not one 5% for all of them together: one
 of ten worthless rules still gets past this mark 14% of the time. A bar too low for any result to
@@ -1783,8 +1787,8 @@ from autotradebot.research.ledger import Ledger
 test = es.EventTest(question="Do stocks keep going for five sessions after ...?",
                     sources=("path/to/the_rule.py",), first_session=first, last_session=last,
                     stocks=tuple(symbols), decides=es.Decides("news", "control", horizon=5))
-es.register(test, Ledger())                      # write the rule down; nothing is computed
-line, outcomes = es.run(test, Ledger(), events, candles, spy)     # once
+es.register(test, Ledger(), events, candles, spy)               # write the rule down; no result is worked out
+line, outcomes = es.run(test, Ledger(), events, candles, spy)   # once
 ```
 
 ## Reports — every session, the market and the bot

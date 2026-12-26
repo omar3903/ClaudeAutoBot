@@ -439,12 +439,15 @@ def test_a_rule_that_is_not_in_the_ledger_is_refused_and_one_that_is_runs_once(t
     with pytest.raises(es.NotRegistered):
         es.run(test, ledger, events, candles, market)
     assert ledger.lines() == []                                          # and nothing was computed or written
-    written = es.register(test, ledger, files={"candles": "abc123"}, note="made-up data")
+
+    def alone(table):
+        return {"longs alone": es.describe(table[(table.side == 1) & (table.tag == "news")], "edge_5", FAST)}
+
+    written = es.register(test, ledger, events, candles, market, alone, files={"candles": "abc123"}, note="made-up")
     assert written["rule"] == test.rule() and set(written["code"]) == {"made_up_rule.py", "event_study.py"}
     assert written["settings"]["decides"]["horizon"] == 5 and written["first_session"] == LONG[0].isoformat()
     assert written["stocks"]["count"] == 30 and written["files"] == {"candles": "abc123"}
-    line, table = es.run(test, ledger, events, candles, market,
-                         side_lines=lambda t: {"longs alone": es.describe(t[(t.side == 1) & (t.tag == "news")], "edge_5", FAST)})
+    line, table = es.run(test, ledger, events, candles, market, alone)
     result = line["result"]
     assert line["kind"] == "result" and line["tests_on_these_sessions"] == 1
     assert result["verdict"] == es.PASS and result["gap"]["gap"] > 0.01 and result["gap"]["range"][0] > 0
@@ -461,7 +464,7 @@ def test_a_rule_that_is_not_in_the_ledger_is_refused_and_one_that_is_runs_once(t
 def test_a_rule_changed_after_it_was_written_down_is_a_rule_the_ledger_has_not_seen(tmp_path):
     events, candles, market = _made_up_market()
     ledger, test = lg.Ledger(tmp_path / "ledger.jsonl"), _test(tmp_path)
-    es.register(test, ledger)
+    es.register(test, ledger, events, candles, market)
     cheaper = dataclasses.replace(FAST, half_spread_bps=1.0)
     for changed in (_test(tmp_path, settings=cheaper),                                   # kinder costs
                     _test(tmp_path, decides=es.Decides("news", "control", horizon=3, min_events=100, min_weeks=20)),   # another exit
@@ -474,15 +477,108 @@ def test_a_rule_changed_after_it_was_written_down_is_a_rule_the_ledger_has_not_s
         es.run(test, ledger, events, candles, market)
     _rule_file(tmp_path)                                                                  # put back: it runs
     assert es.run(test, ledger, events, candles, market)[0]["kind"] == "result"
-    second = es.register(_test(tmp_path, settings=cheaper), ledger)
+    second = es.register(_test(tmp_path, settings=cheaper), ledger, events, candles, market)
     assert second["tests_on_these_sessions"] == 2                                         # the retry is counted
+
+
+def test_a_run_on_other_events_or_other_prices_than_the_ones_registered_is_refused(tmp_path):
+    events, candles, market = _made_up_market()
+    ledger, test = lg.Ledger(tmp_path / "ledger.jsonl"), _test(tmp_path)
+    written = es.register(test, ledger, events, candles, market)
+    assert set(written["inputs"]) == {"events", "candles", "SPY"}
+
+    def with_one(frames, symbol, **changes):
+        changed = frames[symbol].copy()
+        for column, value in changes.items():
+            changed.iloc[40, changed.columns.get_loc(column)] = value
+        return {**frames, symbol: changed}
+
+    swapped, later = events.copy(), events.copy()
+    swapped.loc[7, "tag"] = "control" if events.loc[7, "tag"] == "news" else "news"
+    later.loc[7, "known_at"] += pd.Timedelta(minutes=1)
+    other_spy = with_one({"SPY": market}, "SPY", open=399.0)["SPY"]
+    other_close = with_one(candles, "S07", close=41.0)
+    for what, inputs in {"events": (swapped, candles, market), "candles": (events, other_close, market),
+                         "SPY": (events, candles, other_spy)}.items():
+        with pytest.raises(lg.LedgerError, match=what):
+            es.run(test, ledger, *inputs)
+    for inputs in ((later, candles, market), (events.iloc[:-1], candles, market),
+                   (events, {s: f for s, f in candles.items() if s != "S07"}, market)):
+        with pytest.raises(lg.LedgerError):
+            es.run(test, ledger, *inputs)
+    assert [x["kind"] for x in ledger.lines()] == ["rule"]                                # refusals write nothing
+    same = events.assign(known_at=events["known_at"].dt.tz_convert("UTC"))                # the same moments
+    line, _ = es.run(test, ledger, same, with_one(candles, "S07", volume=5.0), market)    # a volume is never read
+    assert line["result"]["inputs"] == written["inputs"]
+
+
+def test_a_rule_that_can_never_run_is_refused_before_it_is_counted(tmp_path):
+    events, candles, market = _made_up_market()
+    ledger = lg.Ledger(tmp_path / "ledger.jsonl")
+    events["size"] = "big"
+    blank = events.copy()
+    blank.loc[3, "size"] = None
+    decides = es.Decides("news", "control", min_events=100, min_weeks=20)
+    sized = dataclasses.replace(decides, strata=("size",))
+    misspelt = lambda t: {"earnings alone": t[t["itmes"] == "2.02"]["edge_5"].mean()}      # noqa: E731
+    unwritable = lambda t: {("a", "pair"): 1}                                              # noqa: E731
+    for changes, table, side_lines in (
+            (dict(decides=dataclasses.replace(decides, horizon=10)), events, None),        # an exit it doesn't make
+            (dict(first_session=pd.Timestamp(LONG[0])), events, None),                     # a time, not a date
+            (dict(first_session=LONG[-1], last_session=LONG[0]), events, None),
+            (dict(stocks=()), events, None),
+            (dict(settings=dataclasses.replace(FAST, horizons=(1, 5, 20))), events, None),  # longer than a run of weeks
+            (dict(decides=sized), blank, None),                                            # an event of no size
+            (dict(decides=dataclasses.replace(decides, strata=("sector",))), events, None),
+            (dict(decides=dataclasses.replace(decides, tag="nwes")), events, None),        # a group that has no events
+            (dict(decides=dataclasses.replace(decides, min_events=9999)), events, None),   # it can only "cannot say"
+            (dict(first_session=LONG[40]), events, None),                                  # events entered before it
+            ({}, events, misspelt), ({}, events, unwritable)):
+        with pytest.raises(lg.LedgerError):
+            es.register(_test(tmp_path, **changes), ledger, table, candles, market, side_lines)
+    assert ledger.lines() == []
+    written = es.register(_test(tmp_path, decides=sized), ledger, events, candles, market)
+    assert written["tests_on_these_sessions"] == 1                       # none of the slips cost it anything
+
+
+def test_registering_tries_the_rule_on_made_up_prices_and_never_on_the_real_ones(tmp_path, monkeypatch):
+    events, candles, market = _made_up_market()
+    really, tried = es.outcomes, []
+
+    def watched(some_events, some_candles, some_market, settings):
+        tried.append((some_candles, some_market))
+        return really(some_events, some_candles, some_market, settings)
+
+    monkeypatch.setattr(es, "outcomes", watched)
+    es.register(_test(tmp_path), lg.Ledger(tmp_path / "ledger.jsonl"), events, candles, market)
+    (made_up, made_up_market), = tried
+    assert set(made_up) == set(candles) and len(made_up_market) == len(market)
+    pairs = [(made_up[s], candles[s]) for s in candles] + [(made_up_market, market)]
+    for mine, real in pairs:
+        assert list(mine.index) == list(real.index)
+        assert abs(np.corrcoef(mine["close"].pct_change()[1:], real["close"].pct_change()[1:])[0, 1]) < 0.4
+
+
+def test_a_side_line_that_fails_leaves_the_result_and_its_verdict_written(tmp_path):
+    events, candles, market = _made_up_market()
+    ledger, test = lg.Ledger(tmp_path / "ledger.jsonl"), _test(tmp_path)
+    es.register(test, ledger, events, candles, market)
+
+    def broken(table):
+        raise KeyError("items")
+
+    line, table = es.run(test, ledger, events, candles, market, side_lines=broken)
+    assert line["result"]["verdict"] == es.PASS and len(table) == line["result"]["events_traded"]
+    assert line["result"]["reported, deciding nothing"] == {"could not be worked out": "KeyError: 'items'"}
+    assert [x["kind"] for x in ledger.lines()] == ["rule", "result"]
 
 
 def test_no_price_after_the_last_session_is_read_and_no_stock_outside_the_test(tmp_path):
     events, candles, market = _made_up_market()
     cut = LONG[80]
-    ledger, test = lg.Ledger(tmp_path / "ledger.jsonl"), _test(tmp_path, last_session=cut)
-    es.register(test, ledger)
+    short = es.Decides("news", "control", min_events=100, min_weeks=15)
+    ledger, test = lg.Ledger(tmp_path / "ledger.jsonl"), _test(tmp_path, last_session=cut, decides=short)
+    es.register(test, ledger, events, candles, market)
     spoiled = {s: f.copy() for s, f in candles.items()}
     for frame in spoiled.values():
         frame.loc[frame.index > pd.Timestamp(cut, tz=NY), ["open", "close"]] = 1e9        # the future, made absurd
@@ -493,17 +589,12 @@ def test_no_price_after_the_last_session_is_read_and_no_stock_outside_the_test(t
     assert line["result"]["moved_exits"] == {}
 
     other = lg.Ledger(tmp_path / "other.jsonl")
-    es.register(test, other)
     stranger = pd.concat([events, _events(("ZZZ", _at(LONG[5], "16:00"), 1, "news"))])
-    with pytest.raises(lg.LedgerError):
-        es.run(test, other, stranger, candles, market)
-    late = _test(tmp_path, first_session=LONG[40], last_session=cut)
-    es.register(late, other)
-    with pytest.raises(lg.LedgerError):
-        es.run(late, other, events, candles, market)                     # events entered before its first session
-    with pytest.raises(lg.LedgerError):
-        es.run(test, other, events[events["tag"] == "control"], candles, market)          # a group with no events
-    assert [x["kind"] for x in other.lines()] == ["rule", "rule"]        # refusals write nothing
+    for refuse in (lambda: es.register(test, other, stranger, candles, market),
+                   lambda: es.run(test, ledger, stranger, candles, market)):
+        with pytest.raises(lg.LedgerError):
+            refuse()
+    assert other.lines() == [] and len(ledger.lines()) == 2              # refusals write nothing
 
 
 def test_daily_candles_are_read_from_disk_by_symbol(tmp_path):
