@@ -2948,7 +2948,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return out
 
     def close_all_positions(self, reason: str = "manual-all") -> Dict[str, Any]:
-        held = self._positions_here()
+        trades = self._trades_or_none()
+        if trades is None:
+            return {"ok": False, "reason": "Couldn't read the open positions, so no exit was sent - try again.",
+                    "results": []}
+        held = self._held_here(trades)
         if not held:
             return {"ok": True, "note": "No open positions to exit.", "results": []}
         results = self._close_all(held, reason=reason)

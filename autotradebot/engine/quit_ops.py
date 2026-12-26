@@ -22,14 +22,31 @@ class QuitOps:
     # ------------------------------------------------------------------ #
     #  Quitting                                                          #
     # ------------------------------------------------------------------ #
+    def _trades_or_none(self) -> Optional[List[Dict[str, Any]]]:
+        """The open trade records, or None when they can't be read (the database busy, say): a quit never takes that for
+        nothing open, as what is only shown does (_open_trades) - it would shut down with positions still open."""
+        try:
+            return self.repo.open_trades()
+        except Exception as e:  # noqa: BLE001
+            log.warning("the open positions couldn't be read: %s", (str(e).splitlines() or [type(e).__name__])[0])
+            return None
+
+    def _held_here(self, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The ones of ``trades`` held on the venue orders go to now."""
+        return [t for t in trades if (t.get("broker") or "paper") == self._venue]
+
     def quit_preview(self) -> Dict[str, Any]:
-        keepable = self._keepable_ids()
+        """What quitting now would do, for the dialog and for Ctrl+C. ``unread``: the open positions couldn't be read,
+        so the lists here say nothing."""
+        trades = self._trades_or_none()
+        keepable = self._keepable_ids(self._held_here(trades or []))
         brief = [{"id": t["id"], "symbol": t["symbol"], "side": t["side"], "quantity": t["quantity"],
                   "entry_price": t["entry_price"], "venue": t.get("broker") or "paper",
                   "timeframe": t.get("timeframe"), "keepable": t["id"] in keepable}
-                 for t in self._open_trades()]
+                 for t in trades or []]
         here = [b for b in brief if b["venue"] == self._venue]
         return {
+            "unread": trades is None,
             "keepable": [b for b in here if b["keepable"]],
             "mode": self.mode, "paper": self.mode == "paper",
             "venue": self._venue, "venue_label": venue_label(self._venue),
@@ -44,15 +61,15 @@ class QuitOps:
         """Ask the dashboard to show the quit choices (Ctrl+C with live positions open)."""
         self._publish("quit.requested", **self.quit_preview())
 
-    def _keepable_ids(self) -> set:
-        """Positions that may stay open while the app is off: swing trades (a day trade must be flat
+    def _keepable_ids(self, held: List[Dict[str, Any]]) -> set:
+        """Which of the positions ``held`` may stay open while the app is off: swing trades (a day trade must be flat
         by the close), not pair legs (they have no stop of their own), each with its stop order
         resting at the broker right now - that order is what protects it until the app is back. Right
         after a start the app hasn't taken over the stops an earlier run left yet; those count too."""
         executor = self.executor
         if executor is None or not executor.native_stops_on():
             return set()
-        swing = [t for t in self._positions_here() if t.get("timeframe") == "SWING" and not t.get("pair_id")]
+        swing = [t for t in held if t.get("timeframe") == "SWING" and not t.get("pair_id")]
         return executor.stops_protecting(swing)
 
     def begin_quit(self, close_all: bool = True, operator: str = "operator", keep: bool = False) -> Dict[str, Any]:
@@ -65,8 +82,12 @@ class QuitOps:
         with self._switch_lock:
             if self.quit_state:
                 return {"ok": True, "note": "Already closing out before quitting.", "quit": self._quit_status()}
-            kept = self._keepable_ids() if keep else set()
-            held = [t for t in self._positions_here() if t["id"] not in kept]
+            trades = self._trades_or_none()
+            if trades is None:
+                return {"ok": False, "reason": "Couldn't read the open positions - try again."}
+            here = self._held_here(trades)
+            kept = self._keepable_ids(here) if keep else set()
+            held = [t for t in here if t["id"] not in kept]
             shut = self._exits_cant_fill()
             if shut and held:
                 if not keep:
@@ -74,7 +95,7 @@ class QuitOps:
                             "reason": shut + " Choose 'Keep them open & quit', or quit when the market is open."}
                 # nothing can be closed now: keep every position - the ones without a stop at the broker too,
                 # since trying to close them would only lock the app until the next session
-                kept, held = {t["id"] for t in self._positions_here()}, []
+                kept, held = {t["id"] for t in here}, []
             if self.mode == "live" and held and not close_all:
                 return {"ok": False, "reason": "Quit cancelled - your live positions stay open and managed."}
             # the sync loop checks the quit's progress as soon as it is set: with no retry time set yet it would send a
@@ -99,7 +120,7 @@ class QuitOps:
         entries = self._entries_note(self._entries_left())
         if not held and self.quit_state:
             note = ((f"Keeping {len(kept)} swing position(s) open with their stops at the broker. " if kept else "")
-                    + (entries or "Closing what an entry order has just bought.") + " The app shuts down after that.")
+                    + (entries or "Checking that nothing is left open.") + " The app shuts down after that.")
         elif not held:
             note = (f"Keeping {len(kept)} swing position(s) open with their stops at the broker - shutting down."
                     if kept else "No open positions - shutting down.")
@@ -122,15 +143,17 @@ class QuitOps:
         with self._switch_lock:
             if not self.quit_state:
                 return {"ok": False, "reason": "The app isn't quitting."}
-            left = len(self._to_close())
+            open_still = self._to_close()
+            left = None if open_still is None else len(open_still)
             self.quit_state = None
             self._save_runtime()
             called_off = self.executor.cancel_exits() if self.executor is not None else 0
-        log.warning("quit cancelled by %s with %d position(s) still open; %d exit order(s) called off", operator, left,
-                    called_off)
+        log.warning("quit cancelled by %s with %s position(s) still open; %d exit order(s) called off", operator,
+                    "?" if left is None else left, called_off)
         self._publish("quit.cancelled", left=left)
         self._publish("account.snapshot", state=self.snapshot())
-        return {"ok": True, "note": (f"Quit cancelled - {left} position(s) stay open and managed"
+        still = "every position still open stays" if left is None else f"{left} position(s) stay"
+        return {"ok": True, "note": (f"Quit cancelled - {still} open and managed"
                                      + (f"; {called_off} exit order(s) the quit had sent were called off, and their "
                                         "stops go back on at the broker." if called_off else "."))}
 
@@ -139,16 +162,19 @@ class QuitOps:
             return None
         entries, left = self._entries_left(), self._to_close()
         unbooked = [w for w in entries if w["unbooked"]]
-        waiting = [self._exits_cant_fill() if left else None, self._entries_note(entries)]
+        waiting = ["The open positions can't be read right now - trying again in a few seconds." if left is None else
+                   self._exits_cant_fill() if left else None, self._entries_note(entries)]
+        left = left or []
         return {**self.quit_state, "left": len(left) + len(unbooked),
                 "symbols": sorted({t["symbol"] for t in left} | {w["symbol"] for w in unbooked}),
                 "entries": sorted({w["symbol"] for w in entries if not w["unbooked"]}),
                 "waiting": " ".join(w for w in waiting if w) or None}
 
-    def _to_close(self) -> List[Dict[str, Any]]:
-        """The positions a quit in progress still has to get out of - not the ones it keeps."""
-        keeping = set((self.quit_state or {}).get("keeping") or ())
-        return [t for t in self._positions_here() if t["id"] not in keeping]
+    def _to_close(self) -> Optional[List[Dict[str, Any]]]:
+        """The positions a quit in progress still has to get out of - not the ones it keeps. None when they can't be
+        read (_trades_or_none)."""
+        keeping, trades = set((self.quit_state or {}).get("keeping") or ()), self._trades_or_none()
+        return None if trades is None else [t for t in self._held_here(trades) if t["id"] not in keeping]
 
     def _entries_left(self) -> List[Dict[str, Any]]:
         """The entries a quit in progress still has to hear the end of: the ones it called off, which may have filled
@@ -214,8 +240,10 @@ class QuitOps:
                         self._quit_rounds += 1
                     self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
                     left = self._to_close()
+            if left is None:
+                return                                  # not known is not "none left": looked at again on the next pass
             if any(not w["unbooked"] and not w["calling_off"] for w in entries):
-                # taken over after a restart in the middle of the quit, or sent as it began: called off like the rest
+                # taken over after a restart or a reconnect in the middle of the quit: called off like the rest
                 self.executor.cancel_pending_entries()
                 self._quit_entries_until = time.monotonic() + self.QUIT_ENTRY_WAIT_S
             if left or any(w["unbooked"] for w in entries):

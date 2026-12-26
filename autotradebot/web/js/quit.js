@@ -15,8 +15,8 @@ export function renderLock() {
   const doing = [q.left ? `closing ${plural(q.left, "open position")}${symbols ? ` (${symbols})` : ""}` : "",
     entries.length ? `cancelling ${entries.length === 1 ? "an entry order" : `${entries.length} entry orders`} (${entries.map(escapeHtml).join(", ")})` : ""]
     .filter(Boolean).join(" and ");
-  b.innerHTML = doing
-    ? `<span>⏻ Quitting — ${doing}. Nothing else can change until
+  b.innerHTML = doing || q.waiting
+    ? `<span>⏻ Quitting — ${doing || "checking what is still open"}. Nothing else can change until
        ${!q.left ? "that's done" : q.left === 1 ? "it's out" : "they're all out"}; then the app ${q.reset_sim ? "resets the simulator and " : ""}shuts down.
        You can still exit positions yourself.${q.waiting ? ` <b>${escapeHtml(q.waiting)}</b>` : ""}</span>
        <button class="mini" id="quit-cancel" title="Stop quitting: the positions still open stay open and managed, and the app unlocks">Stop quitting</button>`
@@ -28,6 +28,7 @@ export function renderLock() {
 
 export function openQuitDialog(pv) {
   if (pv.quitting) { refreshState(); toast("Already closing positions before quitting", "warn"); return; }
+  if (pv.unread) { toast("Couldn't read the open positions - try again", "bad"); return; }
   const n = pv.left || 0;
   const parked = (pv.parked || []).length
     ? `<p class="muted">Not touched — held on another platform: ${pv.parked.map(t =>

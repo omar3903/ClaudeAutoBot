@@ -733,7 +733,9 @@ the stops protecting open positions stay (close the position and its stop goes w
 While it closes out, a red banner shows what's left and the app is **locked**:
 routing, filters, strategies, scan settings, Autopilot, scanning and new entries
 are refused (the API says why) — only exits go through. Closes that haven't
-filled are re-sent every 30 s. If the app is stopped mid-quit, the quit resumes
+filled are re-sent every 30 s. Open positions that can't be read (the database is
+busy, say) are never taken for none: a quit is refused, or looks again a few
+seconds later. If the app is stopped mid-quit, the quit resumes
 on the next start - the entries it had cancelled are looked up at IBKR first, too.
 Ctrl+C in live mode asks in the dashboard; press it again within 10 s to
 force-quit (positions, and entry orders still working, are then left **unmanaged**).

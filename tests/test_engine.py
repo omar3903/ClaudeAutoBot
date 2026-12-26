@@ -1206,6 +1206,54 @@ def _play_sent(engine):
     return play
 
 
+def _unreadable_trades(engine, monkeypatch):
+    """The database refuses to read the open trades while the returned dict's "busy" is on."""
+    real, state = engine.repo.open_trades, {"busy": True}
+
+    def open_trades(*args, **kwargs):
+        if state["busy"]:
+            raise RuntimeError("database is locked")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine.repo, "open_trades", open_trades)
+    return state
+
+
+def test_open_positions_that_cant_be_read_are_never_taken_for_none_by_a_quit_or_exit_all(engine, monkeypatch):
+    _open(engine, "AAPL")
+    closed, asked = _closes_fill(engine), threading.Event()
+    engine.on_shutdown = asked.set
+    database = _unreadable_trades(engine, monkeypatch)
+    for refused in (engine.begin_quit(), engine.begin_quit(keep=True), engine.close_all_positions()):
+        assert not refused["ok"] and "Couldn't read the open positions" in refused["reason"]
+    assert engine.quit_state is None and closed == [] and not asked.is_set()
+    assert engine.quit_preview()["unread"]                                  # and the dialog, and Ctrl+C, are told
+
+    database["busy"] = False
+    assert not engine.quit_preview()["unread"] and engine.begin_quit()["ok"]
+    assert closed == ["AAPL"] and asked.wait(3)
+
+
+def test_a_quit_in_progress_looks_again_when_the_open_positions_cant_be_read(engine, monkeypatch):
+    engine._venue = "ibkr-paper"
+    tid = _open(engine, "AAPL", venue="ibkr-paper")
+    engine.executor._exchange_closed = lambda: None
+    engine.executor.close_trade = lambda tid, reason="manual": {"ok": True, "status": "WORKING", "order_id": "o1"}
+    heard = []
+    monkeypatch.setattr(engine, "_publish", lambda topic, **p: heard.append((topic, p)))
+    assert engine.begin_quit()["ok"] and engine.quit_state
+    database = _unreadable_trades(engine, monkeypatch)
+    engine._check_quit_progress()                                           # the exit still works at the broker
+    assert engine.quit_state is not None and "quit.done" not in [topic for topic, _ in heard]
+    assert "can't be read right now" in engine._quit_status()["waiting"]
+    database["busy"] = False
+    engine._check_quit_progress()
+    assert engine.quit_state is not None and engine._quit_status()["left"] == 1
+    engine.repo.close_trade(tid, exit_price=101.0, exit_reason="quit")
+    engine._check_quit_progress()
+    assert [p["note"] for topic, p in heard if topic == "quit.done"] == ["All positions are closed."]
+
+
 def test_a_quit_resumed_by_the_next_start_calls_off_the_entry_it_finds_working(engine):
     play = _play_sent(engine)
     working = OrderResult(order_id="1", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.LONG, tag=play.id)
@@ -1233,7 +1281,9 @@ def test_a_quit_resumed_by_the_next_start_waits_for_what_its_entry_bought_while_
     assert t["quantity"] == 4 and [o.client_tag for o in broker.orders] == [f"exit:{t['id']}"]
 
 
-def test_ctrl_c_in_live_with_an_entry_working_asks_in_the_dashboard_instead_of_walking_away(monkeypatch, capsys):
+def _server_in_live(monkeypatch, **preview):
+    """run.py's server in Live with nothing open, whose quit preview says ``preview`` beside that. Returns it, its
+    engine, and what it did: "asked" in the dashboard, or "gone" for good."""
     import importlib.util
 
     import uvicorn
@@ -1242,19 +1292,33 @@ def test_ctrl_c_in_live_with_an_entry_working_asks_in_the_dashboard_instead_of_w
     spec = importlib.util.spec_from_file_location("atb_run_quit", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    asked, gone = [], []
-    monkeypatch.setattr(uvicorn.Server, "handle_exit", lambda self, sig, frame: gone.append(sig))
-    preview = {"paper": False, "positions": [], "left": 0, "entries": ["AAA"], "keepable": []}
-    engine = SimpleNamespace(quit_state=None, quit_preview=lambda: preview, request_quit_dialog=lambda: asked.append(1))
+    did = []
+    monkeypatch.setattr(uvicorn.Server, "handle_exit", lambda self, sig, frame: did.append("gone"))
+    shown = {"paper": False, "positions": [], "left": 0, "entries": [], "keepable": [], "unread": False, **preview}
+    engine = SimpleNamespace(quit_state=None, quit_preview=lambda: shown,
+                             request_quit_dialog=lambda: did.append("asked"))
     server = module.GuardedServer(uvicorn.Config(None), SimpleNamespace(state=SimpleNamespace(engine=engine)))
-    server.handle_exit(2, None)
-    assert asked == [1] and gone == [] and "AAA" in capsys.readouterr().out
+    return server, engine, did
 
+
+def test_ctrl_c_in_live_with_an_entry_working_asks_in_the_dashboard_instead_of_walking_away(monkeypatch, capsys):
+    server, engine, did = _server_in_live(monkeypatch, entries=["AAA"])
+    server.handle_exit(2, None)
+    assert did == ["asked"] and "AAA" in capsys.readouterr().out
     engine.quit_state, server._last_signal = {"by": "operator"}, 0.0        # the quit waits for the broker's word
     server.handle_exit(2, None)
-    assert gone == [] and "no entry order is left working (AAA)" in capsys.readouterr().out
+    assert did == ["asked"] and "no entry order is left working (AAA)" in capsys.readouterr().out
     server.handle_exit(2, None)                                             # pressed again at once: a force quit
-    assert gone == [2]
+    assert did == ["asked", "gone"]
+
+
+def test_ctrl_c_in_live_doesnt_walk_away_when_the_open_positions_cant_be_read(monkeypatch, capsys):
+    server, _, did = _server_in_live(monkeypatch, unread=True)
+    server.handle_exit(2, None)
+    assert did == [] and "couldn't be read" in capsys.readouterr().out
+    server, _, did = _server_in_live(monkeypatch)                           # nothing open, for certain
+    server.handle_exit(2, None)
+    assert did == ["gone"]
 
 
 def test_live_quit_can_be_cancelled_and_leaves_positions_alone(engine):

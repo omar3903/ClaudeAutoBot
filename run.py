@@ -78,6 +78,11 @@ class GuardedServer(uvicorn.Server):
         except Exception:  # noqa: BLE001
             return super().handle_exit(sig, frame)
 
+        if preview.get("unread"):
+            print("\n  The open positions couldn't be read just now, so the app isn't quitting. Wait 10 s and press "
+                  "Ctrl+C to try again (sooner, it force-quits: any open positions stay open and unmanaged).\n",
+                  flush=True)
+            return None
         entries = ", ".join(preview.get("entries") or [])
         if engine.quit_state:
             doing = [f"closing {preview['left']} position(s)"] if preview["left"] or not entries else []
