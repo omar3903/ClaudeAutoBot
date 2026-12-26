@@ -12,6 +12,7 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from ..core.models import Account, Play
+from ..secrets_store import mask
 from ..util import clock
 from .db import session_scope
 from .models_orm import (AccountSnapshot, DailyReviewLog, Fill, OrderAudit, PairTradeLog, PlayLog, ScanRun,
@@ -117,6 +118,7 @@ def trade_to_dict(t: Trade) -> Dict[str, Any]:
         "id": t.id, "play_id": t.play_id, "symbol": t.symbol,
         "sector": getattr(t, "sector", "") or "", "side": t.side,
         "strategy": t.strategy, "kind": t.kind, "timeframe": t.timeframe, "broker": t.broker,
+        "account": mask(getattr(t, "account", None)),        # its last characters only: the whole id is private
         "status": t.status, "quantity": _f(t.quantity),
         "initial_quantity": _f(getattr(t, "initial_quantity", None)),
         "banked_pl": _f(getattr(t, "banked_pl", 0.0)) or 0.0,
@@ -175,6 +177,11 @@ def play_to_dict(p: PlayLog) -> Dict[str, Any]:
 
 
 class Repository:
+    def __init__(self) -> None:
+        #: the account orders go to on each venue (the engine sets it as it connects one): stamped on the trades opened
+        #: there, and what open_trades holds a record's own account against. Whole ids - they never leave here
+        self.accounts: Dict[str, str] = {}
+
     # -------------------------------------------------------------- #
     #  Scans + plays                                                #
     # -------------------------------------------------------------- #
@@ -284,7 +291,8 @@ class Repository:
                 id=tid, play_id=play.id, symbol=play.symbol,
                 sector=getattr(play, "sector", "") or "", side=play.side.value,
                 strategy=play.strategy, kind=play.kind.value, timeframe=play.timeframe.value,
-                broker=broker, status="OPEN", quantity=fill_qty, initial_quantity=fill_qty,
+                broker=broker, account=self.accounts.get(broker) or None,
+                status="OPEN", quantity=fill_qty, initial_quantity=fill_qty,
                 entry_price=fill_price,
                 entry_time=now, order_type=order_type, order_session=order_session,
                 submitted_at=_naive(submitted_at),
@@ -490,10 +498,28 @@ class Repository:
         return _as_utc(first).astimezone(clock.NY).date() if first else None
 
     def open_trades(self) -> List[Dict[str, Any]]:
+        """Every open trade, newest first, each with ``other_account``: whether it was opened in another account than
+        the one connected on its venue now (_elsewhere), where nothing may be sold, booked or deleted for it."""
         with session_scope() as s:
             rows = s.execute(select(Trade).where(Trade.status == "OPEN")
                              .order_by(Trade.entry_time.desc())).scalars().all()
-            return [trade_to_dict(r) for r in rows]
+            return [{**trade_to_dict(r), "other_account": self._elsewhere(r)} for r in rows]
+
+    def _elsewhere(self, t: Trade) -> bool:
+        """The record's account and the one connected on its venue are both known, and differ."""
+        here = self.accounts.get(t.broker or SIMULATOR)
+        return bool(t.account and here and t.account != here)
+
+    def note_account(self, trade_ids: List[str], venue: str) -> int:
+        """Put the account connected on ``venue`` on the open records among ``trade_ids`` that have none yet: ones from
+        before it was kept, whose shares have just been seen in it. Returns how many."""
+        here = self.accounts.get(venue)
+        if not here or not trade_ids:
+            return 0
+        with session_scope() as s:
+            return int(s.execute(update(Trade).where(Trade.id.in_(trade_ids), Trade.status == "OPEN",
+                                                     Trade.account.is_(None)).values(account=here)
+                                 .execution_options(synchronize_session=False)).rowcount or 0)
 
     def recent_trades(self, limit: int = 100) -> List[Dict[str, Any]]:
         """The latest trades, newest first, each with its exit fills averaged (exit_avg_price, exit_parts), so
@@ -504,9 +530,12 @@ class Repository:
             return [{**trade_to_dict(r), **exits.get(r.id, NO_EXITS)} for r in rows]
 
     def get_trade(self, trade_id: str) -> Optional[Dict[str, Any]]:
+        """One trade - with ``other_account``, as open_trades gives it, while it is open."""
         with session_scope() as s:
             t = s.get(Trade, trade_id)
-            return trade_to_dict(t) if t else None
+            if t is None:
+                return None
+            return {**trade_to_dict(t), **({"other_account": self._elsewhere(t)} if t.status == "OPEN" else {})}
 
     def get_open_trade_for_symbol(self, symbol: str) -> Optional[Dict[str, Any]]:
         with session_scope() as s:

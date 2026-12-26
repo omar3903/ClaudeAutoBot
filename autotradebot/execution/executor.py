@@ -808,6 +808,10 @@ class Executor(ProtectiveStops):
             # never send an exit to an account that doesn't hold the position
             return {"ok": False, "reason": f"This position is on {venue_label(held_on)} - "
                                            f"switch back to that platform to close it."}
+        if t.get("other_account"):
+            return {"ok": False, "reason": f"This {t['symbol']} position was opened in your IBKR account "
+                                           f"{t.get('account')}, which isn't the one connected now - log IB Gateway "
+                                           f"back in to that account to close it."}
         if exit_tag(trade_id) in self._unknown:
             # the last exit got no answer in time: it may be working, or have filled - nothing more goes out until the
             # order syncs have looked for it at the broker (_look_for_unknown)

@@ -306,6 +306,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._price_wake = threading.Event()
         self.md.streams.add_listener(lambda symbols: self._price_wake.set())
         self._reconciled_at = float("-inf")         # the loop's last position check (see _reconcile_if_due)
+        self._away_logged: FrozenSet[str] = frozenset()   # the records of another account logged (_log_other_account)
         self._armed = False
 
         # hands-off entry (exits are always automatic)
@@ -463,6 +464,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self.executor.on_entries_adopted = self.autopilot.recognise_entries
         else:
             self.executor.rebind(broker, venue=venue)
+        connected_to = str(getattr(broker, "account_id", "") or "")
+        if connected_to:
+            self.repo.accounts[venue] = connected_to       # the trades opened from here on are this account's
         # before any exit can be sent twice. A broker that can't list its orders now has them taken over by
         # a later order sync; either way Autopilot hears of the entries it sent (on_entries_adopted)
         self.executor.adopt_working_orders()
@@ -596,17 +600,40 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return []
 
     def _positions_here(self) -> List[Dict[str, Any]]:
-        """OPEN trades held on the venue orders currently go to."""
-        return [t for t in self._open_trades() if (t.get("broker") or "paper") == self._venue]
+        """OPEN trades held on the venue orders currently go to, in the account connected there."""
+        return [t for t in self._open_trades() if (t.get("broker") or "paper") == self._venue
+                and not t.get("other_account")]
+
+    def _other_account(self) -> List[Dict[str, Any]]:
+        """OPEN trades opened on this venue in another IBKR account than the one connected now: IB Gateway was logged
+        in to another account since, or another Account ID was saved. Their shares are in the first account, so until
+        it is connected again nothing is settled, sold or protected for them here."""
+        return [t for t in self._open_trades() if (t.get("broker") or "paper") == self._venue
+                and t.get("other_account")]
+
+    def _other_account_note(self) -> str:
+        """The dashboard's warning while there are such trades, or "" with none. Account ids show only their end."""
+        away = self._other_account()
+        if not away:
+            return ""
+        symbols, theirs = ", ".join(sorted({t["symbol"] for t in away})), sorted({t["account"] for t in away})
+        here = secrets_store.mask(self.repo.accounts.get(self._venue))
+        return (f"{len(away)} open position{'' if len(away) == 1 else 's'} ({symbols}) "
+                f"{'was' if len(away) == 1 else 'were'} opened in your IBKR account {' / '.join(theirs)}, but the app "
+                f"is connected to {here}. Nothing is sold, booked or removed for "
+                f"{'it' if len(away) == 1 else 'them'} meanwhile, and only the stop orders already at IBKR protect "
+                f"{'it' if len(away) == 1 else 'them'}. Log IB Gateway back in to that account, or set its Account ID "
+                "in Connections, and the app picks up where it left off.")
 
     def open_positions(self) -> List[Dict[str, Any]]:
         """The OPEN trade records for the Open positions tab, each with ``protection``: the stop and target
         orders the executor keeps resting at the broker for it (Executor.protective_stops / resting_targets -
         the ones it placed and follows, the same the exit manager leaves the target to), and whether this venue
         rests them at all (``native``: IBKR does; on the simulator the app watches the price itself). None for
-        a trade held on another venue: nothing is placed for it while it's parked. A swing trade the time stop
-        will close also has ``time_stop_at``, when it falls due (exit_manager.swing_time_stop_at): trading days,
-        which the dashboard can't count without the holiday calendar."""
+        a trade held on another venue, or in another account: nothing is placed for it while it's parked. A swing
+        trade the time stop will close also has ``time_stop_at``, when it falls due
+        (exit_manager.swing_time_stop_at): trading days, which the dashboard can't count without the holiday
+        calendar."""
         ex = self.executor
         native = bool(ex is not None and ex.native_stops_on())
         stops = {s["trade_id"]: s for s in ex.protective_stops()} if ex is not None else {}
@@ -615,7 +642,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         hold = int(rules.max_swing_hold_days or 0) if rules.enabled else 0
         trades = self.repo.open_trades()
         for t in trades:
-            here = (t.get("broker") or "paper") == self._venue
+            here = (t.get("broker") or "paper") == self._venue and not t.get("other_account")
             t["protection"] = ({"native": native, "stop": stops.get(t["id"]), "target": targets.get(t["id"])}
                                if here else None)
             due = (swing_time_stop_at(t.get("entry_time"), hold, float(rules.flatten_intraday_before_close_min or 0))
@@ -659,7 +686,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return None
         total = 0.0
         for t in opens:
-            if t.get("pair_id") or (t.get("broker") or "paper") != self._venue:
+            if t.get("pair_id") or (t.get("broker") or "paper") != self._venue or t.get("other_account"):
                 continue
             entry = float(t.get("entry_price") or 0.0)
             stop = float(t.get("initial_stop_price") or t.get("stop_price") or 0.0)
@@ -725,10 +752,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def _switch_blocked(self, target_venue: str) -> Optional[str]:
         """Refuse to move orders to another venue while positions are open on the
         current one - their automatic exits would go to the wrong account."""
-        if target_venue == self._venue:
-            return None
+        return None if target_venue == self._venue else self._held_here()
+
+    def _held_here(self, connected: bool = True) -> Optional[str]:
+        """Why orders can't be moved away from the account they go to now: the positions open in it. ``connected``
+        False: only the ones with no account on record count (see _save_blocked)."""
         try:
-            held = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self._venue]
+            held = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self._venue
+                    and not t.get("other_account") and (connected or not t.get("account"))]
         except Exception:  # noqa: BLE001
             return "Couldn't check your open positions, so the switch was cancelled."
         if not held:
@@ -819,9 +850,32 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "note": f"Connected - {'live' if self.mode == 'live' else 'paper'} orders go to "
                         f"{venue_label(self._venue)}."}
 
+    def _save_blocked(self, values: Mapping[str, Any]) -> Optional[str]:
+        """Refuse to save another account, host or port for the IBKR account orders go to while positions are open in
+        it, as a switch is refused (_switch_blocked): the reconnect after the save could land in another account,
+        which holds none of them. The other route's port, and everything while the simulator takes the orders, stay
+        free - and so does naming the account connected already. While IBKR isn't connected a position whose account
+        is on record doesn't stand in the way: the new port may be the only way back to its exits, and nothing is
+        settled for it should that lead to another account (_other_account)."""
+        account = {"ibkr-paper": "paper", "ibkr-live": "live"}.get(self._venue)
+        if account is None:
+            return None
+        now = self.settings.secrets
+        new = Secrets(**{k.lower(): v or Secrets.model_fields[k.lower()].default
+                         for k, v in secrets_store.validate(values).items()})
+        same_account = new.ibkr_account_id in (now.ibkr_account_id, self.repo.accounts.get(self._venue))
+        if (same_account and new.ibkr_host == now.ibkr_host
+                and new.ibkr_port_for(account) == now.ibkr_port_for(account)):
+            return None
+        return self._held_here(connected=bool(self._broker and self._broker.is_connected))
+
     def save_secrets(self, values: Mapping[str, Any]) -> Dict[str, Any]:
-        """Write the Gateway settings from the Connections panel to .env, then reconnect."""
+        """Write the Gateway settings from the Connections panel to .env, then reconnect. Refused while it would leave
+        open positions behind (_save_blocked)."""
         try:
+            blocked = self._save_blocked(values or {})
+            if blocked:
+                return {"ok": False, "reason": blocked}
             changed = secrets_store.write(values or {})
         except ValueError as e:
             return {"ok": False, "reason": str(e)}
@@ -1901,7 +1955,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """Delete OPEN trade records whose position no longer exists at the broker
         that holds it, report positions of a different size than their records
         add up to, and shares no record explains (see reconcile.py for when an
-        answer is trusted)."""
+        answer is trusted). Records opened in another account than the one
+        connected now are left as they are (_other_account)."""
         broker, venue, acc = self._broker, self._venue, self._account
         if broker is None or not broker.is_connected or acc is None or self.executor is None:
             return []
@@ -1909,8 +1964,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         # the adapter reconnects by itself (the Gateway's nightly restart): count from whichever came last
         since = max(self._broker_since, float(getattr(broker, "connected_since", 0.0) or 0.0))
         account_age_s, connection_age_s = now - self._account_at, now - since
-        mine = [t for t in self._open_trades() if (t.get("broker") or "paper") == venue]
+        at_venue = [t for t in self._open_trades() if (t.get("broker") or "paper") == venue]
         held = {p.symbol: float(p.quantity) for p in acc.positions if abs(p.quantity) > 1e-9}
+        self._note_accounts(at_venue, held, acc)
+        away = [t for t in at_venue if t.get("other_account")]
+        self._log_other_account(away)
+        # this account says nothing about a position opened in another one: that it isn't here is no sign it is gone. A
+        # record from before the account was kept is taken for this one's - unless others here are another account's:
+        # then its shares may be there with theirs, and it waits as they do
+        mine = [t for t in at_venue if not t.get("other_account") and (t.get("account") or not away)]
         gone = self.position_check.gone(
             venue, mine, held=set(held), busy=self.executor.pending_exit_trade_ids(),
             account_age_s=account_age_s, connection_age_s=connection_age_s, force=force)
@@ -1946,6 +2008,27 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if drift:
             self._publish("positions.drift", alerts=drift, urgent=any(d["urgent"] for d in drift))
         return closed + removed
+
+    def _note_accounts(self, trades: List[Mapping[str, Any]], held: Mapping[str, float], acc: Account) -> None:
+        """Put the connected account on the open records of this venue that have none yet - from before it was kept -
+        once it is seen to hold their shares, the same way round. Only from an account read of that very account: just
+        after a reconnect the last snapshot may still be the one before's."""
+        unknown = [t["id"] for t in trades if not t.get("account")
+                   and held.get(t["symbol"], 0.0) * (1.0 if t["side"] == "LONG" else -1.0) > 0]
+        if not unknown or acc.account_id != self.repo.accounts.get(self._venue):
+            return
+        try:
+            self.repo.note_account(unknown, self._venue)
+        except Exception:  # noqa: BLE001 - the database busy, say: noted on a later check
+            log.debug("the account of %d open record(s) couldn't be saved", len(unknown), exc_info=True)
+
+    def _log_other_account(self, away: List[Mapping[str, Any]]) -> None:
+        """Log the records of another account when there are new ones; the dashboard shows the note while there are any
+        (snapshot's ``other_account``)."""
+        ids = frozenset(t["id"] for t in away)
+        if ids - self._away_logged:
+            log.warning("another IBKR account is connected: %s", self._other_account_note())
+        self._away_logged = ids
 
     def _settle_gone(self, gone: List[Mapping[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Each record whose position is gone: closed at the price the broker's fills say its remaining
@@ -3273,6 +3356,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             "positions": views.positions(acc, self._marks()),
             "untracked": self.untracked_positions(),
             "mismatches": self.position_check.mismatches,
+            "other_account": self._other_account_note(),
             "day_trades_5d": self.repo.count_day_trades(5, venue=self._venue),
             "day_trade_limit": cfg.account.max_day_trades_under_threshold,
             "pnl": self._pnl(),

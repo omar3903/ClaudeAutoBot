@@ -224,7 +224,7 @@ export function tickOpen(symbols) {
 }
 
 function openRow(t, here) {
-  const venue = t.broker || "paper", parked = venue !== here;
+  const venue = t.broker || "paper", away = venue === here && t.other_account, parked = venue !== here || away;
   const pos = livePosition(t);
   const moved = t.initial_stop_price != null && Math.abs((t.stop_price ?? 0) - t.initial_stop_price) > 0.01;
   const stopCell = moved ? `<span title="moved from ${num(t.initial_stop_price)}">${num(t.stop_price)} ▲</span>` : num(t.stop_price);
@@ -246,7 +246,8 @@ function openRow(t, here) {
     ${t.expected_exit_at ? `<span class="muted small">exit by ${byTimeStop ? fmtDay(last.toISOString()) + " (time stop)" : when(t.expected_exit_at)}</span>` : ""}
     <span class="timebar"><i class="${barCls}" style="width:${Math.min(100, t.time_used_pct ?? 0)}%"></i></span>
     ${status === "overdue" ? '<span class="badge bad">⏰ overdue</span>' : status === "aging" ? '<span class="badge warn">aging</span>' : ""}</div>`;
-  const parkedTag = parked
+  const parkedTag = away
+    ? ` <span class="badge warn" title="Opened in another IBKR account than the one connected now. Its automatic exits pause until IB Gateway is logged in to that account again.">account ${escapeHtml(t.account || "")}</span>` : parked
     ? ` <span class="badge warn" title="Opened on another platform. Its automatic exits pause until you switch back to it.">on ${VENUE_SHORT[venue] || escapeHtml(venue)}</span>` : "";
   return `<tr class="clickable-row ${status === "overdue" ? "row-overdue" : ""}" data-record="${escapeHtml(t.id)}">
     <td class="sym">${escapeHtml(t.symbol)} ${sectorTag(t.sector)}${parkedTag}${t.pair_id
@@ -265,7 +266,8 @@ function openRow(t, here) {
     <td>${timeCell}</td>
     <td class="num muted">${usd(t.mfe)} / ${usd(t.mae == null ? null : -t.mae)}</td>
     <td class="no-row-click"><label class="switch lockable"><input type="checkbox" data-managed="${escapeHtml(t.id)}" ${t.managed_exit ? "checked" : ""} ${t.pair_id ? "disabled" : ""}><span></span></label></td>
-    <td class="no-row-click"><button class="danger mini" data-exit="${escapeHtml(t.id)}" ${parked
+    <td class="no-row-click"><button class="danger mini" data-exit="${escapeHtml(t.id)}" ${away
+      ? `disabled title="Log IB Gateway back in to account ${escapeHtml(t.account || "")} to exit this"` : parked
       ? `disabled title="Switch back to ${VENUE_SHORT[venue] || escapeHtml(venue)} to exit this"`
       : exitsSending.has(t.id) ? `disabled title="${EXIT_SENDING_TIP}"`
         : 'title="Exit this position at the market"'}>${exitsSending.has(t.id) ? "Sending…" : "Exit"}</button></td></tr>`;

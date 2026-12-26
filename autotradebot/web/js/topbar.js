@@ -35,7 +35,7 @@ function renderTop() {
   $("#pill-conn").title = `${c.detail || ""}\nClick to open Connections`;
   if (s.strategies_on != null) $("#btn-strategies").textContent = `Strategies · ${s.strategies_on}`;
   renderBanner(c);
-  renderMismatches(s.mismatches || []);
+  renderMismatches(s.mismatches || [], s.other_account || "");
 }
 
 /* LIVE and disarmed: every new entry - yours, Autopilot's, a pair's - is refused until the account is back over
@@ -64,14 +64,15 @@ function renderArmed(s) {
 
 let mismatchKey = "";
 
-function renderMismatches(list) {
-  // positions a different size than their records add up to - shown until they agree again, each with its Fix. Drawn
-  // again only when the list changes, so a snapshot arriving mid-click doesn't swap the button out from under it
-  const b = $("#records-banner"), key = JSON.stringify(list.map(m => [m.symbol, m.note]));
-  b.classList.toggle("hidden", !list.length);
+function renderMismatches(list, otherAccount) {
+  // positions a different size than their records add up to - shown until they agree again, each with its Fix - and
+  // first the ones opened in another IBKR account than the one connected (engine._other_account_note). Drawn again only
+  // when the list changes, so a snapshot arriving mid-click doesn't swap the button out from under it
+  const b = $("#records-banner"), key = JSON.stringify([otherAccount, ...list.map(m => [m.symbol, m.note])]);
+  b.classList.toggle("hidden", !list.length && !otherAccount);
   if (key === mismatchKey) return;
   mismatchKey = key;
-  b.innerHTML = list.map(m => `<span>⚠ ${escapeHtml(m.note)}</span>
+  b.innerHTML = (otherAccount ? `<span>⚠ ${escapeHtml(otherAccount)}</span>` : "") + list.map(m => `<span>⚠ ${escapeHtml(m.note)}</span>
     <button class="mini" data-fix="${escapeHtml(m.symbol)}" title="See what the record and the account hold, and fix the record">Fix…</button>`).join("");
   $$("[data-fix]", b).forEach(btn => { btn.onclick = () => openFix(btn.dataset.fix); });
 }

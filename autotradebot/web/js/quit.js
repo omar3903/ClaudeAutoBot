@@ -26,7 +26,7 @@ export function openQuitDialog(pv) {
   if (pv.quitting) { refreshState(); toast("Already closing positions before quitting", "warn"); return; }
   const n = pv.left || 0;
   const parked = (pv.parked || []).length
-    ? `<p class="muted">Not touched — held on another platform: ${pv.parked.map(t =>
+    ? `<p class="muted">Not touched — held on another platform or in another IBKR account: ${pv.parked.map(t =>
       `${escapeHtml(t.symbol)} (${VENUE_SHORT[t.venue] || escapeHtml(t.venue)})`).join(", ")}.</p>` : "";
   const keep = pv.keepable || [];
   if (keep.length) {

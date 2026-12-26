@@ -23,17 +23,17 @@ class QuitOps:
     #  Quitting                                                          #
     # ------------------------------------------------------------------ #
     def quit_preview(self) -> Dict[str, Any]:
-        keepable = self._keepable_ids()
+        keepable, mine = self._keepable_ids(), {t["id"] for t in self._positions_here()}
         brief = [{"id": t["id"], "symbol": t["symbol"], "side": t["side"], "quantity": t["quantity"],
                   "entry_price": t["entry_price"], "venue": t.get("broker") or "paper",
                   "timeframe": t.get("timeframe"), "keepable": t["id"] in keepable}
                  for t in self._open_trades()]
-        here = [b for b in brief if b["venue"] == self._venue]
+        here = [b for b in brief if b["id"] in mine]
         return {
             "keepable": [b for b in here if b["keepable"]],
             "mode": self.mode, "paper": self.mode == "paper",
             "venue": self._venue, "venue_label": venue_label(self._venue),
-            "positions": here, "left": len(here), "parked": [b for b in brief if b["venue"] != self._venue],
+            "positions": here, "left": len(here), "parked": [b for b in brief if b["id"] not in mine],
             "resets_simulator": self._venue == "paper",
             "reset_cash": self.settings.config.account.paper_start_cash,
             "quitting": bool(self.quit_state),

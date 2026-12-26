@@ -106,6 +106,9 @@ class Trade(Base):
     kind: Mapped[str] = mapped_column(sa.String(16))
     timeframe: Mapped[str] = mapped_column(sa.String(16))
     broker: Mapped[str] = mapped_column(sa.String(16), default="paper")
+    #: the broker account it was opened in, whole - private, so it leaves the repository only masked (trade_to_dict).
+    #: None on a record from before it was kept, until the position check sees its shares, and on the simulator's
+    account: Mapped[Optional[str]] = mapped_column(sa.String(24), nullable=True)
 
     status: Mapped[str] = mapped_column(sa.String(12), default="OPEN", index=True)  # OPEN / CLOSED
     quantity: Mapped[float] = mapped_column(MONEY, default=0)

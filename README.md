@@ -290,7 +290,18 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   exit manager only manages trades on the active venue, a manual **Exit** is
   refused for a position held elsewhere, and a platform or Paper/Live switch is
   refused while positions are open on the current venue — so an exit can never
-  be sent to an account that doesn't hold the shares.
+  be sent to an account that doesn't hold the shares. Saving another
+  `IBKR_ACCOUNT_ID`, host or port for the IBKR account orders go to is refused
+  the same way while positions are open in it.
+- An IBKR trade also keeps **which account it was opened in** (the whole id stays
+  in the database on this computer; everywhere else only its last four characters
+  show). When another account turns out to be connected all the same - the Gateway
+  logged in to another paper user, then **Reconnect** or a restart - that says
+  nothing about the first one's positions, so nothing is booked, sold or deleted
+  for them and a quit doesn't wait for them: a banner names them and both accounts
+  until the first is connected again. A record from before the account was kept
+  gets it as soon as the connected account is seen to hold its shares; until then
+  it is taken for that account's, unless other open records are another account's.
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the
