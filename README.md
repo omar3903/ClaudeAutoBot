@@ -1281,7 +1281,7 @@ day / day+swing**, plus ⚙). Defaults live in `config/config.yaml → autopilot
 | which setups it may take | **Only these setups** (⚙): tick the ones Autopilot may take - none ticked means every setup; the others stay on the board for you to click (the Strategies panel switches a setup off everywhere) | `strategies` |
 | minimum strategy confidence, day trades | 0.5 | `min_confidence` (the replay found higher stated confidence went with worse trades) |
 | minimum strategy confidence, swing trades | 0.5 | `min_swing_confidence` (the swing setups state flat 0.55–0.58 confidences; the replay's proof is their real gate) |
-| minimum reward : risk | 2.0 | `min_reward_risk` (Aziz Rule 5) |
+| minimum reward : risk | 2.0 | `min_reward_risk` (Aziz Rule 5; 1 to 10) |
 | concurrent open auto positions | 2 | `max_auto_positions` - divided between day and swing trades by the day / swing split of the trading capital; Autopilot counts the positions it opened before a restart too |
 | auto trades per session | 3 | `max_auto_trades_per_day` - an entry that ends with nothing bought (timed out, cancelled, refused) hands its slot back, once; one the broker lost keeps it, as it may have filled, and so does one IBKR didn't answer in time until IBKR shows it never went out. The setup itself isn't offered again that day. No more than twice this many entry orders go out in a day, whatever happened to them (the play's bar turns amber and says so; the Autopilot button's tooltip shows the orders sent) |
 | aggregate open auto $-risk | 4 % of equity | `max_open_risk_pct` |

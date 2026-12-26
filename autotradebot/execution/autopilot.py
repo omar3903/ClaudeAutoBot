@@ -92,6 +92,14 @@ LIMIT_NAMES = {"max_auto_positions": "open positions", "max_auto_trades_per_day"
                "max_per_strategy": "positions per setup", "max_new_per_cycle": "new entries per scan cycle",
                "rolling_loss_sessions": "sessions the several-session stop looks back over",
                "max_daily_loss_pct": "the daily loss stop", "rolling_loss_pct": "the several-session loss stop"}
+#: the other numbers a save may name: the least and the most each may be, and what it is called in a note
+NUMBERS = {"min_confidence": (0.0, 1.0, "minimum confidence for day trades"),
+           "min_swing_confidence": (0.0, 1.0, "minimum confidence for swing trades"),
+           "min_reward_risk": (1.0, 10.0, "minimum reward:risk"),
+           "max_gross_exposure_pct": (10.0, 100.0, "largest % of the trading capital in positions"),
+           "max_giveback_pct": (0.0, 100.0, "% of the day trades' gain that may be given back"),
+           "replay_loser_r": (0.0, 1.0, "average loss that marks a setup as losing in the replay"),
+           "model_min_p": (0.5, 0.9, "least odds the learned model must give a play")}
 
 
 def _whole(value: Any) -> Optional[int]:
@@ -108,7 +116,10 @@ def _number(value: Any) -> Optional[float]:
     """A finite number, or None (true / false are not numbers here)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:                       # a whole number with more digits than a float can hold
+        return None
     return value if value == value and value not in (float("inf"), float("-inf")) else None
 
 
@@ -379,14 +390,8 @@ class AutoPilot:
             self.dry_run = bool(kw["dry_run"])
         if isinstance(kw.get("strategies"), list):
             self.strategies = _setup_list(kw["strategies"])
-        if isinstance(kw.get("min_confidence"), (int, float)):
-            self.min_confidence = max(0.0, min(1.0, float(kw["min_confidence"])))
-        if isinstance(kw.get("min_swing_confidence"), (int, float)):
-            self.min_swing_confidence = max(0.0, min(1.0, float(kw["min_swing_confidence"])))
-        if isinstance(kw.get("min_reward_risk"), (int, float)):
-            self.min_reward_risk = max(1.0, float(kw["min_reward_risk"]))
         # the limits, held to their ranges - the ceilings are config.yaml's, never the dashboard's (_set_limits)
-        self._limit_notes = list(self._set_limits(kw).values())
+        self._limit_notes = list(self._set_limits(kw).values()) + self._set_numbers(kw)
         self._start_notes = {k: v for k, v in self._start_notes.items() if kw.get(k) is None}   # not saved again yet
         if "daily_loss_counts_open" in kw:
             self.daily_loss_counts_open = bool(kw["daily_loss_counts_open"])
@@ -394,26 +399,18 @@ class AutoPilot:
             self.cooldown_after_loss = bool(kw["cooldown_after_loss"])
         if "require_proven" in kw:
             self.require_proven = bool(kw["require_proven"])
-        if isinstance(kw.get("max_gross_exposure_pct"), (int, float)):
-            self.max_gross_exposure_pct = _exposure_pct(kw["max_gross_exposure_pct"])
         # (moving a loss limit lifts no stop already reached: the session it stopped stays stopped, and the new
         # limit is what the next session is judged by - a stop that a click lifts in the heat of a bad day is none)
-        if isinstance(kw.get("max_giveback_pct"), (int, float)):
-            self.max_giveback_pct = max(0.0, min(100.0, float(kw["max_giveback_pct"])))
         if isinstance(kw.get("min_confirmations"), int):
             self.min_confirmations = max(1, min(10, int(kw["min_confirmations"])))
         if "confirm_on_new_candle" in kw:
             self.confirm_on_new_candle = bool(kw["confirm_on_new_candle"])
         if "skip_replay_losers" in kw:
             self.skip_replay_losers = _loser_scope(kw["skip_replay_losers"])
-        if isinstance(kw.get("replay_loser_r"), (int, float)):
-            self.replay_loser_r = max(0.0, min(1.0, float(kw["replay_loser_r"])))
         if isinstance(kw.get("min_minutes_to_close"), int):
             self.min_minutes_to_close = max(0, min(120, int(kw["min_minutes_to_close"])))
         if "model_mode" in kw:
             self.model_mode = _mode(kw["model_mode"])
-        if isinstance(kw.get("model_min_p"), (int, float)):
-            self.model_min_p = min(0.9, max(0.5, float(kw["model_min_p"])))
         if isinstance(kw.get("skip_noise"), list):
             self.skip_noise = [str(n) for n in kw["skip_noise"] if str(n) in NOISE_LABELS]
         self._record_cache = self._pass_cache = None   # the records are over the trades these settings would take
@@ -486,6 +483,25 @@ class AutoPilot:
                 if kept != value:
                     notes[name] = (f"{whose} {LIMIT_NAMES[name]} of {value:g}% is outside 0.05-{most:g}% - set to "
                                    f"{kept:g}%. The most comes from {where.format(name)}, not from the dashboard")
+            setattr(self, name, kept)
+        return notes
+
+    def _set_numbers(self, given: Dict[str, Any]) -> List[str]:
+        """Take the NUMBERS named in a save, each held to its range. Returns what was changed on the way, in plain
+        words. A value that isn't a finite number is left out: saved, an infinite one would leave the dashboard's
+        state and its live feed impossible to write."""
+        notes = []
+        for name, (least, most, called) in NUMBERS.items():
+            if given.get(name) is None:
+                continue
+            value = _number(given[name])
+            if value is None:
+                notes.append(f"The value for the {called} ({given[name]!r}) isn't a number - "
+                             f"it stays {getattr(self, name):g}")
+                continue
+            kept = max(least, min(most, value))
+            if kept != value:
+                notes.append(f"The {called} can't be {value:g} - set to {kept:g} (its range is {least:g}-{most:g})")
             setattr(self, name, kept)
         return notes
 

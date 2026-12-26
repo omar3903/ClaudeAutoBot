@@ -8,6 +8,7 @@ position + per-day caps, the paper-only-in-live hard gate, and dry-run.
 from __future__ import annotations
 
 import datetime as dt
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -2136,6 +2137,22 @@ def test_what_is_not_a_whole_number_is_left_out_of_a_limit():
     assert len(st["limit_notes"]) == 5 and "isn't a whole number - it stays 2" in st["limit_notes"][0]
     assert ap.configure(max_auto_positions=4.0)["max_auto_positions"] == 4      # 4.0 is the whole number 4
     assert ap.configure(max_auto_positions=None)["limit_notes"] == []          # not sent: nothing to say
+
+
+def test_a_setting_that_is_not_a_finite_number_is_left_as_it_was_and_said():
+    ap = AutoPilot(FakeEngine(), _cfg(min_reward_risk=2.0, min_confidence=0.5), bus=SILENT)
+    ap._roll_day()
+    before = ap.to_runtime()
+    for bad in (float("inf"), float("-inf"), float("nan"), 10 ** 400, "3", True):
+        st = ap.configure(min_reward_risk=bad, min_confidence=bad, min_swing_confidence=bad, max_giveback_pct=bad,
+                          max_gross_exposure_pct=bad, replay_loser_r=bad, model_min_p=bad, max_daily_loss_pct=bad)
+        assert ap.to_runtime() == before
+        assert len(st["limit_notes"]) == 8 and all("isn't a number - it stays" in n for n in st["limit_notes"])
+        json.dumps(st, allow_nan=False)                                          # the dashboard's feed can carry it
+    st = ap.configure(min_reward_risk=50, min_confidence=0.6, min_swing_confidence=-1)
+    assert (st["min_reward_risk"], st["min_confidence"], st["min_swing_confidence"]) == (10.0, 0.6, 0.0)
+    assert "minimum reward:risk can't be 50 - set to 10 (its range is 1-10)" in " ".join(st["limit_notes"])
+    assert len(st["limit_notes"]) == 2 and ap.configure(min_reward_risk=None)["limit_notes"] == []
 
 
 def test_a_loss_stop_is_held_to_its_ceiling_and_is_not_switched_off_from_the_dashboard():

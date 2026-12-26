@@ -1045,6 +1045,13 @@ def test_autopilots_limits_are_range_checked_through_the_engine_and_the_api(engi
     out = client.post("/api/autopilot", json={"enabled": False}).json()
     assert "4000" not in out["note"] and any("4000" in n for n in out["autopilot"]["limit_notes"])
 
+    answer = client.post("/api/autopilot", content=b'{"min_reward_risk": 1e999, "min_confidence": NaN}',
+                         headers={"Content-Type": "application/json"})          # only a script can send these
+    assert answer.status_code == 200 and "minimum reward:risk (inf) isn't a number" in answer.json()["note"]
+    saved = engine.runtime.read()["autopilot"]
+    assert saved["min_reward_risk"] == engine.autopilot.min_reward_risk == st["min_reward_risk"]
+    assert saved["min_confidence"] == st["min_confidence"] and client.get("/api/state").status_code == 200
+
     answer = client.post("/api/autopilot", json={"enabled": True, "trade_types": []})      # no kind left to take
     assert answer.status_code == 400 and "at least one kind of trade" in answer.json()["reason"]
     assert not engine.autopilot.enabled and engine.autopilot.trade_types
