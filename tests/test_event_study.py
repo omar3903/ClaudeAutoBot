@@ -105,6 +105,23 @@ def test_costs_are_half_a_spread_and_the_commission_each_way():
     assert row["edge_3"] == pytest.approx(row["raw_3"] - row["market_3"] - row["cost"])
 
 
+def test_the_commission_is_worked_out_on_the_price_people_saw_when_the_candles_are_on_a_later_splits_scale():
+    """A stock that was 60 cents and has since put thirty shares into one: its candle says 18 dollars."""
+    settings = es.Settings()
+    split = _candles(DAYS, [18.0] * 12, [18.0] * 12)
+    events = _events(("AAA", _at(DAYS[1], "16:00"), 1, "x"), ("AAA", _at(DAYS[1], "16:00"), 1, "x"))
+    events["price_then"] = [0.60, None]                                  # blank: the candle's own price
+    table, _ = es.outcomes(events, {"AAA": split}, FLAT, settings)
+    seen, blank = table.iloc[0], table.iloc[1]
+    assert seen["entry"] == blank["entry"] == 18.0                       # what the trade made is the same on either scale
+    assert seen["cost"] == pytest.approx(2 * (0.0007 + (10_000 / 0.60) * 0.005 / 10_000))       # 1.8% there and back
+    assert blank["cost"] == es.round_trip_cost(18.0, settings) < 0.0021
+    assert seen["edge_5"] == pytest.approx(-seen["cost"])
+    events["price_then"] = [0.60, 0.0]
+    with pytest.raises(ValueError, match="price_then"):
+        es.outcomes(events, {"AAA": split}, FLAT, settings)
+
+
 def test_an_event_that_cannot_be_entered_is_left_out_and_counted_by_group_and_reason():
     gappy = AAA.drop(AAA.index[[3]])                                     # no candle on session 3
     events = _events(("AAA", _at(DAYS[1], "16:00"), 1, "fine"),

@@ -1749,7 +1749,10 @@ of events (a stock, the moment the information was public, a side, a tag) and tr
   that is halted over an exit is left at its next close, and one that never trades again at its
   last. The result counts these, and the events that could not be entered, for each group.
 * **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
-* **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings.
+* **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings. The candles are on
+  today's split scale, so a stock that has since put many shares into one looks dearer than it was:
+  a `price_then` column with the price of the day gives the right commission, and a rule with a
+  price floor needs that price too.
 * **Ranges from runs of whole weeks**: events bunch in earnings seasons and on days the whole
   market moves, and a trade held five sessions is mostly still open the week after. So every range
   and chance of luck comes from resampling runs of four calendar weeks in a row, not single trades

@@ -21,6 +21,13 @@ stock, the moment the information was public, a side and a tag - and treats ever
   share days. Every range and every chance of luck comes from resampling runs of four calendar
   weeks in a row, not single trades and not single weeks.
 
+Daily candles are on today's split scale: IBKR adjusts them for every split up to the day they were
+downloaded. What a trade made comes out the same, but a price is not what people saw. A stock that
+was 60 cents before it put thirty shares into one has a candle of 18 dollars, so a floor of 5 dollars
+lets it in because of a split that had not happened yet - and such splits follow a collapse - and its
+commission looks a tenth of what it was. A rule with a price in it needs the price of the day, and
+``price_then`` among the events' columns gives it to the commission.
+
 Results are fractions of the position's value: 0.004 is 0.4%.
 
 A real test is an :class:`EventTest`. Its rule is written to the ledger (:mod:`.ledger`) before it
@@ -138,7 +145,9 @@ def _way_out(closing: Sequence[dt.date], due: dt.date) -> Tuple[dt.date, str]:
 
 def round_trip_cost(entry_price: float, settings: Settings) -> float:
     """What getting in and out costs, as a fraction of the position: half a spread each way and the
-    commission on the shares ``position_usd`` buys at ``entry_price``, charged twice."""
+    commission on the shares ``position_usd`` buys at ``entry_price``, charged twice. The commission
+    goes by the share, so the price has to be the one people paid on the day, not one that a later
+    split has rescaled."""
     shares = settings.position_usd / entry_price
     fee = max(shares * settings.commission_per_share, settings.commission_min)
     if settings.commission_max_pct > 0:
@@ -149,9 +158,11 @@ def round_trip_cost(entry_price: float, settings: Settings) -> float:
 def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: pd.DataFrame,
              settings: Settings = Settings()) -> Tuple[pd.DataFrame, Dict[str, Dict[str, int]]]:
     """What each event made. ``events``: ``symbol``, ``known_at`` (a time with its zone), ``side``
-    (1 / -1 or "long" / "short"), ``tag``; any other column is carried through. ``candles``: daily
-    candles by symbol; ``market``: SPY's. Returns one row per event that could be entered, and a
-    count of those that could not, by tag and reason. Per exit ``h``:
+    (1 / -1 or "long" / "short"), ``tag``; any other column is carried through. ``price_then``, if
+    there is such a column, is what a share really cost at the time, for the commission: needed where
+    the stock has split since (blank: the candle's open is that price). ``candles``: daily candles by
+    symbol; ``market``: SPY's. Returns one row per event that could be entered, and a count of those
+    that could not, by tag and reason. Per exit ``h``:
 
     * ``raw_h``    the move from the entry open to that close, in the trade's direction;
     * ``market_h`` SPY's move over the same sessions, in the trade's direction;
@@ -183,6 +194,11 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
     bad_side = [s for s in pd.unique(events["side"]) if s not in SIDES]
     if bad_side:
         raise ValueError(f"side is 1 / -1 or 'long' / 'short', not {bad_side[:3]}")
+    price_then = np.full(len(events), np.nan)
+    if "price_then" in events.columns:
+        price_then = pd.to_numeric(events["price_then"]).to_numpy(float)
+        if ((price_then <= 0) | np.isinf(price_then)).any():
+            raise ValueError("price_then is what a share cost at the time: above zero, or blank")
     known_ns = known.asi8 + int(settings.lead_minutes * 60 * 1e9)
     known_days = known.tz_convert(NY).date
 
@@ -230,7 +246,7 @@ def outcomes(events: pd.DataFrame, candles: Mapping[str, pd.DataFrame], market: 
         ways_out = [_way_out(closing, days[start + h - 1]) for h in horizons]
         side = SIDES[record["side"]]
         entry, market_entry = opens[at[entry_day]], market_open[market_at[entry_day]]
-        cost = round_trip_cost(entry, settings)
+        cost = round_trip_cost(entry if np.isnan(price_then[n]) else price_then[n], settings)
         row: Dict[str, Any] = {"symbol": symbol, "known_at": known[n], "side": side, "tag": record["tag"],
                                "entry_day": entry_day, "week": week_of(entry_day), "entry": float(entry),
                                "cost": cost, "exit_moved": min((moved for _, moved in ways_out if moved), default=""),
