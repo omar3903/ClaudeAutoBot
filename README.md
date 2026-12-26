@@ -825,9 +825,10 @@ The header's **P/L today** and the **P/L summary**'s *Realized today* and
 *Realized week* add up the trades closed this session and in the last five, by
 when they closed — a swing trade entered last week and closed today is today's —
 on the account orders go to now (the simulator, the IBKR paper account or the
-live one). The summary's other figures are that account's own trades too, with
-the other accounts listed beside it: the simulator's trades and a broker's were
-never the same money, so they are never added together.
+live one). The summary's other figures — the closed trades by type and the
+records left out of statistics among them — are that account's own trades too,
+with the other accounts listed beside it: the simulator's trades and a broker's
+were never the same money, so they are never added together.
 
 ### Results — what the trading really made
 

@@ -87,6 +87,24 @@ def test_the_pl_summary_leaves_the_marked_records_out_of_its_statistics_and_says
     assert repo.pnl_summary() == whole
 
 
+def test_the_trades_by_type_and_the_records_left_out_are_the_accounts_own(own_db):
+    repo = own_db
+    for i in range(3):
+        _closed(repo, f"BRK{i}", 104.0, venue="ibkr-paper")
+    simulated = [_closed(repo, f"SIM{i}", 99.0) for i in range(5)]
+    s = repo.pnl_summary(venue="ibkr-paper")
+    assert s["by_venue"]["ibkr-paper"]["n_closed"] == 3
+    assert s["by_type"]["INTRADAY"] == {"closed": 3, "profit": 3, "loss": 0, "even": 0}      # not the simulator's five
+
+    repo.set_trade_excluded(simulated[0], True)
+    assert repo.pnl_summary(venue="ibkr-paper")["left_out"] == {"trades": 0, "realized_pl": 0.0}
+    here = repo.pnl_summary(venue="paper")
+    assert here["left_out"] == {"trades": 1, "realized_pl": -10.0}
+    assert here["by_type"]["INTRADAY"]["closed"] == here["by_venue"]["paper"]["n_closed"] == 4
+    every = repo.pnl_summary()                                                  # no account asked for: all of them
+    assert (every["by_type"]["INTRADAY"]["closed"], every["left_out"]["trades"]) == (7, 1)
+
+
 # ---------------------------------------------------------------- the records made from the trades
 def test_a_marked_trade_is_in_no_real_trade_record_weight_or_odds():
     trades = [_trade("a1", 3.0), _trade("a2", 3.0), _trade("a3", -1.0), _trade("a4", -1.0)]

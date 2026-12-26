@@ -849,8 +849,10 @@ class Repository:
         """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in
         the last five, by when they closed - a swing trade entered last week and closed today is today's - and with
         ``venue`` only those booked there, the account orders go to now: the account's money, so every record counts
-        there. The rest are statistics over every closed trade but the ones marked as left out of them
-        (Trade.excluded), which ``left_out`` counts apart."""
+        there. The rest are statistics over the closed trades but the ones marked as left out of them
+        (Trade.excluded), which ``left_out`` counts apart: the figures at the top are every account's together,
+        ``by_venue`` has them for each account by itself, and ``by_type`` and ``left_out`` are, like today's P/L,
+        only of the trades booked at ``venue`` when it is given - they are shown under that account's figures."""
         today = clock.session_date()
         wk = clock.last_n_sessions(today, 5)[0]
         # a session runs to the next one's day: a close booked on a weekend or a holiday belongs to the session
@@ -861,8 +863,12 @@ class Repository:
             every = s.execute(select(Trade).where(Trade.status == "CLOSED")).scalars().all()
             pairs_open = set(s.execute(select(Trade.pair_id).where(Trade.status != "CLOSED",
                                                                    Trade.pair_id.is_not(None))).scalars().all())
+
+        def asked_for(t: Trade) -> bool:
+            return not venue or (t.broker or SIMULATOR) == venue
+
         closed = [t for t in every if not t.excluded]
-        left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None]
+        left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None and asked_for(t)]
         pls = [float(t.realized_pl) for t in closed if t.realized_pl is not None]
         # each account apart: the simulator's trades and a broker's were never the same money
         at_venue: Dict[str, List[float]] = {}
@@ -874,7 +880,7 @@ class Repository:
         by_type = {k: {"closed": 0, "profit": 0, "loss": 0, "even": 0} for k in ("INTRADAY", "SWING", "PAIRS")}
         pair_pl: Dict[str, float] = {}
         for t in closed:
-            if t.realized_pl is None:
+            if t.realized_pl is None or not asked_for(t):
                 continue
             if t.pair_id:
                 if t.pair_id not in pairs_open:
@@ -883,7 +889,7 @@ class Repository:
             _count_outcome(by_type["INTRADAY" if t.timeframe == "INTRADAY" else "SWING"], float(t.realized_pl))
         for pl in pair_pl.values():
             _count_outcome(by_type["PAIRS"], pl)
-        here = [t for t in every if t.exit_time and (not venue or (t.broker or SIMULATOR) == venue)]
+        here = [t for t in every if t.exit_time and asked_for(t)]
         day = sum(float(t.realized_pl or 0) for t in here if day_from <= t.exit_time < until)
         week = sum(float(t.realized_pl or 0) for t in here if week_from <= t.exit_time < until)
         return {

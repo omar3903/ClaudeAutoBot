@@ -3265,7 +3265,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         }
 
     def pnl_summary(self) -> Dict[str, Any]:
-        """The P/L summary (repo.pnl_summary), today's and the week's for the account orders go to now."""
+        """The P/L summary (repo.pnl_summary): today's and the week's, the trades by type and the records left out
+        of statistics are those of the account orders go to now."""
         return self.repo.pnl_summary(venue=self._venue)
 
     def _pnl(self) -> Dict[str, Any]:
