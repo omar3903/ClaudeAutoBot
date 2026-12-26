@@ -196,7 +196,10 @@ class AutoPilot:
         #: session - no entries before then
         self._rolling_from: str = ""
         self._rolling: tuple = (float("-inf"), 0.0)    # (monotonic time read, realized P/L over the sessions counted)
-        self._open_loss: tuple = (float("-inf"), 0.0)  # (monotonic time read, what the open positions are losing)
+        self._open_loss: tuple = (float("-inf"), 0.0)  # (monotonic time read, what the open positions lost today)
+        #: what that reading couldn't measure as it should, in words (engine.open_losses_note), and the last one logged
+        self._open_loss_note: str = ""
+        self._open_loss_said: str = ""
         #: what the limits were brought to at the last load or save, and why - for the dashboard (status)
         self._limit_notes: List[str] = []
         #: the first refusal of each play this session (gate key, reason, how the play stood), waiting to be saved
@@ -528,6 +531,7 @@ class AutoPilot:
             self._realized = (float("-inf"), 0.0)
             self._realized_day, self._tally = 0.0, []
             self._loss_stop_day = self._loss_stop_reason = ""   # a new session starts unstopped
+            self._open_loss, self._open_loss_note, self._open_loss_said = (float("-inf"), 0.0), "", ""
             self._acted.clear()
             self._refused.clear()
             self._last_reason.clear()
@@ -661,6 +665,7 @@ class AutoPilot:
             "max_daily_loss_pct": round(self.max_daily_loss_pct, 2),
             "daily_loss_counts_open": self.daily_loss_counts_open,
             "open_losses": round(self._open_losses(), 2),
+            "open_losses_note": self._open_loss_note,                # read by the line above
             "rolling_loss_pct": round(self.rolling_loss_pct, 2),
             "rolling_loss_sessions": self.rolling_loss_sessions,
             "rolling_stop": self.rolling_stopped,
@@ -1303,13 +1308,16 @@ class AutoPilot:
         return bool(self._loss_stop_day) and self._loss_stop_day == self._day
 
     def _open_losses(self, fresh: bool = False) -> float:
-        """What the open positions are losing right now, as a positive number of dollars - 0 with the setting
+        """What the open positions have lost today (engine.open_losses_usd: from the previous close for one carried
+        over, from its entry for one opened since), as a positive number of dollars - 0 with the setting
         off, outside the regular session (a mark before the open or after the close is a thin quote, which
         nothing may act on), with an engine that can't say, or when the open trades can't be read (the pass that
-        needs them is skipped then anyway: consider). ``fresh``: read now - the daily stop asks this way, after
+        needs them is skipped then anyway: consider). What the engine couldn't measure as it should is kept beside
+        it (_open_loss_note) and logged once. ``fresh``: read now - the daily stop asks this way, after
         the closed trades, so a position that has just closed is never counted on both sides; the status strip
         takes a reading up to OPEN_LOSS_CACHE_S old."""
         if not self.daily_loss_counts_open or not clock.is_market_open():
+            self._open_loss_note = ""
             return 0.0
         mono = time.monotonic()
         if not fresh and mono - self._open_loss[0] < self.OPEN_LOSS_CACHE_S:
@@ -1320,6 +1328,10 @@ class AutoPilot:
         except Exception:  # noqa: BLE001
             log.debug("could not read the open losses", exc_info=True)
             value = 0.0
+        self._open_loss_note = note = str(getattr(self.engine, "open_losses_note", "") or "")
+        if note and note != self._open_loss_said:
+            self._open_loss_said = note
+            log.warning("autopilot's daily loss stop: %s", note)
         self._open_loss = (mono, value)
         return value
 
@@ -1363,8 +1375,9 @@ class AutoPilot:
         """Why the last sessions' results stop new entries until Autopilot is re-armed, if they do: the trades
         closed over the last ``rolling_loss_sessions`` sessions, today's included, have lost ``rolling_loss_pct``
         of equity. The daily stop starts every session clean, so a run of losing days, each inside its limit,
-        would never stop anything. Closed trades only: a loss still open is the daily stop's to count, and a
-        re-arm must not be undone at once by the same open positions that stopped it."""
+        would never stop anything. Closed trades only: a loss still open is the daily stop's to count, each day's
+        part of it on that day (engine.open_losses_usd), and counts here once - whole, from its entry, in the session
+        it closes. And a re-arm must not be undone at once by the same open positions that stopped it."""
         if equity <= 0 or self.rolling_loss_pct <= 0:
             return None
         realized = self._realized_rolling()
@@ -1383,9 +1396,10 @@ class AutoPilot:
         """Why today's results stop new entries, if they do. Aziz's daily maximum loss - "live to
         trade another day" - and his give-back rule: he stops once he has lost 30% of what the
         morning made. Chan's version: cut exposure after losses, never add. The loss limit counts
-        every trade closed today and, with ``daily_loss_counts_open``, what the open positions are losing
-        right now (engine.open_losses_usd): a loss still open is a loss, and a day of trades all still open
-        would otherwise read as a day without one. The give-back rule counts only the day trades' realized
+        every trade closed today and, with ``daily_loss_counts_open``, what the open positions have lost
+        today (engine.open_losses_usd - from the previous close for one carried over): a loss still open is a loss,
+        and a day of trades all still open would otherwise read as a day without one. What couldn't be measured
+        that way is said in the reason. The give-back rule counts only the day trades' realized
         gain - the morning's trading it is about. A swing position closed at a profit, by hand or at its
         target, would otherwise make most of the peak, and one ordinary day-trade loss would read as giving
         it back."""
@@ -1400,9 +1414,10 @@ class AutoPilot:
             if open_losses > 0 and realized - open_losses <= -limit:
                 closed = (f"today's closed trades have lost {-realized:,.0f}" if realized < 0
                           else f"today's closed trades have made {realized:,.0f}")
-                return (f"{closed} and the open positions are down {open_losses:,.0f} - together past the daily "
-                        f"limit of {self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - no more entries this "
-                        "session")
+                note = self._open_loss_note                # an open loss that may not all be today's isn't called so
+                return (f"{closed} and the open positions are down {open_losses:,.0f}{'' if note else ' today'} - "
+                        f"together past the daily limit of {self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - "
+                        "no more entries this session" + (f" ({note})" if note else ""))
             if realized <= -limit:
                 return (f"today's closed trades have lost {-realized:,.0f}, past the daily limit of "
                         f"{self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - no more entries this session")

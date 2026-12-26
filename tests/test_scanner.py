@@ -25,8 +25,8 @@ from autotradebot.data.sec_edgar import SecEdgarFundamentals, annual_series, fin
 from autotradebot.data.sectors import SECTORS, sector_from_ibkr
 from autotradebot.data.symbols import SymbolMaster
 from autotradebot.scanner import evaluator, schedule
-from autotradebot.scanner.evaluator import (evaluate, last_session, median_volume, prev_close_known, stale_daily,
-                                            with_today)
+from autotradebot.scanner.evaluator import (evaluate, last_session, median_volume, prev_close, prev_close_known,
+                                            stale_daily, with_today)
 from autotradebot.scanner.heat import daily_metrics, intraday_metrics, liquid, rank_by_daily_heat
 from autotradebot.scanner.scanner import BENCHMARK, Scanner
 from autotradebot.scanner.schedule import ScanSettings
@@ -333,6 +333,19 @@ def test_no_day_setups_run_when_neither_the_store_nor_the_bars_reach_the_last_se
     # the session's first stock without them is an INFO line, so a session where none has them is seen
     skipped = [r.levelno for r in caplog.records if "no day setups" in r.getMessage()]
     assert skipped == [logging.INFO, logging.DEBUG]
+
+
+def test_the_previous_close_is_the_last_sessions_or_none():
+    intraday = fakes.intraday_bars("AAA")
+    day = intraday.index[-1].date()
+    prev = clock.prev_trading_day(day)
+    daily = fakes.daily_bars("AAA")
+    stale, current = daily[daily.index.date < prev], daily[daily.index.date < day]
+    held = intraday[intraday.index.date == prev]
+    assert prev_close(current, None, day) == prev_close(daily, intraday, day) == float(current["close"].iloc[-1])
+    assert prev_close(stale, intraday, day) == float(held["close"].iloc[-1])        # the store misses it: its bars
+    assert prev_close(stale, None, day) is None and prev_close(None, None, day) is None   # never an older one
+    assert prev_close(stale, held.iloc[:20], day) is None           # bars read during that session, and not since
 
 
 def test_a_weekday_the_market_was_shut_that_the_calendar_doesnt_list_isnt_taken_for_a_missed_session():

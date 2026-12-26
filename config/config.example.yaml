@@ -203,8 +203,9 @@ autopilot:
   max_daily_loss_pct: 2.0            # Aziz's daily maximum loss: once today's closed trades have lost this
                                      # % of equity, no more entries until the next session (0 = off). A stop that
                                      # was reached holds for the session: moving the limit changes the next one
-  daily_loss_counts_open: true       # ...counting what the open positions are losing right now too, in the regular
-                                     # session, each from its own entry (a pair's legs together; open gains don't offset)
+  daily_loss_counts_open: true       # ...counting what the open positions have lost today too, in the regular
+                                     # session: from the previous close for one carried over, from its entry for one
+                                     # opened since (a pair's legs together; open gains don't offset)
   rolling_loss_pct: 1.5              # the several-session stop: once the trades closed over the last
   rolling_loss_sessions: 5           # rolling_loss_sessions sessions (today's included; closed trades only) have
                                      # lost this % of equity, no entries until you re-arm Autopilot on the

@@ -858,6 +858,126 @@ def test_the_open_losses_are_each_records_own_at_the_brokers_mark_with_a_pairs_l
     assert engine.open_losses_usd() is None
 
 
+def _carried(engine, monkeypatch, rows, marks, closes, bars=None):
+    """Open records ``rows`` - (symbol, side, entry price, shares, when it was entered, its pair) - at the broker's
+    ``marks``, with the daily candles in ``closes`` ({symbol: {session: close}}) and the 5-minute ones in ``bars``."""
+    import pandas as pd
+
+    def candles(by_day):
+        index = pd.DatetimeIndex([pd.Timestamp(day).tz_localize(clock.NY) for day in by_day])
+        return pd.DataFrame({k: [float(c) for c in by_day.values()] for k in ("open", "high", "low", "close")}
+                            | {"volume": 1e6}, index=index)
+
+    monkeypatch.setattr(engine.repo, "open_trades", lambda: [
+        {"id": f"t{i}", "symbol": sym, "side": side, "entry_price": entry, "quantity": qty, "pair_id": pair,
+         "broker": "paper", "entry_time": at.astimezone(dt.timezone.utc).replace(tzinfo=None).isoformat()}
+        for i, (sym, side, entry, qty, at, pair) in enumerate(rows)])
+    monkeypatch.setattr(engine.md, "daily_frame", lambda sym: candles(closes[sym]) if sym in closes else None)
+    monkeypatch.setattr(engine.md, "cached_intraday", lambda sym: (bars or {}).get(sym))
+    engine._account = Account(account_id="SIM", equity=100_000.0, positions=[
+        Position(symbol=sym, quantity=1, avg_price=1.0, market_price=mark) for sym, mark in marks.items()])
+
+
+def _at(day, hour, minute=0):
+    return dt.datetime.combine(day, dt.time(hour, minute), tzinfo=clock.NY)
+
+
+def test_a_loss_carried_over_from_earlier_sessions_does_not_stop_every_day_it_is_held(engine, monkeypatch):
+    monkeypatch.setattr(clock, "is_market_open", lambda ts=None: True)
+    ap, day = engine.autopilot, clock.session_date()
+    ap.configure(enabled=True, max_daily_loss_pct=2.0)
+    entered = _at(clock.last_n_sessions(day, 6)[0], 11)
+    for _ in range(3):                                     # bought at 100 days ago, and flat at 79 ever since
+        _carried(engine, monkeypatch, [("AAA", "LONG", 100.0, 100, entered, None)], {"AAA": 79.0},
+                 {"AAA": {clock.prev_trading_day(day): 79.0}})
+        assert engine.open_losses_usd() == 0.0 and ap.daily_loss_reason(100_000.0) is None
+        assert engine.open_losses_note == ""
+        engine._account.positions[0].market_price = 60.0  # 19 a share since the close: 1,900
+        assert ap.daily_loss_reason(100_000.0) is None
+        engine._account.positions[0].market_price = 58.5  # 2,050 within the day: past 2% of 100,000
+        reason = ap.daily_loss_reason(100_000.0)
+        assert "the open positions are down 2,050 today - together past the daily limit" in reason
+        day = clock.next_trading_day(day)
+        monkeypatch.setattr(clock, "session_date", lambda ts=None, d=day: d)
+
+
+def test_a_position_is_measured_from_the_later_of_the_last_close_and_its_entry(engine, monkeypatch):
+    day = clock.session_date()
+    before = clock.prev_trading_day(day)
+    closes = {s: {before: 50.0} for s in ("AAA", "BBB", "CCC", "DDD", "EEE")}
+    _carried(engine, monkeypatch, [
+        ("AAA", "LONG", 30.0, 10, _at(before, 11), None),                       # 20 ahead, but down 2 a share today
+        ("BBB", "SHORT", 60.0, 10, _at(before, 11), None),                      # a short, ahead, and down 1 today
+        ("CCC", "LONG", 52.0, 10, _at(day, 9, 45), None),                       # bought today: down 4 since its entry
+        ("DDD", "LONG", 47.0, 10, _at(before, 17), None),                       # bought after the last close: up 1
+        ("EEE", "LONG", 90.0, 10, _at(before, 11), None),                       # far behind, and up 3 today
+    ], {"AAA": 48.0, "BBB": 51.0, "CCC": 48.0, "DDD": 48.0, "EEE": 53.0}, closes)
+    assert engine.open_losses_usd() == pytest.approx(20.0 + 10.0 + 40.0)
+    assert engine.open_losses_note == ""
+
+
+def test_a_carried_position_whose_previous_close_is_not_known_counts_from_its_entry_and_says_so(
+        engine, monkeypatch, caplog):
+    import pandas as pd
+
+    monkeypatch.setattr(clock, "is_market_open", lambda ts=None: True)
+    ap, day = engine.autopilot, clock.session_date()
+    ap.configure(enabled=True, max_daily_loss_pct=2.0)
+    before = clock.prev_trading_day(day)
+    older, entered = clock.prev_trading_day(before), _at(clock.last_n_sessions(day, 6)[0], 11)
+    row = ("AAA", "LONG", 100.0, 100, entered, None)
+    _carried(engine, monkeypatch, [row], {"AAA": 79.0}, {"AAA": {older: 80.0}})   # the store misses the last session
+    assert engine.open_losses_usd() == pytest.approx(2_100.0)                     # not 100 from the older close
+    with caplog.at_level("WARNING"):
+        reason = ap.daily_loss_reason(100_000.0)
+        ap.daily_loss_reason(100_000.0)
+    assert "the open positions are down 2,100 - together" in reason               # not "today": it may not all be
+    assert "AAA was carried over from an earlier session and its previous close isn't known" in reason
+    assert ap.status()["open_losses_note"] == engine.open_losses_note != ""
+    assert sum("previous close isn't known" in r.message for r in caplog.records) == 1     # said once, not every pass
+
+    # the last session's close is in the 5-minute candles: known
+    bars = pd.DataFrame({k: [79.5, 78.0] for k in ("open", "high", "low", "close")} | {"volume": 1e4},
+                        index=pd.DatetimeIndex([_at(before, 15, 55), _at(day, 9, 30)]))
+    _carried(engine, monkeypatch, [row], {"AAA": 79.0}, {"AAA": {older: 80.0}}, bars={"AAA": bars})
+    assert engine.open_losses_usd() == pytest.approx(50.0) and engine.open_losses_note == ""
+
+    # one leg of a pair without a close: both legs from their entries - half a pair's day is no reading of the pair
+    legs = [("PXA", "LONG", 20.0, 100, entered, "p1"), ("PXB", "SHORT", 30.0, 100, entered, "p1")]
+    _carried(engine, monkeypatch, legs, {"PXA": 17.0, "PXB": 29.0}, {"PXA": {before: 17.5}})
+    assert engine.open_losses_usd() == pytest.approx(200.0) and "PXB" in engine.open_losses_note
+    assert "PXA" not in engine.open_losses_note
+    _carried(engine, monkeypatch, legs, {"PXA": 17.0, "PXB": 29.0}, {"PXA": {before: 17.5}, "PXB": {before: 29.2}})
+    assert engine.open_losses_usd() == pytest.approx(30.0)                        # down 50 on one leg, up 20
+
+
+def test_a_position_the_account_shows_no_price_for_is_named_not_left_out_in_silence(engine, monkeypatch):
+    day = clock.session_date()
+    rows = [("AAA", "LONG", 10.0, 100, _at(day, 9, 45), None), ("BBB", "LONG", 10.0, 100, _at(day, 9, 45), None)]
+    _carried(engine, monkeypatch, rows, {"AAA": 9.0}, {})
+    assert engine.open_losses_usd() == pytest.approx(100.0)
+    assert engine.open_losses_note == "the account shows no price for BBB, so what it is losing isn't counted"
+
+
+def test_a_carried_loss_counts_once_in_the_several_session_stop_whole_when_it_closes(engine):
+    from autotradebot.persistence.db import session_scope
+    from autotradebot.persistence.models_orm import Trade
+
+    ap = engine.autopilot
+    ap.rolling_loss_pct, ap.rolling_loss_sessions, ap.ROLLING_CACHE_S = 1.5, 5, 0.0
+    tid = _open(engine, "T07", qty=100)                                          # at 100
+    with session_scope() as s:
+        s.get(Trade, tid).entry_time = dt.datetime.utcnow() - dt.timedelta(days=12)
+    engine._account = Account(account_id="SIM", equity=100_000.0,
+                              positions=[Position(symbol="T07", quantity=100, avg_price=100.0, market_price=80.0)])
+    assert engine.open_losses_usd() > 0 and ap.rolling_loss_reason(100_000.0) is None    # open: the daily stop's
+    engine.repo.close_trade(tid, exit_price=80.0, exit_reason="stop")
+    with session_scope() as s:                                                   # (whatever day this test runs on)
+        s.get(Trade, tid).exit_time = _at(clock.session_date(), 10).astimezone(dt.timezone.utc).replace(tzinfo=None)
+    assert engine.open_losses_usd() == 0.0
+    assert "have lost 2,000 - past the limit" in ap.rolling_loss_reason(100_000.0)
+
+
 def test_autopilots_limits_are_range_checked_through_the_engine_and_the_api(engine, monkeypatch):
     from fastapi.testclient import TestClient
 

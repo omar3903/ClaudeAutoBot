@@ -363,10 +363,11 @@ class AutopilotCfg(_Model):
                                           # (Aronson's reality check on the replayed trades), is this or less; 0 = off
     cooldown_after_loss: bool = True
     max_daily_loss_pct: float = 2.0       # no new entries once today's closed trades have lost this % of equity (0 = off)
-    daily_loss_counts_open: bool = True   # ...counting what the open positions are losing right now as well, in the
-                                          # regular session, each from its own entry at the broker's mark (a pair's
-                                          # legs together; open gains don't offset): a loss still open is a loss, and
-                                          # until it closes the closed trades alone say nothing
+    daily_loss_counts_open: bool = True   # ...counting what the open positions have lost today as well, in the
+                                          # regular session at the broker's mark, from the previous close for one
+                                          # carried over and from its own entry for one opened since (a pair's legs
+                                          # together; open gains don't offset): a loss still open is a loss, and until
+                                          # it closes the closed trades alone say nothing
     rolling_loss_pct: float = 1.5         # no new entries once the trades closed over the last rolling_loss_sessions
                                           # sessions, today's included, have lost this % of equity - until you re-arm
                                           # Autopilot on the dashboard: a bad week stops it, where the daily stop
