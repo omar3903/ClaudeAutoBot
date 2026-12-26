@@ -2134,7 +2134,8 @@ class _NotedRepo(FakeRepo):
         self.writes.append(sorted(notes))
         settled = [pid for pid in notes if pid not in self.unlogged]
         for pid in settled:
-            self.notes.setdefault(pid, notes[pid])
+            if self.notes.get(pid, {}).get("gate") in (None, "unconfirmed"):
+                self.notes[pid] = notes[pid]
         return settled
 
 
@@ -2201,6 +2202,55 @@ def test_the_caps_and_the_engines_refusals_are_noted_under_their_own_gates():
     eng.repo.held.add("HLD")
     _run(ap, held, cooling)
     assert (eng.repo.notes[held.id]["gate"], eng.repo.notes[cooling.id]["gate"]) == ("already_held", "cooloff")
+
+
+def test_a_day_play_still_waiting_to_be_confirmed_is_noted_for_the_check_that_then_turns_it_away():
+    for gate, over in (("positions_full", {"max_auto_positions": 0}), ("day_cap", {"max_auto_trades_per_day": 0}),
+                       ("daily_stop", {})):
+        eng, ap = _noting(min_confirmations=2, **over)
+        if gate == "daily_stop":
+            ap._realized_today = lambda: -9_000.0          # stopped for the day all along
+        p = mkplay(sym="GDA")                              # seen once: not confirmed yet
+        _run(ap, p)
+        assert eng.repo.notes[p.id]["gate"] == "unconfirmed"
+        _run(ap, p)                                        # still waiting: nothing new to save
+        assert len(eng.repo.writes) == 1
+        for seen in (2, 3):
+            p.confirmations = seen
+            assert _run(ap, p) == []
+        note = eng.repo.notes[p.id]
+        assert (note["gate"], note["confirmations"]) == (gate, 2)              # the pass it was confirmed on
+        assert len(eng.repo.writes) == 2
+        p.confirmations = 1                                # its count starts again: the verdict it met first stands
+        _run(ap, p)
+        assert eng.repo.notes[p.id]["gate"] == gate and len(eng.repo.writes) == 2
+
+
+def test_a_day_play_that_never_confirms_stays_noted_as_unconfirmed():
+    eng, ap = _noting(min_confirmations=2)
+    p, bought = mkplay(sym="GDA"), mkplay(sym="GDB")
+    for _ in range(3):
+        _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "unconfirmed" and "not confirmed yet" in eng.repo.notes[p.id]["reason"]
+    assert len(eng.repo.writes) == 1 and ap._first_pending == {}
+    _run(ap, bought)                                       # one that confirms and is taken met no verdict either
+    bought.confirmations = 2
+    assert [a["symbol"] for a in _run(ap, bought)] == ["GDB"]
+    assert eng.repo.notes[bought.id]["gate"] == "unconfirmed"
+
+
+def test_a_verdict_is_saved_though_the_note_that_the_play_was_waiting_never_landed():
+    eng, ap = _noting(min_confirmations=2, max_auto_positions=0)
+    ap.FIRST_SAVE_S = 0.0
+    p = mkplay(sym="GDA")
+    eng.repo.unlogged.add(p.id)                            # no scan has logged it yet
+    for _ in range(ap.FIRST_TRIES - 1):
+        _run(ap, p)
+    p.confirmations = 2
+    _run(ap, p)
+    eng.repo.unlogged.clear()
+    _run(ap, p)
+    assert eng.repo.notes[p.id]["gate"] == "positions_full"
 
 
 def test_a_note_for_a_play_not_in_the_log_yet_is_tried_again_and_then_dropped():

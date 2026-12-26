@@ -31,6 +31,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from ..core.eventbus import BUS
+from ..persistence.repository import UNCONFIRMED
 from ..scanner.noise import LABELS as NOISE_LABELS
 from ..research.journal import DRIFT_R, MIN_LIVE
 from ..research.significance import SPEED_LIMIT
@@ -203,6 +204,8 @@ class AutoPilot:
         self._first_pending: Dict[str, Dict[str, Any]] = {}
         self._first_tries: Dict[str, int] = {}
         self._first_noted: set[str] = set()
+        #: the plays noted only as not confirmed yet: they are waiting, so the first other refusal takes the place
+        self._first_waiting: set[str] = set()
         self._peak_realized: float = 0.0        # the best the day trades' realized P/L has been today
         self._realized: tuple = (float("-inf"), 0.0)   # (monotonic time read, realized P/L today)
         self._realized_day: float = 0.0         # ...the day trades' part of it, read with it (the give-back rule's)
@@ -530,6 +533,7 @@ class AutoPilot:
             self._last_reason.clear()
             # a new session: every play's first refusal is noted afresh
             self._first_noted.clear()
+            self._first_waiting.clear()
             self._first_pending.clear()
             self._first_tries.clear()
 
@@ -1149,7 +1153,9 @@ class AutoPilot:
         key, the reason and how the play stood - so every cap and check can be studied afterwards, not only the
         two stages _note_refusal keeps. ``passwide``: the refusal is the pass's, not the play's (a stop, the
         pacing, no prices) - the play's own checks are asked first, so a play that fails one is noted for that
-        and not for a pause it happened to arrive in."""
+        and not for a pause it happened to arrive in. A day trade not seen often enough in a row yet is waiting,
+        not turned away - every one of them starts there - so its note stands only until another check, cap or stop
+        refuses it."""
         self._last_reason[p.id] = reason
         if p.id in self._first_noted:
             return
@@ -1159,6 +1165,12 @@ class AutoPilot:
                 failed = self._play_gate(*self._facts(p), board=True)
                 if failed is not None:
                     gate, reason = failed
+            if gate == UNCONFIRMED:
+                self._first_noted.discard(p.id)            # the first refusal by anything else is still to be noted
+                if p.id in self._first_waiting:
+                    return
+                self._first_waiting.add(p.id)
+            self._first_tries.pop(p.id, None)              # a note of its own, with saves of its own
             self._first_pending[p.id] = {
                 "at": clock.now_ny().isoformat(timespec="seconds"), "session": self._day, "gate": gate,
                 "reason": reason, "confidence": round(float(p.confidence), 3),
@@ -1440,7 +1452,7 @@ class AutoPilot:
             return "noise", "noise: " + ", ".join(NOISE_LABELS.get(n, n) for n in noisy)
         if tf == "INTRADAY" and confirmations < self.min_confirmations:
             seen = "on {} of {} five-minute candles" if self.confirm_on_new_candle else "in {} of {} scans"
-            return "unconfirmed", f"not confirmed yet - seen {seen.format(confirmations, self.min_confirmations)} in a row"
+            return UNCONFIRMED, f"not confirmed yet - seen {seen.format(confirmations, self.min_confirmations)} in a row"
         if not board and tf == "INTRADAY" and self.min_minutes_to_close > 0:
             left = clock.minutes_to_close()
             if left < self.min_minutes_to_close:

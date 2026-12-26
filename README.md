@@ -1331,8 +1331,11 @@ full, the pacing, a loss stop - the play's row keeps it
 `rolling_stop`, `blind`, `unread`), the reason in words, the time, and the
 play's confidence, reward:risk, confirmations and noise flags then. A play that
 arrives while Autopilot is pausing (a stop, the pacing, no prices) is noted for
-the check of its own it fails, if it fails one. So the plays each gate turned
-away can be counted, and set beside what they went on to do.
+the check of its own it fails, if it fails one. Every day trade starts out short
+of its confirmations, so `unconfirmed` is only a waiting mark: the first refusal
+by anything else takes its place, and it stays only on a play that never got
+past it. So the plays each gate turned away can be counted, and set beside what
+they went on to do.
 
 **The strip under the header** says what Autopilot is doing now and why, in one
 line: off, paper-only, no prices, stopped for the day, done (the day's entries

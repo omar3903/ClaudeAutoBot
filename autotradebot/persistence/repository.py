@@ -24,6 +24,9 @@ REFUSAL = "autopilot_refused"
 #: ...and the first refusal the play met in a session, whatever the check or cap - a short gate key, the reason
 #: and how the play stood (note_first_refusals)
 FIRST_REFUSAL = "autopilot_first_refusal"
+#: the gate key of a day trade that hasn't been seen often enough in a row yet: it is waiting, not turned away, so
+#: a note with it gives way to the first refusal by any other check or cap (note_first_refusals, AutoPilot._refuse)
+UNCONFIRMED = "unconfirmed"
 #: the notes a play row keeps when a scan or an approval writes the play again (_keeping_refusal)
 ROW_NOTES = (REFUSAL, FIRST_REFUSAL)
 
@@ -220,9 +223,10 @@ class Repository:
     def note_first_refusals(self, notes: Dict[str, Dict[str, Any]]) -> List[str]:
         """The first refusal each play met this session (play id -> a note with its ``session``, ``gate`` key and
         reason), kept in its row's evidence (FIRST_REFUSAL) - all in one write. The first stands: a row that holds
-        one for the same session keeps it. Only rows a scan has logged are written - a play the board holds
-        that no scan has logged yet is not added to the log for this. Returns the ids now settled (written, or
-        already holding the session's first), so the caller tries the others again."""
+        one for the same session keeps it - except that a play noted as not confirmed yet (UNCONFIRMED) was only
+        waiting, and takes the first refusal by another check that follows. Only rows a scan has logged are
+        written - a play the board holds that no scan has logged yet is not added to the log for this. Returns the
+        ids now settled (written, or already holding the session's first), so the caller tries the others again."""
         settled: List[str] = []
         if not notes:
             return settled
@@ -232,7 +236,9 @@ class Repository:
                 if row is None:
                     continue
                 kept = (row.evidence or {}).get(FIRST_REFUSAL)
-                if not (isinstance(kept, dict) and kept.get("session") == note.get("session")):
+                stands = isinstance(kept, dict) and kept.get("session") == note.get("session") and (
+                    kept.get("gate") != UNCONFIRMED or note.get("gate") == UNCONFIRMED)
+                if not stands:
                     row.evidence = {**(row.evidence or {}), FIRST_REFUSAL: dict(note)}
                 settled.append(play_id)
         return settled

@@ -100,6 +100,22 @@ def test_the_first_refusal_of_a_session_is_kept_on_the_play_row_and_the_first_st
     assert repo.note_first_refusals({}) == []
 
 
+def test_a_saved_first_refusal_of_a_play_that_was_only_waiting_gives_way_to_the_first_verdict(repo):
+    p = _play(symbol="RFE")
+    repo.record_play(p)
+    waiting = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "unconfirmed",
+               "reason": "not confirmed yet - seen on 1 of 2 five-minute candles in a row", "confirmations": 1}
+    full = {**waiting, "at": "2026-03-02T09:50:00-05:00", "gate": "positions_full", "confirmations": 2,
+            "reason": "max concurrent auto positions (2) reached"}
+    kept = lambda: repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]  # noqa: E731
+    assert repo.note_first_refusals({p.id: waiting}) == [p.id] and kept() == waiting
+    again = {**waiting, "at": "2026-03-02T09:46:00-05:00"}                      # still waiting (after a restart, say)
+    assert repo.note_first_refusals({p.id: again}) == [p.id] and kept() == waiting
+    assert repo.note_first_refusals({p.id: full}) == [p.id] and kept() == full
+    for later in (waiting, {**full, "gate": "day_cap"}):                        # the first verdict stands
+        assert repo.note_first_refusals({p.id: later}) == [p.id] and kept() == full
+
+
 def test_closed_trades_are_counted_by_type_as_a_profit_a_loss_or_even(repo):
     before = repo.pnl_summary()["by_type"]          # other tests share this database: count what this one adds
 
