@@ -394,9 +394,10 @@ def _ny(stamp: Any) -> Optional[pd.Timestamp]:
 
 def _offered_at(row: Mapping[str, Any], seen_at: pd.Timestamp) -> pd.Timestamp:
     """When a play row was on the board with the values it holds. A row keeps the values of the last scan
-    that wrote it, and a scan's plays reach the board only when it finishes - a wide scan takes minutes -
-    so the later of the setup's first sighting and that finish (the first sighting alone when the scan
-    wasn't recorded). A row that was sent holds what it was sent on, so it starts when it went out."""
+    that wrote it, and a scan's plays reach the board only when it finishes - a wide scan's with their
+    chunk, each a scan of its own on record - so the later of the setup's first sighting and that finish
+    (the first sighting alone when the scan wasn't recorded). A row that was sent holds what it was sent
+    on, so it starts when it went out."""
     later = [_ny(row.get("scan_finished_at"))]
     if _sent(row):
         later.append(_ny(((row.get("evidence") or {}).get("at_entry") or {}).get("at")))

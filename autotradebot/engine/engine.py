@@ -1758,8 +1758,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def _take_plays(self, part: ScanResult) -> None:
         """One chunk of a wide scan is worked out (Scanner.run_wide): its plays go on the board now, not when the sweep
-        ends minutes later. The light checks between the chunks re-check them like any other, and end in Autopilot's
-        pass."""
+        ends minutes later, and it is on record as a scan of its own, so the review knows from when they were on
+        offer. The light checks between the chunks re-check them like any other, and end in Autopilot's pass."""
         changes = self._put_on_board(part)
         self._save_scan(part, part.plays)
         self._publish_plays()

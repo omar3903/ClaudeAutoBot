@@ -392,9 +392,10 @@ class Scanner:
         run on all of them, with today's partial candle, and the hot list is refreshed from what has
         heated up since the morning; today's ``movers`` biggest movers on volume hold slots outright.
         One request per stock, in chunks; a chunk that fails is noted and skipped. Each chunk worked
-        out goes to ``found`` at once - a result of its own, with the stocks read and their plays - so a
-        play isn't kept for the minutes the rest of the sweep takes. Then ``between`` has the thread:
-        the engine's light checks that came due, which read newer candles than the sweep did."""
+        out goes to ``found`` at once - a scan of its own, with the stocks read, their plays and when it
+        finished, which is when they were on offer - so a play isn't kept for the minutes the rest of the
+        sweep takes. Then ``between`` has the thread: the engine's light checks that came due, which read
+        newer candles than the sweep did."""
         cfg = self.settings.config.scanner
         filters, strategies = self.filters, list(self.strategies)
         result = ScanResult("wide")
@@ -420,7 +421,7 @@ class Scanner:
                     between()
                     result.timings["between_chunks"] = (result.timings.get("between_chunks", 0.0)
                                                         + time.monotonic() - paused)
-                chunk = symbols[start:start + self.WIDE_CHUNK]
+                chunk, part = symbols[start:start + self.WIDE_CHUNK], ScanResult("wide")
                 self._progress(result, "wide scan", start, len(symbols))
                 try:
                     intraday = self.md.intraday(chunk, self.con_ids(chunk))
@@ -431,14 +432,13 @@ class Scanner:
                     log.warning("wide scan: candles for stocks %d-%d failed: %s", start + 1, start + len(chunk), e)
                     continue
                 daily = self.md.daily(chunk)
-                part = ScanResult("wide", run_id=result.run_id)
                 for symbol in chunk:
                     if symbol not in intraday or symbol not in daily:
                         continue
                     part.symbols.append(symbol)
                     candles = with_today(daily[symbol], intraday[symbol])
                     activity = intraday_metrics(symbol, intraday[symbol], candles)
-                    plays = evaluate(symbol, active, candles, intraday[symbol], run_id=result.run_id,
+                    plays = evaluate(symbol, active, candles, intraday[symbol], run_id=part.run_id,
                                      equity=self._equity, params=self._params, activity=activity, noise=self._noise,
                                      signals=self.signals, market=self.market,
                                      evidence_weights=self.evidence_weights,
@@ -448,7 +448,8 @@ class Scanner:
                     if activity is not None:
                         heat[symbol] = activity.heat + (_PLAY_BONUS if plays else 0.0)
                         seen[symbol] = activity
-                self._ready(part, filters)
+                part.universe_size, part.scanned = len(chunk), len(part.symbols)
+                self._finish(part, filters, quiet=True)
                 result.symbols += part.symbols
                 result.plays += part.plays
                 if found is not None:

@@ -390,20 +390,27 @@ def test_the_wide_scans_plays_are_on_the_board_as_soon_as_their_chunk_is_worked_
     monkeypatch.setattr(engine, "_between_wide_chunks", between)
     assert engine._run_scan("wide") is None
     assert [sorted(on) for on in pauses] == [WATCH[:2], WATCH[:4]] and pushed[:2] == [2, 4]
-    assert [sorted(symbols) for _, symbols in saved] == [WATCH[:2], WATCH[2:4]] and len({run for run, _ in saved}) == 1
+    assert [sorted(symbols) for _, symbols in saved] == [WATCH[:2], WATCH[2:4]]
     assert sorted(p.symbol for p in engine.board.plays.values()) == WATCH[:4]    # what it found before is kept
 
-    pauses.clear()
-    monkeypatch.setattr(engine, "_between_wide_chunks", lambda: None)
+    def two_minutes_go_by():
+        now["t"] += dt.timedelta(minutes=2)
+
+    monkeypatch.setattr(engine, "_between_wide_chunks", two_minutes_go_by)
     saved.clear()
+    began = now["t"]
     result = engine._run_scan("wide")
     assert sorted(p.symbol for p in engine.board.plays.values()) == sorted(result.symbols) == WATCH
-    assert saved[-1] == (result.run_id, []) and len(saved) == 4                 # the scan's own row last, its plays once
+    assert saved[-1] == (result.run_id, []) and len(saved) == 4                 # the sweep's own row last, its plays once
     with session_scope() as s:
         row = s.get(ScanRun, result.run_id)
-        assert (row.n_plays, row.scanned) == (6, 6) and row.finished_at is not None
-        logged = s.execute(select(PlayLog.symbol).where(PlayLog.scan_run_id == result.run_id)).scalars().all()
-    assert sorted(logged) == WATCH
+        assert (row.n_plays, row.scanned) == (6, 6)
+        offered = dict(s.execute(select(PlayLog.symbol, ScanRun.finished_at)
+                                 .join(ScanRun, PlayLog.scan_run_id == ScanRun.id)
+                                 .where(PlayLog.id.in_(list(engine.board.plays)))).all())
+    # the review follows a play not taken from when it was on offer: when its chunk was, not the sweep's end
+    minutes = {symbol: (at.replace(tzinfo=dt.timezone.utc) - began).total_seconds() / 60 for symbol, at in offered.items()}
+    assert minutes == dict(zip(WATCH, (0, 0, 2, 2, 4, 4)))
 
 
 def test_between_the_wide_scans_chunks_only_a_due_quick_recheck_or_close_check_runs(engine, gateway, now,

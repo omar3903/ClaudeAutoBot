@@ -199,9 +199,11 @@ def test_the_wide_scan_hands_over_each_chunks_plays_and_then_the_thread(scanner,
     chunks = math.ceil(len(ranked) / 10)
     assert chunks >= 3 and pauses == [set(ranked[:10 * n]) for n in range(1, chunks)]     # between chunks only
     assert [p.symbols for p in parts] == [ranked[10 * n:10 * n + 10] for n in range(chunks)]    # the hottest first
-    assert {(p.kind, p.run_id) for p in parts} == {("wide", result.run_id)}
+    assert len({p.run_id for p in parts} | {result.run_id}) == chunks + 1            # each on record as a scan
     for part in parts:
-        assert {p.symbol for p in part.plays} == set(part.symbols) and all(p.sector for p in part.plays)
+        assert part.kind == "wide" and part.started_at <= part.finished_at <= result.finished_at
+        assert {(p.symbol, p.scan_run_id) for p in part.plays} == {(s, part.run_id) for s in part.symbols}
+        assert all(p.sector for p in part.plays)
     assert result.symbols == ranked and result.scanned == len(ranked) and len(result.plays) == len(ranked)
     # the checks are timed apart from the sweep's own setups, not in them as well
     assert result.timings["between_chunks"] == pytest.approx(100.0 * (chunks - 1), abs=1.0)
