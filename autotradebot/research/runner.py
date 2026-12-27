@@ -42,7 +42,7 @@ from ..core.eventbus import BUS
 from ..scanner.noise import NoiseSettings
 from ..strategies.base import Strategy
 from ..util import clock
-from .history import IntradayHistory
+from .history import IntradayHistory, on_daily_scale
 from .replay import (HELD_OUT_FRACTION, ReplaySettings, SimTrade, held_out_from, learned_skips, noise_report,
                      records_by_strategy, replay_intraday, replay_swing, strategy_records, taken)
 
@@ -164,6 +164,7 @@ class ReplayRunner:
                 wanted = intraday_symbols + ([benchmark] if benchmark and benchmark not in intraday_symbols else [])
                 bars = self.history.load(source, wanted, sessions, con_ids,
                                          progress=lambda done, total: self._report("5-minute candles", done, total))
+            bars = {s: on_daily_scale(frame, daily_frame(s)) for s, frame in bars.items()}
             first = min(clock.last_n_sessions(last, max(sessions, swing_sessions)))
             self._report("market regime, earnings dates and news", 0, 1)
             regime = dict(self._optional("the market regime", market, first) or {})

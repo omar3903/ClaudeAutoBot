@@ -3,7 +3,8 @@
 The replay needs several weeks of 5-minute candles for the stocks it replays.
 They're downloaded from IBKR a few sessions at a time and saved per stock, so a
 session already on disk is never asked for again - a replay run a week later
-only fetches the week since.
+only fetches the week since. A session keeps the prices of the day it was
+downloaded; on_daily_scale brings it onto its stock's daily candles after a split.
 """
 
 from __future__ import annotations
@@ -16,9 +17,10 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional
 
+import numpy as np
 import pandas as pd
 
-from ..data.bars import symbol_path
+from ..data.bars import rescaled, symbol_path
 from ..util import clock
 
 log = logging.getLogger(__name__)
@@ -187,6 +189,26 @@ def _sessions_in(frame: Optional[pd.DataFrame]) -> set:
 def _merge(old: Optional[pd.DataFrame], new: pd.DataFrame) -> pd.DataFrame:
     combined = new if old is None else pd.concat([old, new])
     return combined[~combined.index.duplicated(keep="last")].sort_index()
+
+
+def on_daily_scale(bars: pd.DataFrame, daily: Optional[pd.DataFrame]) -> pd.DataFrame:
+    """5-minute candles on the scale of the stock's daily ones. A session whose open and close are both off by
+    the same factor of 1.2 or more was downloaded before a split that the daily candles have followed since."""
+    if daily is None or not len(daily) or not len(bars):
+        return bars
+    days = bars.index.date
+    each = bars.groupby(days)
+    of_day = daily.set_index(daily.index.date)[["open", "close"]].astype(float)
+    of_day = of_day[~of_day.index.duplicated(keep="last")]
+    ours = pd.DataFrame({"open": each["open"].first(), "close": each["close"].last()}).astype(float)
+    step = np.log(of_day.reindex(ours.index) / ours)
+    split = (step.abs() > np.log(1.2)).all(axis=1) & ((step["open"] - step["close"]).abs() < 0.1)
+    if not split.any():
+        return bars
+    # every session before one split is off by the same factor: their median isn't swayed by one closing auction
+    level = step["close"][split]
+    factor = np.exp(level.map(lambda x: level[(level - x).abs() < 0.1].median()))
+    return rescaled(bars, factor.reindex(days).fillna(1.0).to_numpy())
 
 
 def replay_symbols(watchlist, swing_stocks: int = 0) -> Dict[str, List[str]]:

@@ -203,6 +203,20 @@ def test_the_gap_check_adopts_the_gappers_into_the_hot_list(scanner, monkeypatch
     assert rank_gappers([quiet], 2.0, 50_000) == [] and rank_gappers([], 2.0, 50_000) == []
 
 
+def test_a_split_this_morning_is_not_taken_for_a_gap(scanner):
+    scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
+    [split, *_] = [c.symbol for q in scanner.watchlist.queues.values() for c in q]
+    # the store still holds last night's closes: ten times today's, as the stock split 10 for 1 this morning
+    was = scanner.md.bars.frame(split).copy()
+    was[["open", "high", "low", "close"]] *= 10.0
+    was["volume"] /= 10.0
+    scanner.md.bars._remember(split, was)
+    result = scanner.run_gappers()
+    assert split not in [g["symbol"] for g in result.gappers] and split not in scanner.watchlist.hot_symbols()
+    assert abs(scanner.premarket[split]["gap_pct"]) < 1.0
+    assert scanner.md.daily_frame(split)["close"].iloc[0] == pytest.approx(was["close"].iloc[0] / 10.0)
+
+
 def test_the_watch_tier_is_the_hot_list_then_kept_then_the_next_picks(scanner, monkeypatch):
     from autotradebot.scanner.filters import TradeFilters
     from autotradebot.scanner.watchlist import Candidate, DayWatchlist

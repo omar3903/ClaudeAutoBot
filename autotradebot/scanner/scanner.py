@@ -50,7 +50,7 @@ from ..signals.book import SignalBook
 from .evaluator import evaluate, with_today
 from .noise import NoiseSettings
 from .filters import TradeFilters
-from .heat import (DailyMetrics, IntradayMetrics, daily_metrics, intraday_metrics, liquid, premarket_metrics,
+from .heat import (DailyMetrics, GapperMetrics, IntradayMetrics, daily_metrics, intraday_metrics, liquid, premarket_metrics,
                    rank_by_daily_heat, rank_gappers)
 from .schedule import ScanSettings
 from .watchlist import Candidate, Decision, DayWatchlist
@@ -61,6 +61,8 @@ BENCHMARK = "SPY"                  # for beta
 _CONTRACT_CHUNK = 500
 #: a buffer stock whose setups fired this cycle counts as this much hotter
 _PLAY_BONUS = 0.15
+#: a pre-market gap this wide may be this morning's split: the stock's stored closes are looked at again first
+SPLIT_GAP_PCT = 20.0
 
 
 @dataclass
@@ -457,6 +459,10 @@ class Scanner:
         return self._finish(result, filters)
 
     # ---- the gap check, just before the open ----------------------------- #
+    def _premarket_metrics(self, symbols: Sequence[str], pre: Dict[str, pd.DataFrame]) -> List[GapperMetrics]:
+        daily = self.md.daily(symbols)
+        return [m for s in symbols if (m := premarket_metrics(s, pre.get(s), daily.get(s))) is not None]
+
     def run_gappers(self, now: Optional[dt.datetime] = None) -> ScanResult:
         """Aziz's gappers watchlist: the hot list and buffer names' pre-market candles, read once
         before the open. The stocks gapping on volume take hot-list slots; every stock's pre-market
@@ -473,8 +479,14 @@ class Scanner:
             symbols = list(dict.fromkeys(wl.hot_symbols() + wl.kept_symbols() + queued))[:cfg.gapper_symbols]
         with self._timed(result, "premarket_candles"):
             pre = self.md.premarket(symbols, self.con_ids(symbols))
-        daily = self.md.daily(symbols)
-        metrics = [m for s in symbols if (m := premarket_metrics(s, pre.get(s), daily.get(s))) is not None]
+        metrics = self._premarket_metrics(symbols, pre)
+        wide = [m.symbol for m in metrics if abs(m.gap_pct) >= SPLIT_GAP_PCT]
+        if wide:                                   # a split this morning looks like one: the closes on disk are from before
+            try:
+                self.md.recheck_daily(wide, schedule.last_completed_session(now or clock.now_ny()), self.con_ids(wide))
+                metrics = self._premarket_metrics(symbols, pre)
+            except Exception as e:  # noqa: BLE001 - the gap check goes on with the closes it has
+                log.warning("the wide pre-market gaps couldn't be checked for a split: %s", e)
         gappers = rank_gappers(metrics, cfg.gapper_min_gap_pct, cfg.gapper_min_volume)
         self.premarket = {m.symbol: m.as_dict() for m in metrics}
         with self._watchlist_lock:
