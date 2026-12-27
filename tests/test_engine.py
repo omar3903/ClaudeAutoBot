@@ -3458,6 +3458,22 @@ def _client(engine, monkeypatch):
     return TestClient(app, headers={"X-ATB-Request": "1"}, raise_server_exceptions=False)
 
 
+def test_a_click_that_would_buy_many_more_shares_than_shown_is_refused(engine, monkeypatch):
+    """A scan that moves the entry alone, nearer the stop, leaves no more at risk - with far more shares."""
+    _plain_sizing(engine, monkeypatch)
+    monkeypatch.setattr(engine.settings.config.risk, "max_position_pct_of_equity", 40.0)
+    sent = _entries_go_out(engine, monkeypatch)
+    p, again = _play("T07"), _play("T07")
+    p.stop, p.targets = 90.0, [130.0]                                       # 100 shares, $1,000 at the stop
+    again.entry, again.stop, again.targets = 97.0, 90.0, [130.0]
+    engine.board.replace([p])
+    shown = _drawn(engine, p)
+    engine.board.replace([again])
+    out = engine.approve_play(p.id, shown=shown)
+    assert out["changed"] and not sent and "it is now for 142 shares, not the 100 shown" in out["reason"]
+    assert engine.approve_play(p.id, shown=_drawn(engine, p))["ok"] and sent[-1][1] == 142       # looked at again
+
+
 def test_the_approve_route_hands_the_engine_the_order_the_page_drew(engine, monkeypatch):
     _plain_sizing(engine, monkeypatch)
     sent = _entries_go_out(engine, monkeypatch)

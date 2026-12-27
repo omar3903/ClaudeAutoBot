@@ -512,8 +512,9 @@ async function approve(id, a) {
   pending.delete(id);
   if (r.ok) {
     const where = r.order_session === "EXTENDED" ? " (extended-hours limit)" : "";
-    // the shares sent: the last look re-sizes an entry it re-prices off the quote, so they can differ from the preview
-    const shares = r.qty ? `${num(r.qty, 0)} shares, ` : "";
+    // the shares sent and what they risk: the last look re-sizes an entry it re-prices off the quote, so both can
+    // differ from the preview - at a price that has run, fewer shares can risk more
+    const shares = r.qty ? `${num(r.qty, 0)} shares${r.est_risk ? ` risking ${usd(r.est_risk)}` : ""}, ` : "";
     toast(`Order sent for ${symbol}: ${shares}${r.order_type || ""} ${r.status || "ok"}${where}`, "good");
     mergePlay({ id, status: r.status === "FILLED" ? "FILLED" : "SUBMITTED", trade_id: r.trade_id || null });
     if (S.selected === id) selectPlay(id);            // another play picked meanwhile stays shown

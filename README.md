@@ -1719,7 +1719,11 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when, and when a
   scan changes its entry, stop or target the panel is drawn again with the new order, and says so. Execute sends
   the order on the screen along: if the stop or the target is no longer the one shown, or the order would now
-  risk over a tenth more than shown, nothing is sent and the panel shows the new order to look at again.
+  risk over a tenth more than shown or be for over a tenth more shares, nothing is sent and the panel shows the
+  new order to look at again. That is checked before the last look at the live price: when the price has run
+  past the entry by no more than `execution.max_chase_r` (0.25) of the distance to the stop, the order still goes
+  out, priced and sized at where the price is now, and can risk up to that much more than the panel showed. The
+  message after the click gives the shares that were sent and what they risk.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
 * **Reset paper** (simulator only) — start again from a balance of $1,000 to $100,000,000.

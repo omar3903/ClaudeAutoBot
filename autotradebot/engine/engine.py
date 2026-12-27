@@ -128,7 +128,8 @@ SESSION_WORDS = {clock.Session.PRE: "pre-market", clock.Session.REGULAR: "regula
                  clock.Session.POST: "after-hours", clock.Session.CLOSED: "closed"}
 #: why a click on a play another click or Autopilot is deciding on is refused (PlayBoard.claim)
 DECIDING = "this play is being decided on this moment - try again in a few seconds"
-#: how much more an entry may risk than the screen showed when it was clicked, as a share of that (approve_play)
+#: how much more an entry may risk, and how many more shares it may be for, than the screen showed when it was
+#: clicked, as a share of that (approve_play)
 MAX_RISK_OVER_SHOWN = 0.10
 #: why an entry is refused while the open trades can't be read (open_risk_usd)
 OPEN_RISK_UNREAD = ("the open trades couldn't be read, so the risk already open is unknown - nothing is sized "
@@ -2982,9 +2983,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         finds the setup again keeps the play's id and writes its new entry, stop and targets (engine/board.py), so
         the panel can still show the old ones when Execute is clicked. ``shown`` is what it drew - entry, stop,
         target, qty; anything it leaves out isn't checked, and None checks nothing (Autopilot, a script). The stop
-        and the first target must be the ones shown, to the cent as the screen draws them, and the dollars at risk
-        no more than MAX_RISK_OVER_SHOWN above what was shown: the size follows the account, which moves a little
-        between the look and the click."""
+        and the first target must be the ones shown, to the cent as the screen draws them, and the dollars at risk and
+        the shares no more than MAX_RISK_OVER_SHOWN above what was shown: the size follows the account, which moves a
+        little between the look and the click. An entry moved nearer its stop alone risks no more, but is for more
+        shares.
+
+        This is the order before the last look. A price that has run since may still add up to execution.max_chase_r of
+        the risk (_repriced_check) - not refused here, as the panel, drawn at the play's entry, would show the same
+        order again and every click would be refused while the price stays there. The answer says what was sent."""
         shown = shown or {}
 
         def drawn(price: Any) -> str:
@@ -2999,6 +3005,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             if not p.dollar_risk <= risk * (1.0 + MAX_RISK_OVER_SHOWN):      # a shown risk that is no number refuses
                 return (f"the order changed since you opened it - it now risks ${p.dollar_risk:,.0f}, not the "
                         f"${risk:,.0f} shown. Look again before you send it")
+        if shown.get("qty") is not None and not p.suggested_qty <= float(shown["qty"]) * (1.0 + MAX_RISK_OVER_SHOWN):
+            return (f"the order changed since you opened it - it is now for {p.suggested_qty:,.0f} shares, not the "
+                    f"{float(shown['qty']):,.0f} shown. Look again before you send it")
         return None
 
     def _keep_last_look(self, p: Play, why: str, seen: Mapping[str, Any], operator: str) -> None:
