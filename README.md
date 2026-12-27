@@ -146,8 +146,11 @@ Settings so it's done before the bell):
    stock type (common stock, ADR, REIT…) and IBKR's industry, which maps onto the
    11 sectors. Kept in `data/symbols.json`, so only new listings cost a request.
 3. **Daily candles.** Each stock's daily candles live on disk (`data/bars/`); a
-   stock is downloaded in full once, then only the sessions it's missing. The
-   ranking lets a stock miss one session, and a download can fail: during the
+   stock is downloaded in full once, then only the sessions it's missing, with a
+   few it already has: when those come back on another scale the stock has split
+   (IBKR restates every earlier price and volume), and the older candles are put
+   on the new scale; after more than a month away the whole year is asked for
+   again. The ranking lets a stock miss one session, and a download can fail: during the
    session such a stock's candle for yesterday is built from its 5-minute bars,
    so its gap, its prior close and its intraday heat start from yesterday's
    close and never an older one. When the 5-minute bars don't hold yesterday
@@ -368,7 +371,7 @@ re-enters your login automatically, and the app reconnects on its own.
    account and whether data is real-time or delayed. From a terminal:
    `python scripts/ibkr_setup.py` (`--guide` prints the full walkthrough).
 
-The app keeps checking (every 15 s) and connects as soon as the Gateway answers;
+The app keeps checking (every 5 s) and connects as soon as the Gateway answers;
 a successful **Test paper** connects it straight away. It never switches to Live
 on its own (a live account it was already on is connected again the same way),
 and it never moves orders away from open positions — the connection pill says why.
@@ -646,8 +649,8 @@ ones that weren't, every day.
 The app is built to be left running:
 
 * **IB Gateway's daily restart** (set it to *Auto restart* at 9:00 PM ET - see *Connecting IB Gateway*).
-  The dashboard says the Gateway disconnected; the app keeps trying (5 s, 10 s, 15 s, 30 s, then every
-  minute or two) and reconnects once the Gateway has logged back in. A Gateway that takes connections
+  The dashboard says the Gateway disconnected; the app looks at its port every 5 seconds, which asks
+  IBKR nothing, and reconnects once the Gateway has logged back in. A Gateway that takes connections
   before it has loaded the account isn't trusted - the app tries again - and for a minute after any
   reconnect, positions aren't compared with the trade records and working orders aren't given up on,
   so nothing is deleted because an answer came back half-loaded. An order that finished while the
@@ -796,7 +799,10 @@ force-quit (positions, and entry orders still working, are then left **unmanaged
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
-the market at any time, including while quitting. When Exit all can't send every
+the market at any time, including while quitting. The resting stop is cancelled
+first; when the broker hasn't confirmed that within 3 seconds the exit is tried
+again every 2 seconds, up to four times, and the message says so if none could be
+sent. When Exit all can't send every
 exit, the message says how many it sent and why each of the others didn't go;
 **Exit pair** says which leg didn't, and why.
 
