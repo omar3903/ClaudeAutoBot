@@ -7,8 +7,8 @@
     TWS          7497         7496
 
 There's no token and no expiry: the Gateway login is the authentication, and
-IBKR restarts the Gateway once a day (IBC can log it back in unattended). The
-adapter reconnects with backoff whenever the socket drops.
+the Gateway restarts itself once a day (startup/ logs it in to paper again when
+IBKR asks for that). The adapter reconnects with backoff whenever the socket drops.
 
 All ``ib_async`` work runs on one asyncio loop in its own thread
 (:class:`_IBSession`); the public methods block, so the rest of the app stays

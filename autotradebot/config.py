@@ -32,6 +32,8 @@ ENV_PATH = Path(os.getenv("ATB_ENV_PATH") or (PROJECT_ROOT / ".env"))
 LOG_DIR = Path(os.getenv("ATB_LOG_DIR") or (PROJECT_ROOT / "logs"))
 #: the dashboard's remembered choices
 RUNTIME_PATH = Path(os.getenv("ATB_RUNTIME_PATH") or (DATA_DIR / "runtime.json"))
+#: locked for as long as the app runs: one copy at a time trades the account
+LOCK_PATH = DATA_DIR / "autotradebot.lock"
 
 load_dotenv(ENV_PATH)
 

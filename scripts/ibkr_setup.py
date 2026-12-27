@@ -8,8 +8,7 @@
 
 It never sends an order. It connects read-only under its own client id, prints
 the account, a sample quote and a few candles (saying whether the data is
-real-time or delayed), then reminds you how to make the daily Gateway login
-hands-off with IBC.
+real-time or delayed). scripts/start.py makes the Gateway's login hands-off.
 """
 
 from __future__ import annotations
@@ -31,8 +30,8 @@ GUIDE = r"""
 ============================================================================
 
 IBKR has NO API token and NO expiry. The API is a socket into a running
-IB Gateway (or TWS). The login is the Gateway's, which IBKR restarts once a
-day. IBC makes that hands-off.
+IB Gateway (or TWS). The login is the Gateway's, which restarts itself once a
+day and asks for the login again about once a week.
 
 1. PAPER ACCOUNT
    Client Portal -> Settings -> Account Settings -> "Paper Trading Account".
@@ -69,19 +68,12 @@ day. IBC makes that hands-off.
    are hours away. The bot reconnects by itself; IBKR still asks for a
    full login about once a week.
 
-4. IBC  (auto-login + auto-restart)   https://github.com/IbcAlpha/IBC
-   - Download the Windows release, install to  C:\IBC
-   - Copy  config.ini.example -> config.ini  and set:
-       IbLoginId=your_paper_username
-       IbPassword=your_password        # stored locally; see IBC's
-                                       # PasswordEncrypted / encryption notes
-       TradingMode=paper
-       IbDir=C:\Jts                    # where Gateway is installed
-       OverrideTwsApiPort=4002
-       ReloginAfterSecondFactorAuthenticationTimeout=yes
-       AutoRestartTime=  (leave blank; Gateway's own auto-restart handles it)
-   - Start it with  C:\IBC\StartGateway.bat  (add a Windows Task Scheduler
-     entry "At log on" to make it survive reboots).
+4. ONE CLICK TO START  (Windows)
+   - Save the PAPER login once; you type it, Windows keeps it:
+       .venv\Scripts\python.exe scripts\start.py --save-login
+   - From then on  scripts\start.bat  opens the Gateway, logs it in to paper
+     and runs the app; it fills in the weekly login too. A shortcut to it in
+     the Startup folder (Win+R, shell:startup) survives reboots.
 
 5. .env   (in this project - or use Connections in the dashboard)
        PAPER_PLATFORM=ibkr             # or simulator

@@ -76,8 +76,8 @@ IBKR_STEPS = (
     "hasn't started, and pre-market (4:00 AM) and the pre-market scan are hours away. The app rides "
     "through it: it waits, reconnects, and checks positions only once the account has reloaded. IBKR still "
     "asks for a full login about once a week - the app tells you when the Gateway has been gone 10 minutes, and "
-    "again at 07:45 ET on a trading day if it's still gone. For hands-off logins, run it through "
-    "IBC (github.com/IbcAlpha/IBC).",
+    "again at 07:45 ET on a trading day if it's still gone. On Windows, scripts\\start.bat opens the Gateway "
+    "and fills in the paper login for you, that weekly one too.",
     "Click Test paper (or Test live). There's no token to store - IBKR's login is the running Gateway, "
     "and the app connects by itself as soon as the Gateway answers.",
 )

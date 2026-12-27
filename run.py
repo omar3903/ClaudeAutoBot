@@ -27,30 +27,46 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import uvicorn  # noqa: E402
 
-from autotradebot.config import get_settings  # noqa: E402
+from autotradebot.config import LOCK_PATH, Settings, get_settings  # noqa: E402
+from autotradebot.util.file_lock import only_one  # noqa: E402
 from autotradebot.util.keep_awake import keep_awake  # noqa: E402
 from autotradebot.util.logging_setup import setup_logging  # noqa: E402
+from autotradebot.util.net import LOOPBACK, port_is_open  # noqa: E402
 
-#: names only this computer can reach. Any other host (0.0.0.0, a network address) opens the dashboard's
-#: port to other devices
-LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 #: the app is never behind a proxy, so X-Forwarded-For is never read: no header can stand in for the
 #: address a request really came from, which the same-machine check goes by
 NO_PROXY_HEADERS = {"proxy_headers": False, "forwarded_allow_ips": ""}
-#: the exit code of a refused start: scripts/run_24_7.bat stops on it instead of starting again every 30 s
+#: the exit code of a refused start: scripts/start.py stops on it instead of starting again every 30 s
 REFUSED = 2
 
 
 def host_problem(host: str, allow_network: bool = False) -> str:
     """Why the dashboard mustn't be served on ``host``, or "" when it may: only on this computer's own
     names, unless --allow-network says the network is meant."""
-    if allow_network or host.lower() in LOCAL_HOSTS:
+    if allow_network or host.lower() in LOOPBACK:
         return ""
     return (f"Refusing to serve the dashboard on {host!r}: that opens its port to other devices on your "
             "network (and to the internet, if your router forwards it). The dashboard has no password and "
             "isn't encrypted, and it can place orders on your IBKR account - only its same-machine check "
             "would stand in the way. Keep WEB_HOST=127.0.0.1 in .env (and leave out --host), or pass "
             "--allow-network if you really mean to serve it on the network.")
+
+
+def taken_problem(alone: bool, host: str, port: int) -> str:
+    """Why this copy mustn't start, or "" when it may. The engine starts before the web server claims its
+    port, so this has to be asked first: a second engine would trade the same account beside the first."""
+    if not alone:
+        return ("AutoTradeBot is already running in another window (or still quitting there). A second copy would "
+                f"trade the same account beside it. Its dashboard is at http://{host}:{port}/")
+    if port_is_open(host, port):
+        return (f"Another program already answers on port {port}, where the dashboard belongs. Close that program, or "
+                "give the dashboard another port: WEB_PORT in .env, or --port.")
+    return ""
+
+
+def refuse(problem: str) -> None:
+    print(f"\n  {problem}\n", file=sys.stderr, flush=True)
+    sys.exit(REFUSED)
 
 
 class GuardedServer(uvicorn.Server):
@@ -144,9 +160,15 @@ def main() -> None:
 
     problem = host_problem(args.host, args.allow_network)
     if problem:
-        print(f"\n  {problem}\n", file=sys.stderr, flush=True)
-        sys.exit(REFUSED)
+        refuse(problem)
+    with only_one(LOCK_PATH) as alone:                         # held until the app has quit
+        problem = taken_problem(alone, args.host, args.port)
+        if problem:
+            refuse(problem)
+        serve(args, s)
 
+
+def serve(args: argparse.Namespace, s: Settings) -> None:
     setup_logging(s.config.app.log_level)
     log_level = s.config.app.log_level.lower()
 
@@ -173,7 +195,10 @@ def main() -> None:
     server = GuardedServer(uvicorn.Config(app, host=args.host, port=args.port,
                                           log_level=log_level, **NO_PROXY_HEADERS), app)
     app.state.shutdown = lambda: setattr(server, "should_exit", True)
-    server.run()
+    try:
+        server.run()
+    except KeyboardInterrupt:                                  # uvicorn hands the Ctrl+C on once all has stopped
+        pass
 
 
 if __name__ == "__main__":

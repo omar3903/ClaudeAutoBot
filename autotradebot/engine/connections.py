@@ -128,7 +128,7 @@ class Connections:
         if self.port_open(port):
             return []
         return [f"IB Gateway / TWS isn't reachable on {sec.ibkr_host}:{port} ({plan.account} port) - "
-                "start it (or IBC) with the API enabled. See Connections."]
+                "start it with the API enabled. See Connections."]
 
     def ensure(self, plan: VenuePlan) -> Optional[BrokerAdapter]:
         """Hold exactly the connection ``plan`` needs; None if it can't be had."""

@@ -5,7 +5,8 @@ from __future__ import annotations
 import socket
 from typing import Optional
 
-_LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+#: names only this computer can reach
+LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def port_is_open(host: str, port: int, timeout: Optional[float] = None) -> bool:
@@ -15,7 +16,7 @@ def port_is_open(host: str, port: int, timeout: Optional[float] = None) -> bool:
     waits out the whole timeout - so loopback checks default to a short one. A
     listening local socket answers in microseconds anyway."""
     if timeout is None:
-        timeout = 0.25 if host in _LOOPBACK else 1.5
+        timeout = 0.25 if host in LOOPBACK else 1.5
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
             return True
