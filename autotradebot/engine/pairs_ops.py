@@ -193,7 +193,8 @@ class PairsOps:
             if model is None:
                 return {"ok": False, "reason": f"{pair_id} isn't on the pairs watch list."}
             sizing = self.sizing_account(capital.SWING if self._both_kinds() else None) or acc
-            holding = ({t["symbol"] for t in self._open_trades()} | {w["symbol"] for w in self.working_entries()}
+            holding = ({t["symbol"] for t in self._open_trades() if not t.get("other_account")}
+                       | {w["symbol"] for w in self.working_entries()}
                        | {p.symbol for p in acc.positions if abs(p.quantity) > 1e-9})
             cap = float(cfg.risk.max_risk_per_trade_pct)
             kelly = self.strategy_risk_pct(PAIRS_KEY)

@@ -2125,7 +2125,8 @@ or both haven't filled within two minutes, what did fill is closed again: a pair
 half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
 report comes, and closed then. The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
-the other is closed too. Live pairs need $25,000+ in a margin account.
+the other is closed too. A pair opened in another IBKR account than the one connected waits as it is
+for that account and doesn't count against `pairs.max_open_pairs`. Live pairs need $25,000+ in a margin account.
 
 **The Pairs tab** - the pair trades on (both legs, z at entry and now, open P/L and R, sessions
 held, **Exit pair**); the pairs being watched (hedge ratio, half-life, band and stop, where the

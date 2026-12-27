@@ -373,6 +373,17 @@ def test_the_account_id_leaves_the_records_only_masked(engine, monkeypatch, capl
         assert FIRST not in text and SECOND not in text
 
 
+def test_a_stock_held_only_in_another_account_doesnt_keep_a_pair_out_of_the_connected_one(engine, monkeypatch):
+    _opened(engine)                                                         # AAA, in the first account
+    monkeypatch.setattr(engine.pairs, "model", lambda pid: SimpleNamespace(first="AAA", second="BBB"))
+    monkeypatch.setattr(engine, "_quotes", lambda symbols: {})
+    taken = []
+    monkeypatch.setattr(engine.pairs, "enter", lambda pid, **kw: taken.append(kw["holding"]) or {"ok": True})
+    assert engine.enter_pair("AAA/BBB")["ok"] and "AAA" in taken.pop()
+    _log_in(engine, monkeypatch, SECOND)
+    assert engine.enter_pair("AAA/BBB")["ok"] and "AAA" not in taken.pop()
+
+
 def test_the_record_of_another_accounts_trade_shows_nothing_of_the_connected_ones_holding(engine, monkeypatch):
     tid = _opened(engine)                                                   # 5 of AAA in the first account
     monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0)], SECOND: [("AAA", 500.0)]})

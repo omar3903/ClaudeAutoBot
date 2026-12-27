@@ -29,7 +29,7 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -123,6 +123,12 @@ class PairDesk:
                          "side": {"enter_long": LONG_SPREAD, "enter_short": SHORT_SPREAD}.get(wanted)})
         return rows
 
+    def _away(self) -> Set[str]:
+        """The pairs with a leg open in another IBKR account than the one connected now (Repository.open_trades'
+        ``other_account``). They wait as they are for that account to be connected again: nothing of them can be
+        closed until then, and they take no place in this one."""
+        return {t["pair_id"] for t in self.repo.open_trades() if t.get("pair_id") and t.get("other_account")}
+
     # ------------------------------------------------------------------ entering
     def enter(self, pair_id: str, *, executor, account, prices: Mapping[str, float], closes: Closes,
               risk_dollars: float, max_leg_value: float, buying_power: float, holding: Iterable[str],
@@ -132,7 +138,8 @@ class PairDesk:
             return _no(f"{pair_id} isn't on the pairs watch list any more.")
         if clock.current_session() is not clock.Session.REGULAR:
             return _no("Pairs are entered in the regular session only - both legs go in at the market.")
-        active = self.repo.pair_trades(statuses=ACTIVE)
+        away = self._away()
+        active = [r for r in self.repo.pair_trades(statuses=ACTIVE) if r["id"] not in away]
         if any(r["pair"] == m.id for r in active):
             return _no(f"{m.id} is already on.")
         if len(active) >= int(self.cfg.max_open_pairs):
@@ -220,11 +227,12 @@ class PairDesk:
     def manage(self, executor, prices: Mapping[str, float], closes: Closes, *, in_window: bool,
                now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
         """Close pairs whose rules say so, finish pairs whose legs are both out, and close any leg
-        left without its partner."""
+        left without its partner - of the pairs in the account connected now (_away)."""
         now = now or clock.now_ny()
         pending = executor.pending_exit_trade_ids()
-        legs = [t for t in self.repo.open_trades() if t.get("pair_id")]
-        active = {r["id"]: r for r in self.repo.pair_trades(statuses=["OPEN", "CLOSING"])}
+        away = self._away()
+        legs = [t for t in self.repo.open_trades() if t.get("pair_id") and t["pair_id"] not in away]
+        active = {r["id"]: r for r in self.repo.pair_trades(statuses=["OPEN", "CLOSING"]) if r["id"] not in away}
         entering = {r["id"] for r in self.repo.pair_trades(statuses=["ENTERING"])}
         for t in legs:
             if t["pair_id"] not in active and t["pair_id"] not in entering:
@@ -283,6 +291,9 @@ class PairDesk:
         rec = self.repo.get_pair_trade(pair_trade_id)
         if rec is None or rec["status"] not in ("OPEN", "CLOSING"):
             return _no("That pair trade isn't open.")
+        if pair_trade_id in self._away():
+            return _no(f"{rec['pair']} was opened in another IBKR account than the one connected now - log IB Gateway "
+                       "back in to that account to close it.")
         self.repo.update_pair_trade(pair_trade_id, status="CLOSING", exit_reason=reason)
         results = []
         for t in self.repo.trades_for_pair(pair_trade_id):

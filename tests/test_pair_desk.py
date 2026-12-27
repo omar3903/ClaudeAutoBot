@@ -129,6 +129,29 @@ def test_a_pair_losing_twice_its_planned_risk_is_closed_at_once(setup, repo):
     assert _record(repo, pid)["status"] == "CLOSED"
 
 
+def test_a_pair_opened_in_another_account_waits_for_it_and_takes_no_place_here(setup, repo, monkeypatch):
+    s = setup("PYA", "PYB")
+    s.desk.cfg.max_open_pairs = 1
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    pid = s.enter()["pair_trade_id"]
+    monkeypatch.setitem(repo.accounts, VENUE, "DU2220002")
+    s.prices["PYA"] = 100.0                                                      # the spread is back: due to be closed
+    assert s.desk.manage(s.executor, s.prices, s.frames.get, in_window=True) == []
+    out = s.desk.close(pid, s.executor)
+    assert not out["ok"] and "another IBKR account" in out["reason"]
+    assert _record(repo, pid)["status"] == "OPEN"                                # as it was, for when the account is back
+    s.prices["PYA"] = 100.0 * np.exp(-0.03)
+    second = s.enter()                                                           # one place, and it is free here
+    assert second["ok"] and not s.enter()["ok"]
+    s.desk.close(second["pair_trade_id"], s.executor)
+    s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
+
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    s.prices["PYA"] = 100.0
+    acted = s.desk.manage(s.executor, s.prices, s.frames.get, in_window=True)
+    assert [(a["pair_trade_id"], a["reason"]) for a in acted] == [(pid, "mean")]
+
+
 def test_a_leg_that_cant_be_sent_unwinds_the_other(setup, repo):
     s = setup("PDG", "PDH", no_short=["PDH"])
     out = s.enter()
