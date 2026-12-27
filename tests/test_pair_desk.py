@@ -15,6 +15,7 @@ from autotradebot.brokers.base import BrokerError, OrderOutcomeUnknown, OrderRej
 from autotradebot.brokers.paper_adapter import PaperBroker
 from autotradebot.config import PairsCfg
 from autotradebot.core.enums import Side
+from autotradebot.core.models import Position
 from autotradebot.data.market_data import quote_from_price
 from autotradebot.execution.executor import Executor
 from autotradebot.execution.exit_manager import ExitManager
@@ -422,6 +423,20 @@ def test_a_leg_still_working_at_the_start_gets_its_time_to_fill(setup, repo, tmp
     s.broker.let("PSH")
     _passes(s)
     assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+@pytest.mark.parametrize("ending, first, second", [("CANCELED", "PTA", "PTB"), ("REJECTED", "PTC", "PTD")])
+def test_a_leg_the_broker_ended_unfilled_has_the_other_closed_whatever_else_is_held_of_its_stock(
+        setup, repo, ending, first, second):
+    s = _left_entering(setup, first, second)
+    s.broker._positions[first] = Position(symbol=first, quantity=100.0, avg_price=90.0)     # bought outside the app
+    ordered = next(o for o in s.broker._orders.values() if o.req.symbol == first)
+    s.broker.cancel_order(ordered.id)
+    ordered.status = ending
+    s.broker.let(second)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "FAILED" and s.broker.exits() == [second]
+    assert _held(s, first) == 100 and _held(s, second) == 0
 
 
 def test_a_leg_the_first_list_of_orders_left_out_is_taken_over_once_it_shows(setup, repo, tmp_path, monkeypatch):
