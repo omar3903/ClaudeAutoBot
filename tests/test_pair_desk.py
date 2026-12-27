@@ -244,6 +244,78 @@ def test_a_leg_that_filled_in_part_is_booked_and_closed_when_the_legs_dont_both_
     assert {t["status"] for t in repo.trades_for_pair(out["pair_trade_id"])} == {"CLOSED"}
 
 
+class _WaitingBroker(_Broker):
+    """The simulator holding on to orders as IBKR may: the ones of a stock in ``waiting`` work until ``let`` fills them,
+    whether or not the app runs. Its executions carry the order's tag, by which the app knows them again."""
+
+    def __init__(self, prices):
+        super().__init__(prices)
+        self.waiting = set()
+
+    def _try_fill(self, order):
+        if order.req.symbol not in self.waiting:
+            super()._try_fill(order)
+
+    def let(self, *symbols):
+        self.waiting -= set(symbols)
+        self.poll()
+
+    def get_fills(self, symbol=None, timeout=15.0):
+        return [dataclasses.replace(f, tag=o.req.client_tag) for o in self._orders.values() for f in o.fills
+                if symbol in (None, f.symbol)]
+
+    def exits(self):
+        return [o.req.symbol for o in self._orders.values() if not o.req.is_entry]
+
+
+def _left_entering(setup, first, second):
+    """A pair whose legs' orders are both working at the broker, its fills not heard yet."""
+    s = setup(first, second)
+    s.broker = _WaitingBroker(s.prices)
+    s.broker.waiting = {first, second}
+    s.broker.connect()
+    s.executor.broker = s.broker
+    out = s.enter()
+    assert out["ok"] and out["status"] == "ENTERING"
+    s.pid = out["pair_trade_id"]
+    return s
+
+
+def _restart(s, repo, tmp_path):
+    """The app starts again: an executor and a desk that know only what is on record and what the broker tells."""
+    s.executor = Executor(s.broker, repo, EXECUTION, bus=SILENT, venue=VENUE)
+    s.executor.adopt_working_orders()
+    s.desk = PairDesk(repo, PairsCfg(), tmp_path / "none.json", bus=SILENT)
+
+
+def _legs(repo, pid):
+    return {t["symbol"]: t for t in repo.trades_for_pair(pid)}
+
+
+def test_legs_that_filled_while_the_app_was_off_are_booked_as_legs_of_their_pair(setup, repo, tmp_path):
+    s = _left_entering(setup, "PRA", "PRB")
+    s.broker.let("PRA", "PRB")                                                   # the app is off
+    _restart(s, repo, tmp_path)
+    s.executor.sync_open_orders()
+    legs = _legs(repo, s.pid)
+    assert {k: (t["side"], t["quantity"]) for k, t in legs.items()} == {
+        "PRA": ("LONG", _held(s, "PRA")), "PRB": ("SHORT", -_held(s, "PRB"))}
+    assert all(t["stop_price"] is None and t["target_price"] is None and not t["managed_exit"] for t in legs.values())
+    assert [t for t in repo.open_trades() if t["symbol"] in ("PRA", "PRB") and not t["pair_id"]] == []
+
+
+def test_legs_taken_over_still_working_are_booked_as_legs_of_their_pair_when_they_fill(setup, repo, tmp_path):
+    s = _left_entering(setup, "PRC", "PRD")
+    _restart(s, repo, tmp_path)
+    assert {(w["symbol"], w["pair_id"]) for w in s.executor.working_entries()} == {("PRC", s.pid), ("PRD", s.pid)}
+    s.executor.sync_open_orders()
+    assert _legs(repo, s.pid) == {}
+    s.broker.let("PRC", "PRD")
+    s.executor.sync_open_orders()
+    legs = _legs(repo, s.pid)
+    assert sorted(legs) == ["PRC", "PRD"] and all(t["stop_price"] is None for t in legs.values())
+
+
 def test_an_error_after_a_leg_filled_leaves_no_shares_behind(setup, repo, monkeypatch):
     s = setup("PDN", "PDO")
     book = s.executor._open_trade

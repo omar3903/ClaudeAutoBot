@@ -1118,6 +1118,7 @@ def _exit_fills(s, trade_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
 # --------------------------------------------------------------------------- #
 def _play_row(p: Play) -> PlayLog:
+    pair = {"pair_id": p.pair_id} if p.pair_id else {}
     return PlayLog(
         id=p.id, scan_run_id=p.scan_run_id, created_at=_naive(p.created_at),
         symbol=p.symbol, sector=getattr(p, "sector", "") or "",
@@ -1126,9 +1127,10 @@ def _play_row(p: Play) -> PlayLog:
         reward_risk=p.reward_risk, confidence=p.confidence, score=p.score,
         suggested_qty=p.suggested_qty, dollar_risk=p.dollar_risk, notional=p.notional,
         rationale=p.rationale[:400], explanation=p.explanation,
-        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on
+        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on - and a pair
+        # leg's keeps its pair, without which its shares would be booked as a trade of their own
         evidence={**(p.evidence or {}), "expected_hold": [float(p.expected_hold_typical or 0.0),
-                                                          float(p.expected_hold_max or 0.0)]},
+                                                          float(p.expected_hold_max or 0.0)], **pair},
         tags=p.tags, noise=list(p.noise), confirmations=int(p.confirmations),
         probability=float(getattr(p, "probability", 0.5) or 0.0),
         status=p.status.value if hasattr(p.status, "value") else str(p.status),

@@ -462,8 +462,8 @@ class Executor(ProtectiveStops):
         record yet). Anything that limits positions has to count these too, or a slow fill gets doubled up.
         ``notional`` and ``risk`` are at the price the entry was sized at (_sized_at): the limit the last look
         re-priced it to, if it did - as it was sent, whatever its play is sized at since. ``pair_leg``: one leg of a
-        pair trade, whose stop - and so its ``risk`` - is a placeholder. ``filled``: the shares the broker has said it
-        bought so far; ``calling_off``: why the app has asked for its cancel, "" when it hasn't."""
+        pair trade (``pair_id``), whose stop - and so its ``risk`` - is a placeholder. ``filled``: the shares the
+        broker has said it bought so far; ``calling_off``: why the app has asked for its cancel, "" when it hasn't."""
         out = []
         for p in self._sent():
             if p.kind != "entry":
@@ -472,7 +472,7 @@ class Executor(ProtectiveStops):
             out.append({"order_id": p.order_id, "play_id": p.play.id, "symbol": p.play.symbol,
                         "strategy": p.play.strategy, "timeframe": p.play.timeframe.value,
                         "qty": p.qty, "notional": price * p.qty, "risk": per_share * p.qty,
-                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play),
+                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play), "pair_id": p.play.pair_id,
                         "filled": p.filled_seen, "calling_off": p.expired})
         return out
 
@@ -663,8 +663,8 @@ class Executor(ProtectiveStops):
         its trade through the same booking as a fill heard live, so the position gets its stop on the next pass.
         Looked for once, when the broker is connected, past its re-sync after the connect, and its orders,
         executions and account could be read - a read that failed is no "none": the look is tried again every
-        ENTRY_LOOK_RETRY_S. Pair legs are left to the desk: the play log doesn't keep their pair. Returns the trades
-        booked."""
+        ENTRY_LOOK_RETRY_S. A pair's leg is booked as a leg of its pair, with no stop of its own: the desk waits for
+        this look, then keeps the pair on or takes it off (PairDesk.sync). Returns the trades booked."""
         if (getattr(self.broker, "is_connected", True) is False or self._broker_resyncing()
                 or time.monotonic() < self._entries_retry_at):
             return []                                   # looked for once it is connected and its lists have reloaded
@@ -679,7 +679,10 @@ class Executor(ProtectiveStops):
             self._entries_retry_at = time.monotonic() + self.ENTRY_LOOK_RETRY_S
             return []
         followed = {p.play.id for p in self._sent() if p.kind == "entry"}
-        rows = [r for r in rows if r["id"] not in followed and "pair-leg" not in (r.get("tags") or [])]
+        # (a leg sent before its row kept its pair is left alone: booked as a trade of its own, it would get the stop
+        # its play carries, a placeholder)
+        rows = [r for r in rows if r["id"] not in followed
+                and ("pair-leg" not in (r.get("tags") or []) or _pair_of(r))]
         working = self._working_or_none() if rows else []
         fills = self._executions(None) if rows else []
         if working is None or fills is None:
@@ -2000,7 +2003,13 @@ def _play_from_row(row: dict) -> Play:
                 entry=float(row["entry"] or 0), stop=float(row["stop"] or 0),
                 targets=[float(x) for x in (row.get("targets") or [])],
                 confidence=float(row.get("confidence") or 0.5), sector=row.get("sector") or "",
-                tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED)
+                tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED, pair_id=_pair_of(row))
+
+
+def _pair_of(row: dict) -> Optional[str]:
+    """The pair trade the play of a play-log row is a leg of (Repository.record_play keeps it with the row's evidence),
+    None for any other play."""
+    return (row.get("evidence") or {}).get("pair_id") or None
 
 
 def _context_from_row(row: dict) -> Optional[Dict[str, Any]]:
