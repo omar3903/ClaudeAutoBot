@@ -423,6 +423,22 @@ def test_a_leg_still_working_at_the_start_gets_its_time_to_fill(setup, repo, tmp
     assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
 
 
+def test_a_leg_the_first_list_of_orders_left_out_is_taken_over_once_it_shows(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSX", "PSY")
+    s.broker.let("PSX")
+    listed = s.broker.list_orders
+    monkeypatch.setattr(s.broker, "list_orders", lambda status=None: [])         # just connected: still reloading
+    _restart(s, repo, tmp_path)
+    monkeypatch.setattr(s.broker, "list_orders", listed)
+    _passes(s, 1)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    _passes(s)
+    assert [w["symbol"] for w in s.executor.working_entries()] == ["PSY"] and s.broker.exits() == []
+    s.broker.let("PSY")
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
 def test_a_leg_still_working_after_that_time_is_called_off_and_the_other_closed(setup, repo, tmp_path, monkeypatch):
     s = _left_entering(setup, "PSI", "PSJ")
     s.broker.let("PSJ")

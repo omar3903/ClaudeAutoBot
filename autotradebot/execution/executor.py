@@ -698,7 +698,10 @@ class Executor(ProtectiveStops):
         working_for, found = {o.tag for o in working}, []
         for row in rows:
             if row["id"] in working_for:
-                continue                                # still working: followed once it is taken over
+                # still working, with nobody following it: the list it was to be taken over from, just after the
+                # connect, didn't show it yet - taken over at the next order sync
+                self._adopt_due = True
+                continue
             side = Side(row["side"])
             mine = [f for f in fills if (getattr(f, "tag", "") or "") == row["id"] and f.side is side
                     and f.symbol == row["symbol"]]
