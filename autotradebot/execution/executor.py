@@ -416,7 +416,7 @@ class Executor(ProtectiveStops):
         """Call off the entry orders still working for one play - a pair leg whose other leg failed - each followed to
         its end (_call_off_entry), its play marked called off. A leg is a market order: at IBKR it has mostly filled by
         now, the app only hasn't heard yet - and what it bought is booked as the broker says so, a leg whose pair is
-        over, which the desk closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would
+        over, which the desk closes at its next pass (PairDesk._close_left_over). Let go instead, its shares would
         stay at the broker with no record, no stop and no exit. A leg that filled whose booking the database refused so
         far has nothing to cancel, and is followed to its booking the same way. (A leg whose shares the desk closes as
         shares without a record - _flatten - is taken off the books by that close: _unwound.)"""

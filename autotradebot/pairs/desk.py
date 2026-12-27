@@ -430,7 +430,8 @@ class PairDesk:
 
     def _unwind(self, executor, plays: Iterable[Play]) -> None:
         """Take the legs off again. One the app hasn't heard filled yet - at IBKR a send never comes back filled - is
-        called off and followed: what it bought is booked when the broker says so, and closed then (manage)."""
+        called off and followed: what it bought is booked when the broker says so, and closed then (_close_left_over),
+        as is a leg whose close is refused here."""
         for p in plays:
             if p.trade_id:
                 executor.close_trade(p.trade_id, reason="pair-unwind")
