@@ -566,6 +566,18 @@ def test_two_records_in_one_stock_each_get_what_their_own_orders_filled():
         ("t1", "70", 5), ("t2", "80", 4)]
 
 
+def test_an_exit_in_the_first_minute_doesnt_wait_for_shares_another_records_target_is_seen_to_have_sold():
+    broker, repo, ex, fills = _back_on(held=10, fills=[])                      # t1: ten shares, five of them sold...
+    repo.t["t1"]["quantity"] = 5                                               # ...and booked, before the app closed
+    repo.t["t2"] = _trade(id="t2", target_price=104.0, target2_price=110.0, initial_quantity=10)
+    broker.live["80"] = OrderResult(order_id="80", status="SUBMITTED", symbol="AAA", submitted_qty=5, side=Side.SHORT,
+                                    tag="stop:t2", order_type="STOP", stop_price=98.0)
+    fills.append(_sold(5, order_id="81", tag="tgt:t2"))                        # t2's sold five of its ten since
+    assert ex.close_trade("t1", reason="manual")["ok"]
+    assert [(o.client_tag, o.quantity) for o in broker.exits()] == [("exit:t1", 5)]
+    assert [(t["id"], t["quantity"]) for t in repo.open_trades()] == [("t1", 5), ("t2", 5)]
+
+
 def test_nothing_is_booked_from_an_order_that_may_still_work_before_the_brokers_list_shows_the_trades_orders():
     broker, repo, ex, fills = _back_on(held=8, fills=[_sold(2)], submitted_qty=8)
     target = OrderResult(order_id="71", status="SUBMITTED", symbol="AAA", submitted_qty=5, filled_qty=2,

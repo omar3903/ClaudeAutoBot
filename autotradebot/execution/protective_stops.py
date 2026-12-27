@@ -672,7 +672,8 @@ class ProtectiveStops:
         they, or the ``working`` orders, couldn't be) and why the exit must wait - "" when it may go on. A whole exit
         goes on in the same call, for what the record then holds. A part of the position (``qty``: the first target's)
         waits for its next try once something was booked: its size, and the stop and target it leaves the rest with,
-        were worked out from the record as it was."""
+        were worked out from the record as it was. What the stock's other records' orders filled is booked along with
+        it: whether shares on record are missing from the account is asked of all of them together (_too_soon)."""
         tid = t["id"]
         if (tid in self._fills_looked or t.get("pair_id")
                 or not getattr(self.broker, "supports_native_stop", False)):
@@ -680,7 +681,16 @@ class ProtectiveStops:
         part = qty is not None and 0 < float(qty) < abs(float(t["quantity"])) - 1e-9
         executions = (self._executions(t["symbol"], timeout=self.UNSEEN_READ_TIMEOUT_S) if working is not None
                       else None)
-        if executions is not None and self._book_unseen_fills(t, working, executions):
+        if executions is None:
+            return t, None, ""
+        for other in self.repo.open_trades():
+            if (other["symbol"] == t["symbol"] and other["id"] != tid and not other.get("pair_id")
+                    and (other.get("broker") or "paper") == self.venue and not other.get("other_account")):
+                try:
+                    self._book_unseen_fills(other, working, executions)
+                except BookingFailed:
+                    pass                                 # (said as it failed) booked on a later look; this one goes on
+        if self._book_unseen_fills(t, working, executions):
             t = self.repo.get_trade(tid) or t
             if part:
                 return t, executions, ("An order of this position filled while the app wasn't following it - booked. "
