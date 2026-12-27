@@ -1499,6 +1499,10 @@ class IbkrBroker(BrokerAdapter):
         return self._result(t, str(order_id))
 
     def list_orders(self, status: Optional[str] = None) -> List[OrderResult]:
+        """The orders of the account connected here. IBKR lists those of every account of the login, each with its
+        account: one in another account buys or sells the shares held there, so it is left out and nobody up from here
+        can take it for an order of this one. An order that names no account, or that is listed before the account
+        connected is known, is kept."""
         if not self.is_connected:
             # no list at all - an empty one would read as "nothing is working" beside a stop that rests
             raise AuthError("IBKR not connected")
@@ -1506,11 +1510,17 @@ class IbkrBroker(BrokerAdapter):
             trades = self._open_orders()
         else:
             trades = self._session.call(lambda ib: list(ib.trades()), timeout=8) or []
-        results = [self._result(t) for t in trades]
+        results = [self._result(t) for t in trades if not self._in_other_account(t)]
         return [r for r in results if not status or status.upper() in (r.status, "OPEN", "WORKING")]
 
+    def _in_other_account(self, t) -> bool:
+        """The order's account and the one connected here are both known, and differ."""
+        account = str(getattr(t.order, "account", "") or "")
+        return bool(account and self.account_id and account != self.account_id)
+
     def _open_orders(self) -> list:
-        """Every open order on the account, including ones an earlier run of the app left working.
+        """Every open order of the login - of its other accounts too, which list_orders leaves out - including ones
+        an earlier run of the app left working.
 
         One request at a time: ib_async keeps a single slot for it, so a second request sent while the
         first is still being answered leaves the first waiting for an answer that never comes, and can

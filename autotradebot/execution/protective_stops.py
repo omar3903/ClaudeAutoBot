@@ -426,8 +426,8 @@ class ProtectiveStops:
         """Make the broker's resting orders match the trade records: place, resize, move, cancel."""
         if not self.native_stops_on() or getattr(self.broker, "is_connected", True) is False:
             return
-        # one opened in another account than the one connected now rests nothing here - and keeps what rests there: IBKR
-        # lists the orders of every account of the login, so its stop stays among the open trades' (open_ids). Nor is it
+        # one opened in another account than the one connected now rests nothing here - and keeps what rests there: a stop
+        # of its that the broker lists without naming its account stays among the open trades' (open_ids). Nor is it
         # weighed against the shares this account holds (_fit_to_shares)
         records, away = self._open_by_account()
         trades = [t for t in records if not t.get("pair_id")]
@@ -828,8 +828,9 @@ class ProtectiveStops:
         for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
         earlier in this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders
         of other records that this run doesn't follow - an earlier run's, not taken over yet. A record on the
-        other side of the stock is no claim on these shares, nor is one opened in another account - IBKR lists the
-        orders of every account of the login; one that can't be read is counted, the cautious way."""
+        other side of the stock is no claim on these shares, nor is one opened in another account (the broker's list
+        leaves out that account's orders, but for one that names no account); one that can't be read is counted, the
+        cautious way."""
         stops: Dict[str, float] = {}
         targets: Dict[str, float] = {}
         for other, st in list(self._stops.items()):

@@ -304,7 +304,14 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   until the first is connected again. Their shares and their orders aren't counted
   as the connected account's either: a position it holds in the same stock keeps
   its own record, stop and exit, and Autopilot's limits count only the positions
-  in the connected account. A record from before the account was kept
+  in the connected account. IBKR lists the working orders of every account of the
+  login, each with its account, and the app looks only at the connected one's: an
+  order of another account, one you placed there by hand included, isn't in Active
+  orders, isn't cancelled, and is never taken for an exit or an entry of this one.
+  An entry still working there is followed again once that account is connected; one
+  that filled meanwhile gets its record and its stop then, if it filled that day
+  (IBKR lists only the current day's executions) - later, its shares show as held
+  without a record. A record from before the account was kept
   gets it as soon as the connected account is seen to hold its shares; until then
   it is taken for that account's, unless other open records are another account's.
 - Before any exit the app asks the broker what it actually holds. If the
@@ -747,7 +754,8 @@ are closed like any other position. The banner names the stocks it waits for. Wh
 after the last position is out (IB Gateway is down, say), the app shuts down with a warning that names the order: it
 may still be live at the broker, so check it in TWS or IBKR Mobile and cancel it there.
 
-The Active orders tab has **Cancel working orders**: every working entry, exit and stray order is cancelled;
+The Active orders tab has **Cancel working orders**: every working entry, exit and stray order in the account
+orders go to is cancelled;
 the stops protecting open positions stay (close the position and its stop goes with it).
 
 While it closes out, a red banner shows what's left and the app is **locked**:

@@ -551,8 +551,9 @@ class Executor(ProtectiveStops):
         An exit is matched to its open trade by its tag, or else by symbol, direction
         and share count. Extra copies of an exit the app itself sent - more shares
         than the open trades hold - are cancelled. An entry is matched to its play by
-        its tag. The exit of a trade opened in another account - IBKR lists the orders
-        of every account of the login - is left alone.
+        its tag. The orders of another account of the login aren't among those listed
+        (IbkrBroker.list_orders); one that came without its account and is the exit
+        of a trade opened in another one is left alone too.
 
         A broker whose orders can't be listed has told us nothing, not that none are
         working: each order sync tries again until the list comes back.
@@ -1179,9 +1180,9 @@ class Executor(ProtectiveStops):
         return self._exits_left(symbol) + _closing_left(working, symbol, side, skip=skip)
 
     def _exits_elsewhere(self, o: OrderResult) -> bool:
-        """Whether ``o`` is the app's exit of a trade opened in another account than the one connected now: IBKR lists
-        the orders of every account of the login. One whose record can't be read is taken for this account's, the
-        cautious way."""
+        """Whether ``o`` is the app's exit of a trade opened in another account than the one connected now. The broker's
+        list leaves out the orders of another account by the account each names; this tells one that came without its
+        account by its trade's record. One whose record can't be read is taken for this account's, the cautious way."""
         if not o.tag.startswith("exit:"):
             return False
         try:

@@ -1075,6 +1075,22 @@ class IbOrders:
         self._log(trade, status)
 
 
+def test_the_orders_of_the_logins_other_accounts_are_left_out(broker):
+    orders = IbOrders(broker._session.ib)
+    for symbol in ("AAA", "BBB", "CCC"):
+        broker.place_order(OrderRequest(symbol=symbol, side=Side.LONG, quantity=5, order_type=OrderType.LIMIT,
+                                        limit_price=10.0))
+    assert [t.order.account for t in orders.book.values()] == ["DU111111"] * 3
+    orders.book[2].order.account, orders.book[3].order.account = "DU222222", ""
+    for status in ("WORKING", None):
+        assert [o.symbol for o in broker.list_orders(status)] == ["AAA", "CCC"]     # one that names none is kept
+    for oid in (1, 2, 3):
+        orders.status(oid, "Filled", 5, 10.0)
+    assert [o.symbol for o in broker.list_orders("FILLED")] == ["AAA", "CCC"]
+    broker.account_id = ""                                                      # not known which one is connected
+    assert [o.symbol for o in broker.list_orders("FILLED")] == ["AAA", "BBB", "CCC"]
+
+
 def _resting_stop(broker, qty=10, price=98.5):
     return broker.place_order(OrderRequest(symbol="AAA", side=Side.SHORT, quantity=qty, order_type=OrderType.STOP,
                                            stop_price=price, tif=TimeInForce.GTC, is_entry=False,

@@ -27,7 +27,7 @@ from autotradebot.persistence.db import session_scope
 from autotradebot.persistence.models_orm import Trade
 from autotradebot.util import clock
 from test_engine import _open, _play
-from test_ibkr_adapter import FakeIB, FakeSession
+from test_ibkr_adapter import FakeIB, FakeSession, _Finished
 
 FIRST, SECOND = "DU1110001", "DU2220002"
 
@@ -37,6 +37,7 @@ class TwoAccounts(FakeIB):
 
     logged_in = [FIRST, SECOND]
     holdings = {}                                   # account -> [(symbol, shares)]
+    working = []                                    # the orders IBKR lists as working, whichever account they are in
 
     def managedAccounts(self):
         return list(type(self).logged_in)
@@ -50,6 +51,9 @@ class TwoAccounts(FakeIB):
 
     def trades(self):
         return []
+
+    def reqAllOpenOrdersAsync(self):
+        return _Finished(list(type(self).working))
 
     async def reqExecutionsAsync(self, wanted):
         return []
@@ -309,6 +313,94 @@ def test_a_position_is_exited_beside_the_exit_of_another_account(engine, monkeyp
     r = engine.executor.close_trade(mine)
     assert r["ok"], r["reason"]
     assert [(o.tag, o.submitted_qty) for o in orders.sent] == [(f"exit:{mine}", 5)] and orders.cancelled == []
+
+
+# ---------------------------------------------------------------- orders no record tells the account of
+def _listed(order_id, account, tag, qty, side="SELL", stop=0.0, client_id=0):
+    """An order as IBKR lists it, with the account it is in. ``client_id``: the app's own, or 0 for one sent in TWS."""
+    return SimpleNamespace(
+        contract=SimpleNamespace(symbol="AAA"), fills=[], log=[],
+        order=SimpleNamespace(orderId=order_id, permId=order_id, clientId=client_id, account=account, action=side,
+                              totalQuantity=qty, orderType="STP" if stop else "MKT", orderRef=tag, auxPrice=stop,
+                              lmtPrice=0.0, tif="GTC", parentId=0),
+        orderStatus=SimpleNamespace(status="Submitted", filled=0.0, avgFillPrice=0.0, permId=order_id))
+
+
+def _both_hold(engine, monkeypatch, side, *orders):
+    """5 AAA in each of the two accounts, on record, the second one connected - with ``orders`` working. Returns the
+    second one's trade, the orders sent from here on (their tag and shares), and the ones cancelled."""
+    sign = 1.0 if side is Side.LONG else -1.0
+    _opened(engine, side=side)
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0 * sign)], SECOND: [("AAA", 5.0 * sign)]})
+    engine.repo.accounts["ibkr-paper"] = SECOND
+    mine = _opened(engine, side=side)
+    engine.repo.accounts["ibkr-paper"] = FIRST
+    monkeypatch.setattr(TwoAccounts, "working", list(orders))
+    cancelled = []
+    monkeypatch.setattr(adapter.IbkrBroker, "cancel_order", lambda self, oid: cancelled.append(oid))
+    _log_in(engine, monkeypatch, SECOND)
+    engine._broker.connected_since -= 120
+    engine._refresh_account()
+    monkeypatch.setattr(engine.executor, "_exchange_closed", lambda: None)
+    return mine, lambda: [(o.orderRef, o.totalQuantity) for _, o in engine._broker._session.ib.placed], cancelled
+
+
+@pytest.mark.parametrize("side, closing, stop", [(Side.LONG, "SELL", 95.0), (Side.SHORT, "BUY", 105.0)])
+@pytest.mark.parametrize("tag, qty, kind", [("unwind:AAA", 3, "MKT"), ("unwind:AAA", 5, "MKT"), ("", 5, "STP")])
+def test_orders_of_another_account_that_name_no_trade_stand_in_the_way_of_nothing_here(
+        engine, monkeypatch, side, closing, stop, tag, qty, kind):
+    # the close of its shares without a record, and a stop placed there by hand for as many shares as are held here
+    away = _listed(7, FIRST, tag, qty, closing, stop=stop if kind == "STP" else 0.0)
+    mine, sent, cancelled = _both_hold(engine, monkeypatch, side, away)
+    assert engine.executor.pending_exit_trade_ids() == set()                # not taken over as this trade's exit
+    engine.executor._protect_positions()
+    assert (f"stop:{mine}", 5) in sent() and engine.executor.unprotected() == []
+    r = engine.executor.close_trade(mine)
+    assert r["ok"] and sent()[-1] == (f"exit:{mine}", 5), r
+    assert "7" not in cancelled
+    assert engine.active_orders(0)["orders"] == []                          # nor is it among this account's orders
+    engine.cancel_working_orders()
+    assert "7" not in cancelled
+
+
+def test_connecting_an_account_leaves_the_waiting_close_of_another_one_working(engine, monkeypatch):
+    # 8 shares without a record being closed there: more than the 5 on record here, so no copy of an exit of these
+    away = _listed(7, FIRST, "unwind:AAA", 8, client_id=engine._broker.client_id)
+    _, _, cancelled = _both_hold(engine, monkeypatch, Side.LONG, away)
+    assert cancelled == []
+
+
+@pytest.mark.parametrize("account", [SECOND, ""])
+def test_an_order_of_this_account_or_of_none_known_is_weighed_as_before(engine, monkeypatch, account):
+    mine, sent, _ = _both_hold(engine, monkeypatch, Side.LONG, _listed(7, account, "", 5, stop=95.0))
+    assert engine.executor.pending_exit_trade_ids() == {mine}
+    engine.executor._protect_positions()
+    assert sent() == []
+
+
+@pytest.mark.parametrize("side, action", [(Side.LONG, "BUY"), (Side.SHORT, "SELL")])
+def test_an_entry_working_in_another_account_waits_for_that_account(engine, monkeypatch, side, action):
+    play = _play("AAA", side)
+    engine.repo.record_play(play)
+    engine.repo.set_play_status(play.id, "SUBMITTED")
+    monkeypatch.setattr(TwoAccounts, "holdings", {})
+    monkeypatch.setattr(TwoAccounts, "working", [_listed(7, FIRST, play.id, 5, action)])
+    _log_in(engine, monkeypatch, SECOND)
+    assert engine.working_entries() == []                                   # booked here, it would be a record of none
+    _log_in(engine, monkeypatch, FIRST)
+    assert [w["play_id"] for w in engine.working_entries()] == [play.id]    # followed again where it works
+    _log_in(engine, monkeypatch, SECOND)
+    monkeypatch.setattr(TwoAccounts, "working", [])                         # it fills there meanwhile
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0 if side is Side.LONG else -5.0)]})
+    fill = SimpleNamespace(tag=play.id, side=side, symbol="AAA", quantity=5.0, price=100.0, order_id="7",
+                           commission=0.0, ts=dt.datetime.now(dt.timezone.utc))
+    monkeypatch.setattr(adapter.IbkrBroker, "get_fills",
+                        lambda self, symbol=None, timeout=0: [fill] if self.account_id == FIRST else [])
+    for account, booked in ((SECOND, []), (FIRST, [("AAA", 5.0, "…0001")])):
+        _log_in(engine, monkeypatch, account)
+        engine._broker.connected_since -= 120
+        engine.executor.sync_open_orders()
+        assert [(t["symbol"], t["quantity"], t["account"]) for t in engine.repo.open_trades()] == booked
 
 
 def test_positions_of_another_account_take_none_of_autopilots_places(engine, monkeypatch):
