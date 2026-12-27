@@ -736,6 +736,33 @@ def test_no_entries_while_the_account_orders_go_to_hasnt_been_read(engine, monke
     assert len([r for r in caplog.records if "skipped the pass" in r.getMessage()]) == 1
 
 
+@pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
+def test_an_entry_that_waited_for_a_switch_isnt_sent_on_what_the_other_account_was_allowed(engine, monkeypatch, side):
+    """The entry of a pass waits for a switch to be over; the stops it passed were the account's before."""
+    _equity(monkeypatch, a0001=100_000.0, a0002=5_000.0)
+    _log_in(engine, monkeypatch, SECOND)
+    _day_trade(engine, 60.0, "BBB")                                         # 200 lost: past what 5,000 may lose
+    _log_in(engine, monkeypatch, FIRST)
+    ap, play, sent = _pass(engine), _play("AAA", side), []
+    engine.board.replace([play], None)
+    monkeypatch.setattr(ap, "_gate", lambda p, equity: None)
+    monkeypatch.setattr(engine, "assess_play", lambda pid: {
+        "ok": True, "can_execute": True, "reasons": [], "order_plan": {}, "order_preview": {"qty": 5, "est_risk": 25.0}})
+    monkeypatch.setattr(engine, "_chase_check", lambda *a, **kw: None)
+    monkeypatch.setattr(engine.executor, "execute_play",
+                        lambda p, account, **kw: sent.append(account.account_id) or {"ok": True, "status": "SUBMITTED"})
+    reserve = ap._reserve
+    monkeypatch.setattr(ap, "_reserve", lambda *a: (reserve(*a), _log_in(engine, monkeypatch, SECOND)))
+    assert ap.consider(engine.board.plays) == [] and sent == []
+    assert ap._count_today == 0 and play.id not in ap._acted                # its slot is free, and it isn't settled
+    monkeypatch.setattr(ap, "_reserve", reserve)
+    assert ap.consider(engine.board.plays) == [] and sent == []
+    assert ap.stopped_for_the_day or ap.rolling_stopped                     # on this account's own loss
+    _log_in(engine, monkeypatch, FIRST)
+    ap._loss_stop_day = ap._rolling_stop_day = ap._rolling_stop_reason = ""
+    assert [a["action"] for a in ap.consider(engine.board.plays)] == ["entered"] and sent == [FIRST]
+
+
 def test_nothing_is_sized_on_the_account_before_while_the_new_one_hasnt_been_read(engine, monkeypatch):
     _equity(monkeypatch, a0001=100_000.0, a0002=5_000.0)
     monkeypatch.setattr(clock, "current_session", lambda *a, **k: clock.Session.REGULAR)

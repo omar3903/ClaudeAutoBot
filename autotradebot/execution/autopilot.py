@@ -250,6 +250,8 @@ class AutoPilot:
         #: first to find the account changed, or be reading the trades of the one before as it does
         self._figures_of: Optional[tuple] = None
         self._figures_lock = threading.Lock()
+        #: the account the entry being sent was judged for (still_judged_for), while it is
+        self._sending_for: Optional[tuple] = None
         self._entries_at: List[float] = []      # monotonic times of the latest entries, for the per-cycle cap
         #: (monotonic time read, {strategy: replayed record}) - the dashboard's rows share one read (_board_record)
         self._record_cache: Optional[tuple] = None
@@ -644,6 +646,11 @@ class AutoPilot:
         switch until the new account has been read: its trades would be judged against the equity of the one before."""
         current = getattr(self.engine, "account_is_current", None)
         return None if callable(current) and not current() else self._trading_account()
+
+    def still_judged_for(self) -> bool:
+        """Whether orders still go to the account Autopilot judged the entry it is sending for. The entry waits for a
+        switch under way (engine.approve_play), and what it passed - the loss stops, the caps - was the other's."""
+        return self._sending_for in (None, self._account_read())
 
     @staticmethod
     def _account_key(of: tuple) -> str:
@@ -1239,6 +1246,7 @@ class AutoPilot:
             # slot back - before approve_play returns. Saved first, so a crash errs on a slot taken
             self._reserve(p.id, kind_of(p.timeframe.value))
             self._persist()
+            self._sending_for = here
             try:
                 out = self.engine.approve_play(p.id, operator="autopilot")
             except Exception:
@@ -1247,6 +1255,14 @@ class AutoPilot:
                 self._auto_play_ids.add(p.id)
                 self._persist()
                 raise
+            finally:
+                self._sending_for = None
+            if out.get("account_changed"):
+                self._release(p.id)                   # nothing went out, and nothing was decided for this account
+                self._persist()
+                self._acted.discard(p.id)
+                self._skip_pass(ordered[i:], self.UNREAD_ACCOUNT)
+                break
             # an entry the broker didn't answer in time (sent_unknown) may be working: counted like one sent, its slot
             # kept - the order syncs look for it, and hand the slot back if it never went out (entry_unfilled)
             if out.get("ok") or out.get("sent_unknown"):

@@ -2989,6 +2989,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             locked = self._locked()
             if locked:
                 return {"ok": False, "reason": locked}
+            if operator == "autopilot" and not self.autopilot.still_judged_for():
+                return {"ok": False, "account_changed": True,
+                        "reason": "orders went to another account while this entry was on its way"}
             if p is None:
                 return {"ok": False, "reason": ("play not found (it may have expired)" if self.board.get(play_id) is None
                                                 else DECIDING)}
