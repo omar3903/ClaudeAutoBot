@@ -2186,7 +2186,9 @@ A leg that filled meanwhile is booked as a leg of the pair; one still working is
 fill. The pair is on when both legs filled, else what still works is called off and what filled is closed - tried
 again every 30 seconds while that is refused, before the open say, pairs switched off or not. Its risk counts toward
 the open risk until nothing of it is held. A connection made afresh while a pair is being entered is handled the same
-way.
+way. IBKR lists only the day's executions, so a leg that filled just after the app stopped can't be booked at a start
+on a later day: while the account holds its shares with no record, the other leg isn't closed, as the two still hedge
+each other - exit them under **Shares without a record** and it is closed within a minute.
 The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. A pair opened in another IBKR account than the one connected - or half entered there, one leg

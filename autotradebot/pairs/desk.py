@@ -76,6 +76,7 @@ class PairDesk:
         self._legs: Dict[str, Tuple[Play, Play]] = {}
         self._entering_at: Dict[str, float] = {}
         self._left_at: Dict[str, float] = {}    # an earlier run's pair -> when its legs were found still working
+        self._loose_said: Set[str] = set()      # the pairs waiting on shares with no record, once said (_unrecorded)
         self._exit_sent_at: Dict[str, float] = {}
         self._lock = threading.RLock()
         self._load()
@@ -208,7 +209,8 @@ class PairDesk:
         meanwhile (Executor.looking_for_entries). Judged before that, a leg the broker holds would look like one that
         never filled: the other would be sold, and that one left behind with no record. Legs found still working then
         get the same two minutes. A pair whose legs are on another venue than the orders go to now, or in another
-        account, waits as it is until that one is connected again: nothing of it can be looked for or closed here."""
+        account, waits as it is until that one is connected again: nothing of it can be looked for or closed here.
+        Nor is a leg closed while the account holds the other's shares with no record of them (_unrecorded)."""
         away = self._away()
         for rec in self.repo.pair_trades(statuses=["ENTERING"]):
             pid = rec["id"]
@@ -216,7 +218,7 @@ class PairDesk:
                 continue
             with executor.lock:         # in one go: no order sync takes a leg over, books it or lets it go in between
                 looking = executor.looking_for_entries(_as_dt(rec["created_at"]))
-                working = [w["play_id"] for w in executor.working_entries() if w["pair_id"] == pid]
+                working = {w["symbol"]: w["play_id"] for w in executor.working_entries() if w["pair_id"] == pid}
                 legs = {t["symbol"]: t for t in self.repo.trades_for_pair(pid)}
             first, second = legs.get(rec["first"]), legs.get(rec["second"])
             if first and second and first["status"] == "OPEN" and second["status"] == "OPEN":
@@ -238,7 +240,15 @@ class PairDesk:
             stale = time.monotonic() - since > ENTRY_TIMEOUT_S
             if not (failed or stale):
                 continue
-            for play_id in working:
+            loose = self._unrecorded(executor, rec, set(legs) | set(working))
+            if loose is None or loose:
+                if loose and pid not in self._loose_said:
+                    self._loose_said.add(pid)
+                    log.warning("pair %s (%s): the account holds %s shares with no record, and the broker's executions "
+                                "don't show the leg's fill - nothing of the pair is closed before they are exited",
+                                pid, rec["pair"], " and ".join(loose))
+                continue
+            for play_id in working.values():
                 executor.cancel_entries_for(play_id)
             for t in (first, second):
                 if t and t["status"] == "OPEN":
@@ -246,6 +256,26 @@ class PairDesk:
             self._fail(pid, "One leg didn't fill, so the other is being closed again." if failed else
                        "The legs didn't both fill in time, so what did fill is being closed again.")
         self._close_left_over(executor)
+
+    @staticmethod
+    def _unrecorded(executor, rec: Mapping[str, Any], known: Set[str]) -> Optional[List[str]]:
+        """The stocks of an entering pair whose leg has neither a record nor an order followed (not among ``known``)
+        though the account holds shares of it, on the leg's side, that no record explains; None when that can't be read.
+        The leg filled and the broker's executions no longer say so: IBKR lists only the day's, and the app was started
+        on a later one. Closing the other leg then would leave these shares alone. They hedge it while both are held,
+        and it is closed once they have been exited (Shares without a record)."""
+        long_first = rec["side"] == LONG_SPREAD
+        out = []
+        for symbol, side in ((rec["first"], "LONG" if long_first else "SHORT"),
+                             (rec["second"], "SHORT" if long_first else "LONG")):
+            if symbol in known:
+                continue
+            held = executor.held_beyond_records(symbol, side)
+            if held is None:
+                return None
+            if held > 1e-9:
+                out.append(symbol)
+        return out
 
     def _close_left_over(self, executor) -> None:
         """Close the legs whose pair is over or never came together: one booked after its pair was given up, and one
@@ -419,6 +449,7 @@ class PairDesk:
             self._legs.pop(pid, None)
             self._entering_at.pop(pid, None)
             self._left_at.pop(pid, None)
+            self._loose_said.discard(pid)
 
     # ------------------------------------------------------------------ what the dashboard shows
     def trade_rows(self, prices: Mapping[str, float], closes: Closes, statuses: List[str] = ACTIVE,

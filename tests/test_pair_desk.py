@@ -376,6 +376,28 @@ def test_a_pair_waits_for_as_long_as_what_filled_while_the_app_was_off_cant_be_r
     assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
 
 
+def test_a_leg_isnt_sold_while_the_account_holds_the_others_shares_with_no_record_of_them(
+        setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSV", "PSW")
+    s.broker.let("PSV")
+    s.executor.sync_open_orders()                                                # one leg booked, then the app stops
+    s.broker.let("PSW")
+    monkeypatch.setattr(s.broker, "get_fills", lambda *a, **k: [])               # started another day: IBKR lists today's
+    _restart(s, repo, tmp_path)
+    account = s.broker.get_account
+
+    def unread():
+        raise BrokerError("no answer in time")
+
+    for read in (account, unread, account):                                      # (not known isn't "none held")
+        monkeypatch.setattr(s.broker, "get_account", read)
+        _passes(s)
+        assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    assert s.executor.flatten_untracked("PSW", "SHORT", -_held(s, "PSW"))        # its own Exit on the dashboard
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSV") == _held(s, "PSW") == 0
+
+
 @pytest.mark.parametrize("gone, held", [("PSE", "PSF"), ("PSF", "PSE")])
 def test_what_filled_is_closed_when_the_other_leg_ended_while_the_app_was_off(setup, repo, tmp_path, gone, held):
     s = _left_entering(setup, "PSE", "PSF")

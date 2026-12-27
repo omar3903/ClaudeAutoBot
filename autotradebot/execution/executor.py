@@ -355,6 +355,11 @@ class Executor(ProtectiveStops):
                 (away if t.get("other_account") else here).append(t)
         return here, away
 
+    def held_beyond_records(self, symbol: str, position_side: str) -> Optional[float]:
+        """How many shares of ``symbol`` the account holds on ``position_side`` (LONG or SHORT) that no open record
+        explains - for the pairs desk; None when the account or the records can't be read."""
+        return self._held_beyond_records(symbol, position_side, self._held_quantity(symbol))
+
     def _held_beyond_records(self, symbol: str, position_side: str, held: Optional[float]) -> Optional[float]:
         """How many of the ``held`` shares of ``symbol`` (signed, _held_quantity) on ``position_side`` are beyond this
         account's open records of that side (negative when it holds fewer), or None when the account or the records
