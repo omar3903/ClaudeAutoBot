@@ -612,6 +612,18 @@ def test_a_restart_on_another_account_isnt_measured_against_the_first_ones_best_
     assert FIRST not in text and SECOND not in text                         # the file shows the end of an account only
 
 
+def test_a_new_best_gain_is_saved_as_it_is_made(engine, monkeypatch):
+    saves, write = [], engine.runtime.write
+    monkeypatch.setattr(engine.runtime, "write", lambda payload: (saves.append(payload), write(payload)))
+    _day_trade(engine, 160.0)
+    ap = _pass(engine)
+    [(whose, best)] = engine.runtime.read()["autopilot"]["day_peaks"].items()       # should the app stop here
+    assert whose == "ibkr-paper …0001" and best == 300.0 and len(saves) == 1
+    ap._realized = (float("-inf"), 0.0)
+    ap.consider({})
+    assert len(saves) == 1                                                          # not on every pass
+
+
 def test_a_restart_on_the_same_account_keeps_its_best_gain_of_the_day(engine, restart):
     _day_trade(engine, 160.0)
     _pass(engine)

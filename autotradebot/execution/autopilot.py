@@ -1564,7 +1564,10 @@ class AutoPilot:
         with self._figures_lock:
             day = self._realized_day               # read with it - and of the same account, as its best is
             whose = self._account_key(self._figures_of or self._trading_account())
-            peak = self._peaks[whose] = max(self._peaks.get(whose, 0.0), day)
+            before = self._peaks.get(whose, 0.0)
+            peak = self._peaks[whose] = max(before, day)
+        if peak > before:
+            self._persist()                        # a restart measures from it, however the app stopped
         if self.max_daily_loss_pct > 0:
             limit = equity * self.max_daily_loss_pct / 100.0
             open_losses = self._open_losses(fresh=True)    # read after the closed trades: never both sides of a close

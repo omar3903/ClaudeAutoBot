@@ -426,9 +426,9 @@ class ProtectiveStops:
         """Make the broker's resting orders match the trade records: place, resize, move, cancel."""
         if not self.native_stops_on() or getattr(self.broker, "is_connected", True) is False:
             return
-        # one opened in another account than the one connected now rests nothing here - and keeps what rests there: a stop
-        # of its that the broker lists without naming its account stays among the open trades' (open_ids). Nor is it
-        # weighed against the shares this account holds (_fit_to_shares)
+        # one opened in another account than the one connected now rests nothing here - and keeps what rests there: a
+        # stop of its that the broker lists without naming its account stays among the open trades' (open_ids). Nor is
+        # it weighed against the shares this account holds (_fit_to_shares)
         records, away = self._open_by_account()
         trades = [t for t in records if not t.get("pair_id")]
         open_ids = {t["id"] for t in trades + away if not t.get("pair_id")}
