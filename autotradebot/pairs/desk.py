@@ -163,6 +163,8 @@ class PairDesk:
             return _no("The position size rounds to zero: " + "; ".join(size.caps))
         side = LONG_SPREAD if wanted == "enter_long" else SHORT_SPREAD
         pid = f"pair_{uuid.uuid4().hex[:12]}"
+        with self._lock:                                # before it's on record: sync, on its own thread, would take a
+            self._entering_at[pid] = time.monotonic()   # pair without a time for one an earlier run left half entered
         self.repo.create_pair_trade({
             "id": pid, "pair": m.id, "first": m.first, "second": m.second, "side": side, "status": "ENTERING",
             "venue": venue, "by": by, "hedge": m.hedge, "lookback": m.lookback, "half_life": m.half_life,

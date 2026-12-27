@@ -106,6 +106,25 @@ def test_both_legs_go_on_together_and_the_exit_manager_leaves_them_to_the_desk(s
     s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
 
 
+def test_a_check_between_the_two_orders_leaves_the_pair_to_go_on(setup, repo, monkeypatch):
+    # the desk's own pass runs on another thread than a click on Enter, so it can come in between the two sends
+    s = setup("PEA", "PEB")
+    send, sent = s.desk._send, []
+
+    def send_with_a_pass_after_the_first(executor, leg, account):
+        out = send(executor, leg, account)
+        sent.append(leg.symbol)
+        if len(sent) == 1:
+            s.desk.sync(executor)
+        return out
+
+    monkeypatch.setattr(s.desk, "_send", send_with_a_pass_after_the_first)
+    out = s.enter()
+    rec = _record(repo, out["pair_trade_id"])
+    assert sent == ["PEA", "PEB"] and rec["status"] == "OPEN", rec["notes"]
+    assert [t["status"] for t in repo.trades_for_pair(rec["id"])] == ["OPEN", "OPEN"]
+
+
 def test_back_at_the_mean_both_legs_come_off_and_the_pair_books_its_result_in_r(setup, repo):
     s = setup("PDC", "PDD")
     pid = s.enter()["pair_trade_id"]
