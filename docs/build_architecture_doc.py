@@ -1275,13 +1275,14 @@ def build() -> str:
       'plain dicts, so the rest of the app never touches ORM objects.</p>')
     A(fig_er())
     A(table(["Table", "One row is", "Written by"], [
-        ("scan_runs", "one scan (full, cycle, fast, wide, close) with its timings and counts; the gap check and the "
-         "15-second re-check of the plays leave no row",
+        ("scan_runs", "one scan (full, cycle, fast, wide, close) with its timings and counts, and one more for each "
+         "hundred stocks of a wide scan; the gap check and the 15-second re-check of the plays leave no row",
          "engine._run_scan -> repo.record_scan"),
         ("play_logs", "one play shown on the board, with its decision (approved, rejected, auto), what became "
          "of it once sent (SUBMITTED, FILLED, CANCELED/ERROR with evidence.entry_outcome) and why Autopilot refused "
          "it at the assessment or the last look (evidence.autopilot_refused), and the first "
-         "check or cap that turned it away in the session, by a short key (evidence.autopilot_first_refusal)",
+         "check or cap that turned it away in the session, by a short key (evidence.autopilot_first_refusal); the "
+         "long explanation and the little chart only once it is taken",
          "repo.record_scan / record_play / set_play_status / settle_play / note_refusal / note_first_refusals"),
         ("trades", "one position from entry to exit, including partial exits (banked_pl), the R multiple, the "
          "play's features at the decision (entry_context) and what the fills cost: decision_price, spread_bps, "
