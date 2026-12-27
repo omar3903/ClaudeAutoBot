@@ -112,6 +112,32 @@ def test_a_fill_still_arriving_in_pieces_is_looked_at_again_within_seconds():
     assert len(broker.stops()) == 1 and broker.stops()[0].quantity == 10
 
 
+def test_shares_the_account_shows_only_a_few_seconds_after_the_fill_dont_wait_half_a_minute_for_their_stop(monkeypatch):
+    from autotradebot.execution import protective_stops as ps
+
+    broker, _, ex, heard = _setup(positions={})                               # booked, and the account not told yet
+    now = [1000.0]
+    monkeypatch.setattr(ps.time, "monotonic", lambda: now[0])
+    ex.sync_open_orders()
+    assert broker.stops() == [] and [topic for topic, _ in heard] == ["stop.failed"]
+    now[0] += ex.SHARES_RETRY_S
+    broker.positions["AAA"] = 10
+    ex.sync_open_orders()
+    assert [s.quantity for s in broker.stops()] == [10]
+
+    broker, _, ex, heard = _setup(positions={})                               # still none long after: no fill landing
+    ex.sync_open_orders()
+    now[0] += ex.SHARES_LAND_S
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 10
+    now[0] += ex.SHARES_RETRY_S
+    ex.sync_open_orders()
+    assert broker.stops() == []
+    now[0] += ex.STOP_RETRY_S
+    ex.sync_open_orders()
+    assert [s.quantity for s in broker.stops()] == [10]
+
+
 def test_a_venue_that_cannot_hold_a_stop_is_left_alone():
     broker, repo = _Broker({"AAA": 10}), _Repo([_trade()])
     ex = _executor(broker, repo)

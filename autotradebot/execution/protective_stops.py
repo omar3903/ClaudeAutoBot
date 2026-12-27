@@ -238,8 +238,9 @@ class ProtectiveStops:
     #: a position with no stop at the broker for this long is reported, and again every UNPROTECTED_REPEAT_S
     UNPROTECTED_WARN_S = 90.0
     UNPROTECTED_REPEAT_S = 300.0
-    #: ...and when the broker's share count is only catching up with a fill that arrived in pieces
-    SHARES_RETRY_S = 5.0
+    #: ...and when the broker's share count is only catching up with a fill: some of its shares are there, or none yet
+    #: and the position has been without a stop for less than SHARES_LAND_S
+    SHARES_RETRY_S, SHARES_LAND_S = 5.0, 60.0
     #: seconds before a target that couldn't be placed, or was lost, is tried again
     TARGET_RETRY_S = 300.0
     #: a pair the broker finishes unfilled this soon after placing it was refused, not lost
@@ -1139,8 +1140,10 @@ class ProtectiveStops:
                 self._stop_notes[tid] = why              # the dashboard has heard that its stop was let go
             else:
                 self._note_once(tid, why)
-            # a fill still landing in pieces: look again soon
-            self._stop_retry[tid] = time.monotonic() + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
+            # a fill the account may only be about to show, whole or in pieces: look again soon
+            now = time.monotonic()
+            arriving = arriving or now - self._bare_since.get(tid, now) < self.SHARES_LAND_S
+            self._stop_retry[tid] = now + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
             return
         if size < qty - 1e-9:
             self._cut.add(tid)
