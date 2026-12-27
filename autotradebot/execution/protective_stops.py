@@ -1151,8 +1151,8 @@ class ProtectiveStops:
         back). A stop is placed, or grown, only for shares these leave: with two records in one stock and an
         account holding fewer shares than the two add up to (some sold in the broker's own window, say), every
         stop passed the check against the whole position, and both triggering would have left the account short.
-        An exit leaves them too while the account is short of the records (Executor._send_exit): ``unfilled`` takes
-        off what those stops have filled, as its shares are out of the account. A stop placed or grown counts them
+        An exit leaves them too (Executor._send_exit): ``unfilled`` counts those stops for what the broker holds them
+        for this moment, less what they have filled, as that is out of the account. A stop placed or grown counts them
         whole: the account may hear of the fill a moment later, and the stop would get shares just being sold.
 
         Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
@@ -1167,9 +1167,12 @@ class ProtectiveStops:
         def left(o: _Stop) -> float:
             """What an order this run follows has still to fill."""
             try:
-                return max(0.0, float(o.qty or 0.0) - float(self.broker.get_order(o.order_id).filled_qty or 0.0))
+                res = self.broker.get_order(o.order_id)
             except Exception:  # noqa: BLE001 - the broker can't say: all of it, the cautious way
                 return float(o.qty or 0.0)
+            if res.status in DONE_STATUSES and not _unconfirmed_cancel(res):
+                return 0.0
+            return max(0.0, float(res.submitted_qty or o.qty or 0.0) - float(res.filled_qty or 0.0))
 
         for other, st in list(self._stops.items()):
             if other != trade_id and st.symbol == symbol:

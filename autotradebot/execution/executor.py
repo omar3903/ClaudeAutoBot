@@ -992,18 +992,16 @@ class Executor(ProtectiveStops):
             if qty <= 0:
                 return {"ok": False, "reason": f"Exit orders already working cover all {abs(held):,.0f} "
                                                f"{t['symbol']} shares held - no exit sent."}
-            if not self._shares_all_there(t):
-                # some shares on record are gone and nothing said whose. Not those another record's stop still rests
-                # for: a resting order hasn't sold them, and an exit taking them would leave that stop to sell shares
-                # that aren't there. What it covers is protected at the broker, so an exit at the stop waits here too
-                others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working,
-                                                  unfilled=True)
-                qty = min(qty, abs(held) - closing - others)
-                if qty <= 1e-9:
-                    return {"ok": False, "wait": True,
-                            "reason": f"The account holds {abs(held):,.0f} {t['symbol']} shares, fewer than are on "
-                                      f"record, and the stop resting for another record covers them - none are left "
-                                      f"for this one to sell."}
+            # nor the shares a stop resting for another record of the stock covers, which bite only when the account is
+            # short of the records: a resting order hasn't sold them, and an exit taking them would leave it to sell
+            # shares that aren't there. What it covers is protected at the broker, so an exit at the stop waits here too
+            others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working,
+                                              unfilled=True)
+            qty = min(qty, abs(held) - closing - others)
+            if qty <= 1e-9:
+                return {"ok": False, "wait": True,
+                        "reason": f"The account holds {abs(held):,.0f} {t['symbol']} shares, and the stop resting for "
+                                  f"another record covers them - none are left for this one to sell."}
             if not partial and qty < wanted - 1e-9:
                 # fewer shares to sell than the record holds - some went without the record hearing (a stop that filled
                 # while the app was off, say), or another exit is selling them: the exit books what it sells, never the

@@ -675,6 +675,18 @@ def test_an_exit_leaves_the_shares_that_another_records_resting_stop_covers():
     assert [(o.client_tag, o.quantity) for o in broker.exits()] == [("exit:t1", 4)]
 
 
+def test_an_exit_leaves_the_shares_a_stop_rests_for_though_its_record_has_just_been_closed():
+    broker, repo, ex = _two_records_one_short()
+    ex.sync_open_orders()                                                      # t2's stop rests for the ten held...
+    broker.get_fills = lambda symbol=None, timeout=15.0: [_sold(10, order_id="79", price=99.0, tag="exit:t2")]
+    ex._look_again("t2")
+    assert ex.close_trade("t1", reason="stop")["wait"]                         # ...t1's: an exit had sold the other's
+    assert [t["id"] for t in repo.open_trades()] == ["t1"] and broker.exits() == []
+    ex.sync_open_orders()                                                      # the stop with no record is cancelled
+    assert "80" in broker.cancelled and ex.close_trade("t1", reason="stop")["ok"]
+    assert [o.quantity for o in broker.exits()] == [10]
+
+
 def test_what_another_records_stop_has_sold_already_takes_nothing_off_an_exit():
     broker, repo, ex = _two_records_one_short()
     broker.positions["AAA"] = 20
