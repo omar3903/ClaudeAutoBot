@@ -108,6 +108,7 @@ def _minutes_pass(engine, checks=3):
     for _ in range(checks):
         engine._broker_since -= 120
         engine._broker.connected_since -= 120
+        engine._candles_unread = {tid: at - 120 for tid, at in engine._candles_unread.items()}
         engine._refresh_account()
         out += engine._reconcile_open_trades()
     return out
@@ -415,13 +416,57 @@ def test_a_short_position_is_closed_at_its_stop_above_the_entry(engine, monkeypa
     assert (t["exit_price"], t["realized_pl"]) == (105.0, pytest.approx(-25.0))
 
 
-def test_without_candles_the_stop_is_taken_for_what_closed_it(engine, monkeypatch):
+@pytest.mark.parametrize("failure", ["timed out", "login in use elsewhere", "no price source"])
+def test_candles_that_cant_be_read_for_a_moment_dont_decide_what_closed_it(engine, monkeypatch, caplog, failure):
+    """Whether it won at its target or lost at its stop is for the candles to say: not read is not "neither"."""
     tid = _went(engine, monkeypatch)
     _rested(engine, tid, "stop", 95.0)
     _rested(engine, tid, "target", 110.0)
+    _candles(engine, monkeypatch, (3, 97.0, 104.0), (2, 108.0, 110.5))
+    source = engine.md._source
+    refusing = {"timed out": SimpleNamespace(history_many=lambda wanted, *a, **k: adapter.Candles(failed=wanted)),
+                "login in use elsewhere": SimpleNamespace(history_many=lambda *a, **k: adapter.Candles(),
+                                                          candles_refused="the login is active somewhere else"),
+                "no price source": None}[failure]
+    monkeypatch.setattr(engine.md, "_source", refusing)
+    with caplog.at_level(logging.INFO, logger="autotradebot.engine.engine"):
+        assert _minutes_pass(engine) == []
+    assert engine.repo.get_trade(tid)["status"] == "OPEN" and "its candles couldn't be read" in caplog.text
+    monkeypatch.setattr(engine.md, "_source", source)
+    [settled] = _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (settled["id"], t["exit_reason"], t["exit_price"]) == (tid, "target", 110.0)
+    assert "couldn't be read" not in t["notes"]
+
+
+def test_candles_that_stay_unreadable_leave_it_to_the_stop_after_a_while(engine, monkeypatch):
+    tid = _went(engine, monkeypatch)
+    _rested(engine, tid, "stop", 95.0)
+    _rested(engine, tid, "target", 110.0)
+    asked = _candles(engine, monkeypatch)
+    assert _minutes_pass(engine, checks=4) == [] and len(asked) == 2        # 4 minutes since the first try
+    [settled] = _minutes_pass(engine, checks=8)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"]) == ("stop", 95.0) and settled["estimated"]
+    assert ("the price its stop rested at - the candles that would say whether its target was reached first couldn't "
+            "be read") in t["notes"]
+
+
+def test_a_stock_with_no_candles_is_taken_to_have_gone_at_its_stop_at_once(engine, monkeypatch):
+    tid = _went(engine, monkeypatch)
+    _rested(engine, tid, "stop", 95.0)
+    _rested(engine, tid, "target", 110.0)
+    monkeypatch.setattr(engine.md, "_source", SimpleNamespace(history_many=lambda *a, **k: adapter.Candles()))
+    [settled] = _minutes_pass(engine)                                       # IBKR answered: it has none for it
+    assert settled["exit_price"] == 95.0 and "couldn't be read" not in engine.repo.get_trade(tid)["notes"]
+
+
+def test_a_position_only_its_stop_can_have_closed_doesnt_wait_for_candles(engine, monkeypatch):
+    tid = _went(engine, monkeypatch)
+    _rested(engine, tid, "stop", 95.0)
     _candles(engine, monkeypatch)
-    _minutes_pass(engine)
-    assert engine.repo.get_trade(tid)["exit_price"] == 95.0
+    [settled] = _minutes_pass(engine)
+    assert settled["exit_price"] == 95.0 and "couldn't be read" not in engine.repo.get_trade(tid)["notes"]
 
 
 def test_a_position_neither_its_stop_nor_its_target_closed_is_estimated_at_its_entry(engine, monkeypatch):

@@ -146,6 +146,10 @@ def tick_exit_wait(now: float, last_exit: float, deadline: float, gap: float) ->
     return ready - now, True
 
 
+class _CandlesUnread(Exception):
+    """The candles an estimate rests on couldn't be read just now - not the same as there being none."""
+
+
 class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayStateOps):
     #: retry the Gateway the switches want this often (longer after a failed connect)
     CONNECT_RETRY_S = 15.0
@@ -321,6 +325,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self.md.streams.add_listener(lambda symbols: self._price_wake.set())
         self._reconciled_at = float("-inf")         # the loop's last position check (see _reconcile_if_due)
         self._away_logged: FrozenSet[str] = frozenset()   # the records of another account logged (_log_other_account)
+        self._candles_unread: Dict[str, float] = {}       # trade -> since when its estimate waits (_resting_exit)
         self._armed = False
 
         # hands-off entry (exits are always automatic)
@@ -2160,6 +2165,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     if self._exit_fill(t, fills, known) is None:
                         resting = self._resting_exit(t, known)
             except Exception as e:  # noqa: BLE001 - the broker couldn't say what closed it: nothing is changed
+                reading = "candles" if isinstance(e, _CandlesUnread) else reading
                 # the position check hands it back after its next misses, and they are read again then
                 log.info("%s's position is gone from %s, but its %s couldn't be read (%s) - the record %s is "
                          "kept and looked at again on a later check", sym, venue_label(self._venue), reading, e, tid)
@@ -2213,6 +2219,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     continue
             if out and out.get("status") == "CLOSED":
                 ex.forget_open(sym, tid)
+                self._candles_unread.pop(tid, None)
                 if note:
                     log.warning("%s (%s) closed %s: %s", sym, tid,
                                 "from the broker's fills" if fill["fills"] else "on an estimate", note)
@@ -2223,6 +2230,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                               + (", booked from the broker's fills" if fill["fills"] else "")
                               + (f" ({note})" if note else ""))
         return closed, removed
+
+    #: how long the candles that decide between a gone position's stop and its target are waited for, from the first
+    #: time they couldn't be read
+    CANDLES_WAIT_S = 600.0
 
     def _resting_exit(self, t: Mapping[str, Any], rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         """The order resting at the broker that most likely closed a position which went on an earlier day, for an
@@ -2238,7 +2249,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         A target may rest for only a part of the shares, those that come off at the first of two. Reached first, it
         sold no more than its part. With the stop gone as well, that is what sold the others later: the price is both
         orders', averaged by their shares, with the stop's reason and time. With the stop still working, nothing shows
-        what sold them: all are booked at the target's price, the last exit known, as closed outside the app."""
+        what sold them: all are booked at the target's price, the last exit known, as closed outside the app.
+
+        Candles that couldn't be read don't show "neither". When both orders are gone they decide whether the trade won
+        or lost, and the estimate is never made again: so it raises then too, and the record is looked at again on a
+        later check - for CANDLES_WAIT_S at most, after which the stop is taken, and the note says why."""
         tags = {f"{STOP_TAG}{t['id']}": "stop", f"{TARGET_TAG}{t['id']}": "target"}
         rested: Dict[str, Dict[str, Any]] = {}
         for o in rec.get("orders") or []:                                   # oldest first
@@ -2258,10 +2273,18 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         prices = {k: v["price"] for k, v in rested.items() if k not in working}
         if not prices:
             return None
-        bars, long = self._bars_since(t["symbol"], max(v["since"] for v in rested.values())), t["side"] == "LONG"
+        long, bars, unread = t["side"] == "LONG", [], ""
+        try:
+            bars = self._bars_since(t["symbol"], max(v["since"] for v in rested.values()))
+        except _CandlesUnread:
+            if len(prices) > 1:                           # (only one of them gone: that one it was)
+                now = time.monotonic()
+                if now - self._candles_unread.setdefault(t["id"], now) < self.CANDLES_WAIT_S:
+                    raise
+                unread = " - the candles that would say whether its target was reached first couldn't be read"
         order, at = _first_reached(long, prices, bars)
         order = order or ("stop" if "stop" in prices else "target")
-        price, basis = prices[order], f", the price its {order} rested at"
+        price, basis = prices[order], f", the price its {order} rested at{unread}"
         stopped = stop_exit_reason(t.get("initial_stop_price"), prices["stop"]) if "stop" in prices else ""
         reason = stopped if order == "stop" else "target"
         holds, part = abs(float(t.get("quantity") or 0.0)), rested[order]["qty"]
@@ -2279,19 +2302,23 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def _bars_since(self, sym: str, since: dt.datetime) -> List[Tuple[dt.datetime, float, float]]:
         """The candles of ``sym`` after ``since``, for what its price reached: (when, low, high) each, oldest first -
         5-minute candles, or daily ones (at the day's close) once that is longer ago than an intraday request goes
-        back. Only before today: a fill of today's would be among the broker's executions. Empty when there are no
-        candles to be had."""
+        back. Only before today: a fill of today's would be among the broker's executions. Empty when IBKR has none for
+        it; _CandlesUnread is raised when it couldn't say - no answer in time, an error, or prices refused altogether
+        (the login is in use elsewhere)."""
         today = dt.datetime.combine(clock.now_ny().date(), dt.time(), clock.NY)
         sessions = trade_sessions({"entry_time": since.isoformat()}, clock.session_date())
         intraday = sessions <= INTRADAY_MAX_SESSIONS
         request = (INTRADAY_BAR, f"{sessions + 1} D") if intraday else ("1 day", "1 Y")
         try:
-            frame = self.md.source.history_many({sym: request}, self.scanner.con_ids([sym]), rth=True).get(sym)
+            got = self.md.source.history_many({sym: request}, self.scanner.con_ids([sym]), rth=True)
+            frame = got.get(sym)
             if frame is not None:
                 return [(_utc(bar.Index.to_pydatetime() + dt.timedelta(hours=0 if intraday else 16)), bar.low, bar.high)
                         for bar in frame[(frame.index > since) & (frame.index < today)].itertuples()]
-        except Exception:  # noqa: BLE001 - no candles: the estimate goes without
-            log.debug("the candles since %s's exit orders rested couldn't be read", sym, exc_info=True)
+        except Exception as e:  # noqa: BLE001
+            raise _CandlesUnread(str(e) or type(e).__name__) from e
+        if sym in getattr(got, "failed", ()) or self.md.refused:
+            raise _CandlesUnread(self.md.refused or "no answer in time")
         return []
 
     #: seconds before a booking from the broker's fills that the database keeps refusing is said on the dashboard again

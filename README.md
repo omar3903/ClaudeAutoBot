@@ -823,7 +823,11 @@ since show the target was reached first; the exit time is the candle's that
 reached it. A target that rested for only a part of the shares (the half taken
 off at the first of two) sold only that part: the rest is priced at the stop, and
 the record's exit price is the average of the two by their shares, its reason the
-stop's. When neither can have closed it (sold by hand in TWS, say), it is
+stop's. When both orders are gone and IBKR can't give the candles just then (no
+answer in time, or the login is in use elsewhere), the record is kept and they are
+asked for again on the next checks; after ten minutes without them it is closed at
+its stop, and the notes say the candles couldn't be read. When neither order can
+have closed it (sold by hand in TWS, say), it is
 closed at the price of its last exit booked — a part taken off earlier — or, with
 none, of its entry. An estimate leaves out the exit's fee, and what a gap through
 the stop cost.
