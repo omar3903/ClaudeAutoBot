@@ -568,8 +568,8 @@ class Executor(ProtectiveStops):
                                 "each order sync", venue_label(self.venue))
                 self._adopt_due = True
                 return []
-            self._adopt_due = False
-            if not working:
+            self._adopt_due = not self._note_elsewhere()
+            if self._adopt_due or not working:
                 return []
             trades, away = self._open_by_account()
             adopted: List[Dict[str, Any]] = []
@@ -609,6 +609,21 @@ class Executor(ProtectiveStops):
             except Exception:  # noqa: BLE001 - never let it stop the order sync
                 log.exception("telling Autopilot about the entries taken over failed")
         return adopted
+
+    def _note_elsewhere(self) -> bool:
+        """Put its account on each open record that has none - from before it was kept - and whose own stop, target or
+        exit the broker's list has just shown in another account of the login (IbkrBroker.elsewhere): its shares are
+        there. Taken for the connected account's, it would be settled as gone, its stop no longer among the orders.
+        False when the database refused it: the take-over waits, and is tried again at the next order sync."""
+        try:
+            for tag, account in dict(getattr(self.broker, "elsewhere", None) or {}).items():
+                trade_id = _tag_ids(tag)[1]
+                if trade_id:
+                    self.repo.note_account([trade_id], self.venue, account)
+        except Exception:  # noqa: BLE001
+            log.debug("the account of an open record couldn't be saved", exc_info=True)
+            return False
+        return True
 
     def _working_at_broker(self) -> List[OrderResult]:
         """The orders working at the broker, or none when it can't be asked - for the sweeps, which

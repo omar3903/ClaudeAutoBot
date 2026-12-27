@@ -583,10 +583,11 @@ class Repository:
         here = self.accounts.get(t.broker or SIMULATOR)
         return bool(t.account and here and t.account != here)
 
-    def note_account(self, trade_ids: List[str], venue: str) -> int:
-        """Put the account connected on ``venue`` on the open records among ``trade_ids`` that have none yet: ones from
-        before it was kept, whose shares have just been seen in it. Returns how many."""
-        here = self.accounts.get(venue)
+    def note_account(self, trade_ids: List[str], venue: str, account: str = "") -> int:
+        """Put the account connected on ``venue`` - or ``account``, another one of its login - on the open records among
+        ``trade_ids`` that have none yet: ones from before it was kept, whose shares have just been seen in it. Returns
+        how many."""
+        here = account or self.accounts.get(venue)
         if not here or not trade_ids:
             return 0
         with session_scope() as s:

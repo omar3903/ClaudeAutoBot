@@ -403,6 +403,26 @@ def test_an_entry_working_in_another_account_waits_for_that_account(engine, monk
         assert [(t["symbol"], t["quantity"], t["account"]) for t in engine.repo.open_trades()] == booked
 
 
+def _raise(e):
+    raise e
+
+
+@pytest.mark.parametrize("here", [0.0, 5.0])
+def test_a_record_with_no_account_is_the_accounts_its_stop_works_in(engine, monkeypatch, here):
+    tid = _opened(engine, days_ago=4, account=False)                        # by a version that kept no account
+    _rested(engine, tid, "stop", 95.0)
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0)], SECOND: [("AAA", here)]})
+    monkeypatch.setattr(TwoAccounts, "working", [_listed(7, FIRST, f"stop:{tid}", 5, stop=95.0)])
+    _candles(engine, monkeypatch, (3, 94.0, 101.0))
+    noted, busy = engine.repo.note_account, [RuntimeError("database is locked")]
+    monkeypatch.setattr(engine.repo, "note_account", lambda *a: _raise(busy.pop()) if busy else noted(*a))
+    _log_in(engine, monkeypatch, SECOND)
+    engine.executor.sync_open_orders()                                      # the database was busy at the connect
+    assert _minutes_pass(engine) == []                                      # not here: no sign it is gone
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["account"], t["other_account"]) == ("OPEN", "…0001", True)
+
+
 def test_positions_of_another_account_take_none_of_autopilots_places(engine, monkeypatch):
     ap = engine.autopilot
     ap.enabled, ap.max_auto_positions = True, 3

@@ -298,6 +298,9 @@ class IbkrBroker(BrokerAdapter):
         #: the request for the open orders that is out now, which any other caller waits on (see _open_orders)
         self._orders_lock = threading.Lock()
         self._orders_asked: Optional[Future] = None
+        #: the tagged orders the last list of the open ones showed in another account of the login, tag -> that account:
+        #: list_orders leaves them out, and a record with no account learns from them which one holds its shares
+        self.elsewhere: Dict[str, str] = {}
         #: the orders IBKR has said are cancelled (its 202), and the orders a modify was sent for, with the status
         #: each had then, where the modify sits in its log, when it was sent and the trigger and shares it held
         #: before - see _true_status. Order id -> ...
@@ -1508,6 +1511,8 @@ class IbkrBroker(BrokerAdapter):
             raise AuthError("IBKR not connected")
         if status in (None, "OPEN", "WORKING"):
             trades = self._open_orders()
+            self.elsewhere = {t.order.orderRef: t.order.account for t in trades
+                              if self._in_other_account(t) and getattr(t.order, "orderRef", "")}
         else:
             trades = self._session.call(lambda ib: list(ib.trades()), timeout=8) or []
         results = [self._result(t) for t in trades if not self._in_other_account(t)]
