@@ -35,6 +35,9 @@ RUNTIME_PATH = Path(os.getenv("ATB_RUNTIME_PATH") or (DATA_DIR / "runtime.json")
 #: locked for as long as the app runs: one copy at a time trades the account
 LOCK_PATH = DATA_DIR / "autotradebot.lock"
 
+#: the environment this program was started with, before .env was read into it. A program it starts gets this one:
+#: with the other, it would run on the .env of this program's start, whatever the dashboard has changed since
+STARTED_WITH = dict(os.environ)
 load_dotenv(ENV_PATH)
 
 
@@ -585,3 +588,13 @@ def get_settings() -> Settings:
     for d in (DATA_DIR, DATA_DIR / "cache", LOG_DIR):
         d.mkdir(parents=True, exist_ok=True)
     return Settings(secrets=Secrets(), config=cfg)
+
+
+def settings_now() -> Settings:
+    """The settings as the files have them at this moment, for a program that runs beside the app (the start
+    button): the dashboard changes .env while it does."""
+    for name in set(os.environ) - set(STARTED_WITH):           # what .env gave before: it may have changed, or be gone
+        del os.environ[name]
+    load_dotenv(ENV_PATH)
+    get_settings.cache_clear()
+    return get_settings()

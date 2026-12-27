@@ -10,6 +10,7 @@ short-lived helper process: ``python -m autotradebot.startup.gateway <ibgateway.
 
 from __future__ import annotations
 
+import csv
 import enum
 import json
 import os
@@ -18,8 +19,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, List, NamedTuple, Optional
+from typing import Callable, Dict, List, NamedTuple, Optional, Set
 
+from ..util.logging_setup import ACCOUNT_ID
 from ..util.net import port_is_open
 from . import java_windows, saved_login
 from .java_windows import Control, JavaWindow
@@ -62,12 +64,25 @@ def java_bin(exe: Path) -> Path:
     return exe.parent / "jre" / "bin"
 
 
-def is_running(exe: Path) -> bool:
+def _ask(*command: str, check: bool = True) -> str:
+    """What one of Windows' own commands answers."""
+    return subprocess.run(command, timeout=30, check=check, capture_output=True, text=True, errors="replace",
+                          creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0).stdout
+
+
+def ports(exe: Path) -> Dict[int, Set[int]]:
+    """The open Gateways by process number, each with the ports it listens on. One that is logged in, to whichever
+    account, listens for programs; one at its login window, or at a message there, listens on nothing."""
     if sys.platform != "win32":
-        return False
-    listed = subprocess.run(["tasklist", "/fi", f"imagename eq {exe.name}", "/fo", "csv", "/nh"], timeout=30,
-                            capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    return exe.name.lower() in listed.stdout.lower()
+        return {}
+    listed = csv.reader(_ask("tasklist", "/fi", f"imagename eq {exe.name}", "/fo", "csv", "/nh").splitlines())
+    found: Dict[int, Set[int]] = {int(row[1]): set() for row in listed
+                                  if len(row) > 1 and row[0].lower() == exe.name.lower()}
+    for line in _ask("netstat", "-ano").splitlines() if found else ():
+        words = line.split()                                   # TCP  0.0.0.0:4002  0.0.0.0:0  LISTENING  1234
+        if len(words) > 4 and words[0] == "TCP" and words[2].endswith(":0") and int(words[-1]) in found:
+            found[int(words[-1])].add(int(words[1].rsplit(":", 1)[1]))
+    return found
 
 
 def open_program(exe: Path) -> None:
@@ -77,13 +92,15 @@ def open_program(exe: Path) -> None:
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def close_program(exe: Path) -> None:
-    """Close the Gateway: asked first, then ended - one that stands at a message doesn't answer."""
+def close_waiting(exe: Path) -> None:
+    """Close the Gateways that aren't logged in, and only those: another program may be trading through one that is.
+    They are asked first, then ended - one that stands at a message doesn't answer."""
     for force in ([], ["/f"]):
-        subprocess.run(["taskkill", *force, "/im", exe.name], timeout=30, capture_output=True,
-                       creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        waiting = [pid for pid, listens in ports(exe).items() if not listens]
+        for pid in waiting:
+            _ask("taskkill", *force, "/pid", str(pid), check=False)
         give_up = time.monotonic() + 10
-        while is_running(exe):
+        while any(pid in ports(exe) for pid in waiting):
             if time.monotonic() >= give_up:
                 break
             time.sleep(0.5)
@@ -172,7 +189,7 @@ def _quote(window: JavaWindow, words: str, login: Login) -> str:
     said = f"{window.title}: {words}" if words else window.title
     if login.username:
         said = re.sub(re.escape(login.username), "(your username)", said, flags=re.IGNORECASE)
-    return re.sub(r"\b[DU][A-Z]?\d{5,}\b", "(your account)", said)[:300]
+    return ACCOUNT_ID.sub("(your account)", said)[:300]
 
 
 # ---- the helper process --------------------------------------------------------------------- #
@@ -181,7 +198,8 @@ def run_login(exe: Path, port: int, window_s: float = 90.0, ready_s: float = 120
     the caller, and nothing stays attached to the Gateway afterwards. The helper reads the saved login itself."""
     try:
         done = subprocess.run([sys.executable, "-m", __name__, str(exe), str(port), str(window_s), str(ready_s)],
-                              cwd=str(Path(__file__).resolve().parents[2]), capture_output=True, text=True,
+                              cwd=str(Path(__file__).resolve().parents[2]), env=java_windows.environment(),
+                              capture_output=True, text=True,
                               encoding="utf-8", stdin=subprocess.DEVNULL, timeout=window_s + ready_s + 60,
                               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
         answer = json.loads(done.stdout.strip().splitlines()[-1])

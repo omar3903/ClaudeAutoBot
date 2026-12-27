@@ -67,6 +67,19 @@ if sys.platform == "win32":
         finally:
             _api.CredFree(found)
 
+    def saved_at(name: str = NAME) -> Optional[int]:
+        """When it was saved, as Windows counts time: tells one saved login from the next without either. None: none."""
+        found = ctypes.POINTER(_Credential)()
+        if not _api.CredReadW(name, _GENERIC, 0, ctypes.byref(found)):
+            if ctypes.get_last_error() == _NOT_FOUND:
+                return None
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            written = found.contents.LastWritten
+            return written.dwHighDateTime << 32 | written.dwLowDateTime
+        finally:
+            _api.CredFree(found)
+
     def forget(name: str = NAME) -> bool:
         """Delete it. False when there was none."""
         if _api.CredDeleteW(name, _GENERIC, 0):
@@ -79,6 +92,9 @@ else:
         raise OSError("saving the login needs Windows")
 
     def load(name: str = NAME) -> Optional[Login]:
+        return None
+
+    def saved_at(name: str = NAME) -> Optional[int]:
         return None
 
     def forget(name: str = NAME) -> bool:

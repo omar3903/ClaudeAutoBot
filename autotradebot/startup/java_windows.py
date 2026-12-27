@@ -23,11 +23,15 @@ _SWITCH = "-Djavax.accessibility.assistive_technologies=com.sun.java.accessibili
 _LIBRARY = "windowsaccessbridge-64.dll"
 #: a window's controls are nested about 15 deep; a tree that goes on past these is not one of ours
 _MAX_DEPTH, _MAX_CHILDREN = 40, 256
+#: how long a program's windows may all be unreadable before the bridge greets it again
+_GREET_AGAIN_S = 5.0
 
 
 def environment(base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """The environment to start a Java program with, so that its windows can be read."""
+    """The environment to start a Java program with, so that its windows can be read. The bridge's own log is left
+    out at both ends: switched on, it writes down every text a field is given, a password too."""
     env = dict(os.environ if base is None else base)
+    env.pop("JAVA_ACCESSBRIDGE_LOGDIR", None)
     env["JAVA_TOOL_OPTIONS"] = f"{env.get('JAVA_TOOL_OPTIONS', '')} {_SWITCH}".strip()
     return env
 
@@ -120,8 +124,13 @@ if sys.platform == "win32":
                     ("releaseJavaObject", None, [vm, _Ref])):
                 getattr(b, call).restype, getattr(b, call).argtypes = returns, takes
             self._held: List[Tuple[int, int]] = []
-            b.Windows_run()                                    # says hello to every Java program...
-            self.wait(settle_s)                                # ...and hears back through this thread's messages
+            self._settle_s = settle_s
+            self._greet()
+
+        def _greet(self) -> None:
+            self._bridge.Windows_run()                         # says hello to every Java program...
+            self.wait(self._settle_s)                          # ...and hears back through this thread's messages
+            self._readable_at = time.monotonic()
 
         def wait(self, seconds: float) -> None:
             """Let time pass. The Java programs' answers arrive as window messages, so they are handled meanwhile."""
@@ -158,7 +167,11 @@ if sys.platform == "win32":
                         hwnd, ctypes.byref(vm), ctypes.byref(ref)):
                     self._held.append((vm.value, ref.value))
                     out.append(JavaWindow(self, title, (vm.value, ref.value)))
-            return out
+            if out or not found:
+                self._readable_at = time.monotonic()
+            elif time.monotonic() - self._readable_at > _GREET_AGAIN_S:
+                self._greet()                                  # any Java program that ends takes the bridge's sight of
+            return out                                         # all the others with it; a new hello brings them back
 
         def _runs(self, hwnd: int) -> str:
             pid = W.DWORD()

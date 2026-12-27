@@ -23,9 +23,10 @@ import subprocess
 import sys
 import time
 import webbrowser
-from typing import List, Optional
+from typing import Dict, List, Optional, Set
 
-from ..config import DATA_DIR, LOCK_PATH, LOG_DIR, PROJECT_ROOT, RUNTIME_PATH, Settings, get_settings
+from ..config import (DATA_DIR, LOCK_PATH, LOG_DIR, PROJECT_ROOT, RUNTIME_PATH, STARTED_WITH, Settings,
+                      get_settings, settings_now)
 from ..util.file_lock import is_held, only_one
 from ..util.net import LOOPBACK, port_is_open
 from . import gateway, java_windows, saved_login
@@ -33,6 +34,9 @@ from .gateway import Outcome, Report
 
 #: the button works in one window at a time: a second click must not send a second login
 BUTTON_LOCK = DATA_DIR / "start.lock"
+#: which saved login IBKR refused (when it was saved): it isn't sent again, by any start, until the Gateway has been
+#: connected or another login is saved
+REFUSED_LOGIN = DATA_DIR / "start-refused-login"
 LOG = LOG_DIR / "start.log"
 SAVE_COMMAND = r".venv\Scripts\python.exe scripts\start.py --save-login"
 #: run.py's exit codes: quit on purpose, and refused to start (see REFUSED there)
@@ -89,35 +93,59 @@ def _saved_mode() -> str:
 
 class GatewayKeeper:
     """Keeps IB Gateway open and logged in to paper. A login that is refused isn't sent again until the Gateway
-    has been connected: a wrong password, sent over and over, locks the account."""
+    has been connected, not by the next start either: a wrong password, sent over and over, locks the account."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._port = settings.secrets.ibkr_port_for("paper")
-        # in this outage: the logins sent, whether one was refused, and when the Gateway is looked after next
-        self._logins, self._refused = 0, False
+        # in this outage: the logins sent, which saved login went out last, and when the Gateway is looked after next
+        self._logins, self._sent = 0, 0
         self._next_at: Optional[float] = None
+
+    @property
+    def _port(self) -> int:
+        return self._settings.secrets.ibkr_port_for("paper")
 
     def connected(self) -> bool:
         return port_is_open(self._settings.secrets.ibkr_host, self._port)
 
+    def _elsewhere(self, gateways: Dict[int, Set[int]]) -> bool:
+        """Whether a Gateway is logged in, but not on the paper port. Another program may be trading through it,
+        perhaps on the live account: then none is closed, and none is opened beside it."""
+        others = sorted(set().union(*gateways.values()) - {self._port})
+        if others:
+            say(f"An IB Gateway is logged in on port {', '.join(map(str, others))}, not on your paper port "
+                f"{self._port}: none is closed or opened. If that is your paper account, set its port in the "
+                "dashboard under Connections; if not, log in to paper yourself.")
+        return bool(others)
+
     def bring_up(self) -> None:
         """At the start: have the Gateway connected, or say what is missing."""
         if self.connected():
+            self._reset()
             return say("IB Gateway is already connected.")
         reason = left_to_you(self._settings)
         if reason:
             return say(reason)
-        if saved_login.load() is None:
-            if not gateway.is_running(gateway.find()):
-                gateway.open_program(gateway.find())
+        exe = gateway.find()
+        gateways = gateway.ports(exe)
+        if self._elsewhere(gateways):
+            return
+        login = saved_login.saved_at()
+        if login is None or _refused(login):
+            if not gateways:
+                gateway.open_program(exe)
+            if login is not None:
+                say("IBKR refused the saved login the last time, so it isn't sent again: repeating a wrong one can "
+                    "lock the account.")
             say("Log in at the IB Gateway window, with Paper Trading chosen.")
-            return say(f"To have that done for you from now on, run this once:  {SAVE_COMMAND}")
-        if gateway.is_running(gateway.find()):
+            return say(("To have that done for you from now on, run this once:  " if login is None else
+                        "If the saved login is wrong, save it again:  ") + SAVE_COMMAND)
+        if gateways:
             say("IB Gateway is open: waiting for it to connect...")
             give_up = time.monotonic() + PATIENCE_S
             while time.monotonic() < give_up:
                 if self.connected():
+                    self._reset()
                     return say("IB Gateway is connected.")
                 time.sleep(1.0)
         self._log_in()
@@ -125,41 +153,58 @@ class GatewayKeeper:
     def look(self) -> None:
         """While the app runs: log in again once the Gateway has been gone for a while."""
         now = time.monotonic()
+        self._settings = settings_now()                        # the port may have been changed in the dashboard since
         if self.connected():
             if self._logins:
                 say("IB Gateway is connected again.")
             return self._reset()
         if self._next_at is None:
             self._next_at = now + GONE_S
-        if (now < self._next_at or self._refused or self._logins >= MOST_LOGINS
-                or left_to_you(self._settings) or saved_login.load() is None):
+        login = saved_login.saved_at()
+        if login is None or _refused(login) or left_to_you(self._settings):
+            return
+        if self._logins and login != self._sent:                # saved again since the last one went out: its turn now
+            self._logins, self._next_at = 0, now
+        if now < self._next_at or self._logins >= MOST_LOGINS:
             return
         say("IB Gateway has been gone for a while: logging in again.")
         self._log_in()
 
     def _reset(self) -> None:
-        self._logins, self._refused, self._next_at = 0, False, None
+        self._logins, self._next_at = 0, None
+        REFUSED_LOGIN.unlink(missing_ok=True)
 
     def _log_in(self) -> None:
         self._logins += 1
+        self._sent = saved_login.saved_at() or 0
         self._next_at = time.monotonic() + AGAIN_S
         exe = gateway.find()
-        if gateway.is_running(exe):
+        gateways = gateway.ports(exe)
+        if self._elsewhere(gateways):
+            return
+        if gateways:
             # it stands at its login window, or at a message there that nobody answers (what the weekly login leaves
             # behind). A fresh one has neither, and its windows can be read, which one opened by hand doesn't allow
-            if port_is_open(self._settings.secrets.ibkr_host, self._settings.secrets.ibkr_port_for("live")):
-                return say("An IB Gateway is logged in to your live account, so none is closed or opened. Log in to "
-                           "paper yourself.")
             say("IB Gateway is open but not logged in: closing it, to open it afresh.")
-            gateway.close_program(exe)
+            gateway.close_waiting(exe)
         say("Opening IB Gateway and logging in to your paper account...")
         gateway.open_program(exe)
         report = gateway.run_login(exe, self._port)
         for line in explain(report):
             say(line)
-        self._refused = report.outcome is Outcome.REFUSED
-        if report.outcome is Outcome.CONNECTED:
+        if report.outcome is Outcome.REFUSED:
+            REFUSED_LOGIN.parent.mkdir(parents=True, exist_ok=True)
+            REFUSED_LOGIN.write_text(str(self._sent), encoding="utf-8")
+        elif report.outcome is Outcome.CONNECTED:
             self._reset()
+
+
+def _refused(login: int) -> bool:
+    """Whether this saved login is the one IBKR refused last."""
+    try:
+        return REFUSED_LOGIN.read_text(encoding="utf-8").strip() == str(login)
+    except (OSError, ValueError):
+        return False
 
 
 def explain(report: Report) -> List[str]:
@@ -173,8 +218,8 @@ def explain(report: Report) -> List[str]:
         return [f"No login was sent: {report.says}. Log in at the IB Gateway window yourself."]
     if report.outcome is Outcome.REFUSED:
         return [f"IBKR didn't take the login.{says}",
-                "It isn't sent again by itself, so that the account isn't locked. Log in at the IB Gateway window; "
-                f"if the saved login is wrong, save it again:  {SAVE_COMMAND}"]
+                "It isn't sent again, not by the next start either, so that the account isn't locked. Log in at the "
+                f"IB Gateway window; if the saved login is wrong, save it again:  {SAVE_COMMAND}"]
     return [f"The login was sent, but IB Gateway isn't ready yet.{says}", "Look at its window: it may be waiting for you."]
 
 
@@ -191,10 +236,15 @@ def save_login() -> int:
     try:
         username = input("  Paper username: ").strip()
         password = getpass.getpass("  Password (nothing shows while you type): ") if username else ""
+        again = getpass.getpass("  The same password again: ") if password else ""
     except (EOFError, KeyboardInterrupt):
-        username = password = ""
+        username = password = again = ""
     if not (username and password):
         print("\n  Nothing was saved.\n")
+        return 1
+    if password != again or not password.isprintable():        # Delete, an arrow or Ctrl+V can end up in it unseen
+        print("\n  Nothing was saved: the two weren't the same, or a key like Delete or Ctrl+V got into the password."
+              "\n  Run it again and type it out both times.\n")
         return 1
     saved_login.save(saved_login.Login(username, password))
     print("\n  Saved. Take it out again any time with:  scripts\\start.py --forget-login\n")
@@ -214,7 +264,7 @@ def run_app(options: List[str], keeper: GatewayKeeper) -> int:
         # Ctrl+C reaches the app too, and its quit rules decide what happens: this window only waits for it
         before = signal.signal(signal.SIGINT, lambda *_: None)
         try:
-            app = subprocess.Popen(command, cwd=str(PROJECT_ROOT))
+            app = subprocess.Popen(command, cwd=str(PROJECT_ROOT), env=STARTED_WITH)
             code = _wait(app, keeper)
         finally:
             signal.signal(signal.SIGINT, before)
@@ -267,7 +317,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _already_running(s)
         keeper = GatewayKeeper(s)
         try:
-            keeper.bring_up()
+            try:
+                keeper.bring_up()
+            except Exception as e:  # noqa: BLE001 - the app is started all the same
+                say(f"IB Gateway couldn't be opened for you: {type(e).__name__}. Open it and log in yourself.")
             say("Starting AutoTradeBot...")
             return run_app(options, keeper)
         except KeyboardInterrupt:
