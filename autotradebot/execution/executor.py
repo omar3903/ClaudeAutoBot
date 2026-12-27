@@ -996,7 +996,8 @@ class Executor(ProtectiveStops):
                 # some shares on record are gone and nothing said whose. Not those another record's stop still rests
                 # for: a resting order hasn't sold them, and an exit taking them would leave that stop to sell shares
                 # that aren't there. What it covers is protected at the broker, so an exit at the stop waits here too
-                others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working)
+                others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working,
+                                                  unfilled=True)
                 qty = min(qty, abs(held) - closing - others)
                 if qty <= 1e-9:
                     return {"ok": False, "wait": True,

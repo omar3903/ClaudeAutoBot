@@ -1136,20 +1136,21 @@ class ProtectiveStops:
             self._place_target(tid, symbol, exit_side, min(plan[0], qty), plan[1], group)
 
     def _covered_for_others(self, trade_id: str, symbol: str, side: str, exit_side: Side,
-                            working: Optional[List[OrderResult]] = None) -> float:
+                            working: Optional[List[OrderResult]] = None, unfilled: bool = False) -> float:
         """Shares of ``symbol`` that the orders resting for the stock's *other* open records can still sell (or buy
         back). A stop is placed, or grown, only for shares these leave: with two records in one stock and an
         account holding fewer shares than the two add up to (some sold in the broker's own window, say), every
         stop passed the check against the whole position, and both triggering would have left the account short.
-        An exit leaves them too while the account is short of the records (Executor._send_exit).
+        An exit leaves them too while the account is short of the records (Executor._send_exit): ``unfilled`` takes
+        off what those stops have filled, as its shares are out of the account. A stop placed or grown counts them
+        whole: the account may hear of the fill a moment later, and the stop would get shares just being sold.
 
         Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
-        the target fills, so the stop is what the pair can still close, less what it has filled itself. A target with
-        no stop beside it counts for what it has left to fill. The orders this run follows are counted as it holds
-        them (a size changed earlier in this pass included); of the broker's list (``working``), only the ``stop:`` /
-        ``tgt:`` orders of other records that this run doesn't follow - an earlier run's, not taken over yet. A
-        record on the other side of the stock is no claim on these shares; one whose side can't be read is counted,
-        the cautious way."""
+        the target fills, so the stop is what the pair can still close. A target with no stop beside it counts for
+        what it has left to fill. The orders this run follows are counted as it holds them (a size changed earlier in
+        this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders of other records
+        that this run doesn't follow - an earlier run's, not taken over yet. A record on the other side of the stock
+        is no claim on these shares; one whose side can't be read is counted, the cautious way."""
         stops: Dict[str, float] = {}
         targets: Dict[str, float] = {}
 
@@ -1162,7 +1163,7 @@ class ProtectiveStops:
 
         for other, st in list(self._stops.items()):
             if other != trade_id and st.symbol == symbol:
-                stops[other] = left(st)
+                stops[other] = left(st) if unfilled else float(st.qty or 0.0)
         for other, tg in list(self._targets.items()):
             if other != trade_id and tg.symbol == symbol and other not in stops:
                 targets[other] = left(tg)                # a target alone

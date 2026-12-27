@@ -644,7 +644,7 @@ def _two_records_one_short():
     """Two records of ten in one stock, and ten shares held: the second's stop rests at the broker for all ten, and
     the first's own shares are gone - which, the executions being out of reach, nothing says."""
     broker, repo, ex, _ = _back_on(held=10, status="CANCELED")
-    repo.t["t2"] = _trade(id="t2", stop_price=95.0, initial_stop_price=95.0)
+    repo.t["t2"] = _trade(id="t2", stop_price=95.0, initial_stop_price=95.0, target_price=None)
     broker.live["80"] = OrderResult(order_id="80", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
                                     tag="stop:t2", order_type="STOP", stop_price=95.0)
     broker.get_fills = _unreadable
@@ -670,6 +670,18 @@ def test_what_another_records_stop_has_sold_already_takes_nothing_off_an_exit():
     broker.live["80"].filled_qty, broker.positions["AAA"] = 6, 14              # ...and the second's is filling
     assert ex.close_trade("t1", reason="stop")["ok"]
     assert [o.quantity for o in broker.exits()] == [10]
+
+
+def test_a_stop_isnt_grown_for_shares_another_records_stop_is_just_selling():
+    broker, _, ex = _two_records_one_short()
+    ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0
+    broker.positions["AAA"] = 15
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 5.0), ("stop:t2", 10.0)]
+    broker.live["80"].filled_qty = 6                                           # the account hears of it a moment later
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 5.0), ("stop:t2", 10.0)] and broker.modified == []
 
 
 def test_a_target_given_up_while_the_executions_couldnt_be_read_is_booked_once_they_can_be():
