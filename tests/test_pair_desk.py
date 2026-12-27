@@ -341,7 +341,8 @@ def test_a_pair_whose_legs_filled_while_the_app_was_off_is_on_once_they_are_book
     assert (rec["qty_first"], rec["qty_second"]) == (_held(s, "PSA"), -_held(s, "PSB"))
 
 
-def test_a_leg_whose_row_never_heard_that_it_was_sent_is_looked_for_at_the_start_too(setup, repo, tmp_path, monkeypatch):
+def test_a_leg_whose_row_never_heard_that_it_was_sent_is_looked_for_at_the_start_too(
+        setup, repo, tmp_path, monkeypatch):
     settle = repo.settle_play
 
     def refused(play_id, status, outcome=None):
@@ -382,7 +383,7 @@ def test_a_leg_isnt_sold_while_the_account_holds_the_others_shares_with_no_recor
     s.broker.let("PSV")
     s.executor.sync_open_orders()                                                # one leg booked, then the app stops
     s.broker.let("PSW")
-    monkeypatch.setattr(s.broker, "get_fills", lambda *a, **k: [])               # started another day: IBKR lists today's
+    monkeypatch.setattr(s.broker, "get_fills", lambda *a, **k: [])               # started a day later: none listed
     _restart(s, repo, tmp_path)
     account = s.broker.get_account
 
