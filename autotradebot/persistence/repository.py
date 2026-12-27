@@ -12,6 +12,7 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from ..core.models import Account, Play
+from ..pairs.model import KEY as PAIRS_KEY
 from ..secrets_store import mask
 from ..util import clock
 from .db import session_scope
@@ -284,10 +285,13 @@ class Repository:
     def submitted_plays(self, since: dt.datetime, until: dt.datetime) -> List[Dict[str, Any]]:
         """The plays sent to a broker from ``since`` to ``until`` (when they were decided, else recorded) whose
         ending was never heard: still SUBMITTED, with no trade record - an entry that may have filled while the
-        app was off (Executor._book_entries_filled_while_off). Oldest first."""
+        app was off (Executor._book_entries_filled_while_off). Oldest first. A pair's leg still PROPOSED is among them:
+        the desk writes a leg only to send it, so the word that it was sent didn't reach its row (a busy database)."""
         sent = func.coalesce(PlayLog.decided_at, PlayLog.created_at)
+        unheard = or_(PlayLog.status == "SUBMITTED",
+                      and_(PlayLog.status == "PROPOSED", PlayLog.strategy == PAIRS_KEY))
         with session_scope() as s:
-            rows = s.execute(select(PlayLog).where(PlayLog.status == "SUBMITTED", ~PlayLog.trade.has(),
+            rows = s.execute(select(PlayLog).where(unheard, ~PlayLog.trade.has(),
                                                    sent >= _naive(since), sent < _naive(until))
                              .order_by(sent)).scalars().all()
             return [play_to_dict(r) for r in rows]

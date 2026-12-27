@@ -341,6 +341,21 @@ def test_a_pair_whose_legs_filled_while_the_app_was_off_is_on_once_they_are_book
     assert (rec["qty_first"], rec["qty_second"]) == (_held(s, "PSA"), -_held(s, "PSB"))
 
 
+def test_a_leg_whose_row_never_heard_that_it_was_sent_is_looked_for_at_the_start_too(setup, repo, tmp_path, monkeypatch):
+    settle = repo.settle_play
+
+    def refused(play_id, status, outcome=None):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(repo, "settle_play", refused)                            # as the orders go out
+    s = _left_entering(setup, "PST", "PSU")
+    monkeypatch.setattr(repo, "settle_play", settle)
+    s.broker.let("PST", "PSU")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and sorted(_legs(repo, s.pid)) == ["PST", "PSU"]
+
+
 def test_a_pair_waits_for_as_long_as_what_filled_while_the_app_was_off_cant_be_read(setup, repo, tmp_path, monkeypatch):
     s = _left_entering(setup, "PSC", "PSD")
     s.broker.let("PSC")
