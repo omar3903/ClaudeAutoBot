@@ -32,8 +32,15 @@ class QuitOps:
             return None
 
     def _held_here(self, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """The ones of ``trades`` held on the venue orders go to now, in the account connected there."""
-        return [t for t in trades if (t.get("broker") or "paper") == self._venue and not t.get("other_account")]
+        """The ones of ``trades`` held on the venue orders go to now, in the account connected there. One with no account
+        on record is taken for that one's, unless others there are another account's and this one is seen not to hold
+        it: the position check leaves it waiting with them then (_reconcile_open_trades), and no exit for it can go out
+        from here - counted, a quit would never end."""
+        there = [t for t in trades if (t.get("broker") or "paper") == self._venue]
+        here = [t for t in there if not t.get("other_account")]
+        if len(here) == len(there):
+            return here
+        return [t for t in here if t.get("account") or not self._seen_not_held(t)]
 
     def _entries_looked_for(self) -> Optional[List[str]]:
         """The stocks of the entries sent before the app last connected that the executor still has to look for at the

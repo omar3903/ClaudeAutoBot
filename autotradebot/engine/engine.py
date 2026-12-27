@@ -2096,9 +2096,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if broker is None or not broker.is_connected or acc is None or self.executor is None:
             return []
         now = time.monotonic()
-        # the adapter reconnects by itself (the Gateway's nightly restart): count from whichever came last
-        since = max(self._broker_since, float(getattr(broker, "connected_since", 0.0) or 0.0))
-        account_age_s, connection_age_s = now - self._account_at, now - since
+        account_age_s, connection_age_s = now - self._account_at, now - self._connected_at()
         at_venue = [t for t in self._open_trades() if (t.get("broker") or "paper") == venue]
         held = {p.symbol: float(p.quantity) for p in acc.positions if abs(p.quantity) > 1e-9}
         self._note_accounts(at_venue, held, acc)
@@ -2106,7 +2104,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._log_other_account(away)
         # this account says nothing about a position opened in another one: that it isn't here is no sign it is gone. A
         # record from before the account was kept is taken for this one's - unless others here are another account's:
-        # then its shares may be there with theirs, and it waits as they do
+        # then its shares may be there with theirs, and it waits as they do (nor does a quit wait for it: _held_here)
         mine = [t for t in at_venue if not t.get("other_account") and (t.get("account") or not away)]
         gone = self.position_check.gone(
             venue, mine, held=set(held), busy=self.executor.pending_exit_trade_ids(),
@@ -2143,6 +2141,19 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         if drift:
             self._publish("positions.drift", alerts=drift, urgent=any(d["urgent"] for d in drift))
         return closed + removed
+
+    def _connected_at(self) -> float:
+        """When (monotonic) the broker orders go to was connected. The adapter reconnects by itself (the Gateway's
+        nightly restart): whichever came last counts."""
+        return max(self._broker_since, float(getattr(self._broker, "connected_since", 0.0) or 0.0))
+
+    def _seen_not_held(self, t: Mapping[str, Any]) -> bool:
+        """Whether the account connected now is known not to hold the shares of ``t``, the way round they are on record:
+        by an account read made once the connection had been up long enough to have reported every position."""
+        if self._account is None or self._account_at - self._connected_at() < self.position_check.SETTLE_S:
+            return False                                # not known is not "not held"
+        pos = self._account.position(t["symbol"])
+        return pos is None or pos.quantity * (1.0 if t["side"] == "LONG" else -1.0) <= 0
 
     def _note_accounts(self, trades: List[Mapping[str, Any]], held: Mapping[str, float], acc: Account) -> None:
         """Put the connected account on the open records of this venue that have none yet - from before it was kept -

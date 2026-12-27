@@ -315,7 +315,9 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   A record from before the account was kept gets it as soon as the connected
   account is seen to hold its shares, or one of its own orders is seen working in
   another account of the login; until then it is taken for the connected one's,
-  unless other open records are another account's.
+  unless other open records are another account's: then it waits with those, and
+  once the connected account is seen not to hold its shares a quit doesn't wait
+  for it either (its dialog lists it as not touched).
 - From a switch, or a **Reconnect**, until the new account has answered, no play
   and no pair can be entered: its equity isn't known yet, and the one shown is
   the account's before. The reason says so, and it clears by itself.
