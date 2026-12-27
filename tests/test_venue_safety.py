@@ -81,12 +81,12 @@ from autotradebot.core.models import Account, Position  # noqa: E402
 
 class _ClosingRepo(_Repo):
     def close_trade(self, tid, exit_price, exit_reason="", decision_price=None, submitted_at=None, commission=0.0,
-                    broker_order_id=""):
+                    broker_order_id="", exit_time=None):
         self.t[tid].update(status="CLOSED", exit_price=exit_price, exit_reason=exit_reason)
         return dict(self.t[tid])
 
     def reduce_trade(self, tid, exit_qty, exit_price, exit_reason="", commission=0.0, stop_price=None,
-                     target_price=None, broker_order_id=""):
+                     target_price=None, broker_order_id="", exit_time=None):
         self.t[tid]["quantity"] -= exit_qty
         return dict(self.t[tid])
 

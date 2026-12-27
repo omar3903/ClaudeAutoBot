@@ -4,13 +4,15 @@ Only a fixed allow-list - the IB Gateway settings and the signals' news key - ca
 validated (no line breaks or other hidden characters, so nothing can smuggle
 extra lines into the file, and no ``$``), the file is read without ``${VAR}``
 expansion, so one setting can't show another's value,
-the file is replaced atomically with comments and unrelated lines preserved,
+the file is replaced atomically with comments and unrelated lines preserved - and only
+when the new text reads back as asked, every other setting as it was -
 and secret values are never sent back to the browser - only whether they're
 set and their last four characters.
 """
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import unicodedata
@@ -212,14 +214,28 @@ def write(updates: Mapping[str, Any], path: Path = ENV_PATH) -> List[str]:
             out.append(_MARKER)
         out += [f"{k}={_quote(clean[k])}" for k in missing]
 
+    text = "\n".join(out) + "\n"
+    _check_reads_back(text, clean, before)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
     # load_dotenv() already copied the old values into the process environment,
     # and pydantic-settings prefers the environment over the file - keep it in step
     for k, v in clean.items():
         os.environ[k] = v
     return sorted(k for k, v in clean.items() if before.get(k, "") != v)
+
+
+def _check_reads_back(text: str, clean: Mapping[str, str], before: Mapping[str, str]) -> None:
+    """Refuse to replace the file with ``text`` unless it reads back as asked: each saved setting as saved, every
+    other one as it was. write() edits line by line, so a line inside another setting's quoted value that runs over
+    several lines can look like the setting itself."""
+    after = {k: v or "" for k, v in dotenv_values(stream=io.StringIO(text), interpolate=False).items()}
+    if after != {**before, **clean}:
+        labels = ", ".join(_BY_KEY[k].label for k in clean)
+        raise ValueError(f"{labels}: not saved - the .env file has something the app can't edit safely, most likely "
+                         "a quoted value that runs over several lines. Nothing was changed; change it in the file by "
+                         "hand, then restart the app.")
 
 
 def _quote(v: str) -> str:

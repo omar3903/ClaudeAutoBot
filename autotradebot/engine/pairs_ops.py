@@ -20,7 +20,7 @@ from ..pairs.model import KEY as PAIRS_KEY, PairRules
 from ..scanner import schedule
 from ..util import clock
 from . import capital
-from .support import attempt
+from .support import ACCOUNT_UNREAD, attempt
 
 log = logging.getLogger(__name__)
 
@@ -48,10 +48,17 @@ class PairsOps:
 
     def _pairs_pass(self) -> None:
         cfg = self.settings.config.pairs
-        if not cfg.enabled or self.executor is None:
+        if self.executor is None:
+            return
+        # with pairs switched off as well: one an earlier run was still entering would never be opened or taken off
+        # again, and its risk would count toward the open-risk ceiling for good (open_risk_usd) - and a leg of one that
+        # was given up, whose close was refused, would be held for good with no stop
+        self.pairs.sync(self.executor)
+        if not cfg.enabled:
+            # ...and one being closed, or with a leg gone, is finished: with no prices no other pair is judged
+            self.pairs.manage(self.executor, {}, self.md.daily_frame, in_window=False)
             return
         self._refresh_pairs()
-        self.pairs.sync(self.executor)
         now = clock.now_ny()
         window = decision_window(now, cfg)
         watch = (window or time.monotonic() < self._pairs_live_until
@@ -157,7 +164,10 @@ class PairsOps:
         }
 
     def enter_pair(self, pair_id: str, operator: str = "operator") -> Dict[str, Any]:
-        """Put a watched pair on: both legs at the market, sized off the distance to its stop."""
+        """Put a watched pair on: both legs at the market, sized off the distance to its stop. The risk follows the
+        same rules as any new position's (size_play): the strategy's half-Kelly or practice size, times the position
+        size factor, inside what the open-risk ceiling leaves - and each leg stays within the per-position cap, a
+        smaller one until the replay has proven the pair rules."""
         cfg = self.settings.config
         with self._switch_lock:
             locked = self._locked()
@@ -167,10 +177,15 @@ class PairsOps:
                 return {"ok": False, "reason": "Pairs trading is off (pairs.enabled in config.yaml)."}
             if self.executor is None:
                 return {"ok": False, "reason": "No broker to send the orders to."}
+            if self.size_factor <= 0:
+                return {"ok": False, "reason": "The position size factor is 0, so new positions - a pair too - are "
+                                               "sized at nothing. Move the Position Size slider above 0 to enter."}
             self._refresh_account()
             acc = self._account
             if acc is None:
                 return {"ok": False, "reason": "no account data"}
+            if not self.account_is_current():
+                return {"ok": False, "reason": ACCOUNT_UNREAD}
             if self.mode == "live":
                 if not self._armed:
                     return {"ok": False, "reason": f"engine not armed - live equity below "
@@ -187,23 +202,35 @@ class PairsOps:
             if model is None:
                 return {"ok": False, "reason": f"{pair_id} isn't on the pairs watch list."}
             sizing = self.sizing_account(capital.SWING if self._both_kinds() else None) or acc
-            holding = ({t["symbol"] for t in self._open_trades()} | {w["symbol"] for w in self.working_entries()}
+            holding = ({t["symbol"] for t in self._open_trades() if not t.get("other_account")}
+                       | {w["symbol"] for w in self.working_entries()}
                        | {p.symbol for p in acc.positions if abs(p.quantity) > 1e-9})
             cap = float(cfg.risk.max_risk_per_trade_pct)
             kelly = self.strategy_risk_pct(PAIRS_KEY)
-            pct = min(cap, kelly) if kelly is not None else cap
-            buying_power = float(sizing.buying_power or sizing.equity)
+            pct = (min(cap, kelly) if kelly is not None else cap) * float(self.size_factor)
+            open_risk = self.open_risk_usd()
+            if open_risk is None:
+                return {"ok": False, "reason": "The open trades couldn't be read, so the risk already open is unknown "
+                                               "- a pair isn't sized until they can be."}
+            risk_room = sizing.equity * float(cfg.risk.max_open_risk_pct) / 100.0 - open_risk
+            if risk_room <= 0:
+                return {"ok": False, "reason": self._open_risk_full_reason(open_risk, sizing.equity, cfg.risk)}
+            practice = self.practice_position(PAIRS_KEY)
+            position_pct = float(cfg.risk.max_position_pct_of_equity) * (1.0 if practice is None else practice)
+            buying_power = float(sizing.equity if sizing.buying_power is None else sizing.buying_power)
+            if buying_power <= 0:
+                # a cap of nothing reads as "no cap" to the pair sizing - so say no here
+                return {"ok": False, "reason": "The account has no buying power left - there is no room for this pair."}
             room = (getattr(sizing, "raw", None) or {}).get("capital_room")
             if room is not None and float(room) <= 0:
-                # a cap of nothing reads as "no cap" to the pair sizing - so say no here
                 return {"ok": False, "reason": "No room left for this pair in the trading capital - swing "
                                                "trades (a pair is one) already hold their share of it."}
             if room is not None:
                 buying_power = min(buying_power, max(0.0, float(room)))
             out = attempt(self.pairs.enter,
                 pair_id, executor=self.executor, account=acc, prices=self._quotes([model.first, model.second]),
-                closes=self.md.daily_frame, risk_dollars=sizing.equity * pct / 100.0,
-                max_leg_value=sizing.equity * float(cfg.risk.max_position_pct_of_equity) / 100.0,
+                closes=self.md.daily_frame, risk_dollars=min(sizing.equity * pct / 100.0, risk_room),
+                max_leg_value=sizing.equity * position_pct / 100.0,
                 buying_power=buying_power, holding=holding, venue=self._venue, by=operator)
         self._refresh_account()
         self._publish("pairs.updated", **self.pairs_state(prices=self._pair_prices(watch=True)))
@@ -227,11 +254,13 @@ class PairsOps:
 
     def _autopilot_pairs(self, prices: Mapping[str, float]) -> None:
         """Autopilot's pairs: only with PAIRS among its trade types, only once the replay has proven
-        the pair rules, a few a day, inside its exposure cap."""
+        the pair rules, a few a day, inside its exposure cap - and never while one of its loss stops holds."""
         ap, cfg = self.autopilot, self.settings.config.pairs
         status = ap.status()
         if not (status["enabled"] and status["effective"] and "PAIRS" in ap.trade_types):
             return
+        if ap.entries_stopped() or self.size_factor <= 0:
+            return                                          # a loss stop holds, or new positions are sized at nothing
         if ap.proof_required and ap.proof_missing(PAIRS_KEY):
             return
         if self.repo.pair_trades_opened_on(clock.session_date()) >= int(cfg.max_new_per_day):

@@ -12,6 +12,7 @@ import { loadOrders } from "./orders.js";
 import { loadPairs } from "./pairs.js";
 import { watchPrice } from "./price.js";
 import { attachTradeChart, tradeChartHTML } from "./chart.js";
+import { openResults, resultsChanged } from "./results.js";
 
 const LOADERS = {
   open: loadOpen, orders: () => loadOrders(true), history: loadHistory, stats: loadStats, watchlist: loadWatchlist,
@@ -28,6 +29,10 @@ const hereVenue = () => (S.state.venue || {}).trading_on || "paper";
 // their live cells (tickOpen)
 let openTrades = [], openHere = "paper";
 
+/* Whether the app can act on an open trade now, as the server has it: held on the platform orders go to, and not in
+   another IBKR account than the one connected (other_account). */
+const heldHere = (t, here) => (t.broker || "paper") === here && !t.other_account;
+
 export async function loadOpen() {
   if (S.stopped) return;
   let trades;
@@ -37,7 +42,7 @@ export async function loadOpen() {
   const here = hereVenue(), el = $("#tab-open");
   openTrades = trades;
   openHere = here;
-  $("#btn-exit-all").classList.toggle("hidden", !trades.some(t => (t.broker || "paper") === here));
+  $("#btn-exit-all").classList.toggle("hidden", !trades.some(t => heldHere(t, here)));
   if (!trades.length) { el.innerHTML = `<p class="muted pad">No open positions.</p>` + untrackedHTML(); wireUntracked(el); return; }
   el.innerHTML = exposureHTML(trades) +
     `<table><thead><tr><th data-term="symbol">Symbol</th><th data-term="side">Side</th><th data-term="tf">Type</th><th data-term="strategy_col">Strategy</th>
@@ -207,12 +212,12 @@ function rCell(t, pos, parked) {
 
 /* A streamed price (events.js): the live cells of the open positions in `symbols` drawn again from the marks the
    tab holds now - the rows stay the same elements, so a click on one isn't lost, and the rest waits for the next
-   load. A position on another platform shows no mark, so it's left alone. The record panel's standing strip,
+   load. A position on another platform or in another account shows no mark, so it's left alone. The record panel's standing strip,
    when it shows one of those positions, follows the same way (tickRecord). */
 export function tickOpen(symbols) {
   const want = new Set(symbols), el = $("#tab-open");
   openTrades.forEach(t => {
-    const tr = want.has(t.symbol) && (t.broker || "paper") === openHere && $(`tr[data-record="${CSS.escape(t.id)}"]`, el);
+    const tr = want.has(t.symbol) && heldHere(t, openHere) && $(`tr[data-record="${CSS.escape(t.id)}"]`, el);
     if (!tr) return;
     const pos = livePosition(t);
     [["mark", markCell(pos, false)], ["upl", uplCell(t, pos, false)], ["r", rCell(t, pos, false)]].forEach(([key, html]) => {
@@ -224,7 +229,7 @@ export function tickOpen(symbols) {
 }
 
 function openRow(t, here) {
-  const venue = t.broker || "paper", parked = venue !== here;
+  const venue = t.broker || "paper", away = venue === here && t.other_account, parked = !heldHere(t, here);
   const pos = livePosition(t);
   const moved = t.initial_stop_price != null && Math.abs((t.stop_price ?? 0) - t.initial_stop_price) > 0.01;
   const stopCell = moved ? `<span title="moved from ${num(t.initial_stop_price)}">${num(t.stop_price)} ▲</span>` : num(t.stop_price);
@@ -246,7 +251,8 @@ function openRow(t, here) {
     ${t.expected_exit_at ? `<span class="muted small">exit by ${byTimeStop ? fmtDay(last.toISOString()) + " (time stop)" : when(t.expected_exit_at)}</span>` : ""}
     <span class="timebar"><i class="${barCls}" style="width:${Math.min(100, t.time_used_pct ?? 0)}%"></i></span>
     ${status === "overdue" ? '<span class="badge bad">⏰ overdue</span>' : status === "aging" ? '<span class="badge warn">aging</span>' : ""}</div>`;
-  const parkedTag = parked
+  const parkedTag = away
+    ? ` <span class="badge warn" title="Opened in another IBKR account than the one connected now. Its automatic exits pause until IB Gateway is logged in to that account again.">account ${escapeHtml(t.account || "")}</span>` : parked
     ? ` <span class="badge warn" title="Opened on another platform. Its automatic exits pause until you switch back to it.">on ${VENUE_SHORT[venue] || escapeHtml(venue)}</span>` : "";
   return `<tr class="clickable-row ${status === "overdue" ? "row-overdue" : ""}" data-record="${escapeHtml(t.id)}">
     <td class="sym">${escapeHtml(t.symbol)} ${sectorTag(t.sector)}${parkedTag}${t.pair_id
@@ -265,7 +271,8 @@ function openRow(t, here) {
     <td>${timeCell}</td>
     <td class="num muted">${usd(t.mfe)} / ${usd(t.mae == null ? null : -t.mae)}</td>
     <td class="no-row-click"><label class="switch lockable"><input type="checkbox" data-managed="${escapeHtml(t.id)}" ${t.managed_exit ? "checked" : ""} ${t.pair_id ? "disabled" : ""}><span></span></label></td>
-    <td class="no-row-click"><button class="danger mini" data-exit="${escapeHtml(t.id)}" ${parked
+    <td class="no-row-click"><button class="danger mini" data-exit="${escapeHtml(t.id)}" ${away
+      ? `disabled title="Log IB Gateway back in to account ${escapeHtml(t.account || "")} to exit this"` : parked
       ? `disabled title="Switch back to ${VENUE_SHORT[venue] || escapeHtml(venue)} to exit this"`
       : exitsSending.has(t.id) ? `disabled title="${EXIT_SENDING_TIP}"`
         : 'title="Exit this position at the market"'}>${exitsSending.has(t.id) ? "Sending…" : "Exit"}</button></td></tr>`;
@@ -314,7 +321,7 @@ function confirmExit(t, fromRecord = false) {
 async function exitAll() {
   let trades;
   try { ({ trades } = await api("/api/trades?status=OPEN")); } catch (e) { toast(`Couldn't read the open positions - ${e.message}`, "bad"); return; }
-  const mine = trades.filter(t => (t.broker || "paper") === hereVenue());
+  const mine = trades.filter(t => heldHere(t, hereVenue()));
   if (!mine.length) { toast("No open positions to exit", "warn"); return; }
   const venue = (S.state.venue || {}).trading_on_label || "your broker";
   openModal({
@@ -340,6 +347,11 @@ function wholeExit(t) {
     : num(avg);
 }
 
+/* A record the owner marked as left out of statistics (its switch is on the trade record): it stays in every
+   list, with this badge, and counts toward no record or average. */
+const leftOutBadge = t => t.excluded
+  ? ` <span class="badge warn" data-term="left_out" title="${escapeHtml(`Left out of statistics${t.excluded_note ? `: ${t.excluded_note}` : ""}`)}">left out</span>` : "";
+
 export async function loadHistory() {
   if (S.stopped) return;
   let trades;
@@ -354,7 +366,7 @@ export async function loadHistory() {
     <th class="num">R</th><th>DT</th><th>Reason</th></tr></thead><tbody>${
     closed.map(t => `<tr class="clickable-row" data-record="${escapeHtml(t.id)}">
       <td>${fmtTime(t.exit_time)}</td>
-      <td class="sym">${escapeHtml(t.symbol)}</td><td>${sideBadge(t.side)}</td>
+      <td class="sym">${escapeHtml(t.symbol)}${leftOutBadge(t)}</td><td>${sideBadge(t.side)}</td>
       <td>${stratLabel(t.strategy)}</td>
       <td class="num">${num(wholeShares(t), 0)}</td>
       <td class="num">${num(t.entry_price)}</td><td class="num">${wholeExit(t)}</td>
@@ -373,19 +385,52 @@ export async function loadStats() {
   loadedAt.stats = new Date();
   const stat = (label, value, cls) => `<div class="stat"><label>${label}</label><b class="${cls || ""}">${value}</b></div>`;
   const sign = v => v >= 0 ? "pl-pos" : "pl-neg";
+  // the account orders go to now: its own trades, never added to another account's
+  const here = hereVenue(), v = (s.by_venue || {})[here] || { n_closed: 0 };
   $("#tab-stats").innerHTML = `<div class="stat-grid">
     ${stat("Realized today", usd(s.realized_today), sign(s.realized_today))}
     ${stat("Realized week", usd(s.realized_week), sign(s.realized_week))}
-    ${stat("Realized total", usd(s.realized_total), sign(s.realized_total))}
-    ${stat("Closed trades", s.n_closed)}
-    ${stat("Win rate", num(s.win_rate, 1) + "%")}
-    ${stat("Avg win", usd(s.avg_win), "pl-pos")}
-    ${stat("Avg loss", usd(s.avg_loss), "pl-neg")}
-    ${stat("Profit factor", s.profit_factor ?? "–")}
-    ${stat("Expectancy / trade", usd(s.expectancy))}
-    ${stat("Best", usd(s.best), "pl-pos")}
-    ${stat("Worst", usd(s.worst), "pl-neg")}
-  </div>` + byTypeHTML(s.by_type);
+    ${stat("Realized total", usd(v.realized_total ?? 0), sign(v.realized_total ?? 0))}
+    ${stat("Closed trades", v.n_closed)}
+    ${stat("Win rate", num(v.win_rate ?? 0, 1) + "%")}
+    ${stat("Avg win", usd(v.avg_win ?? 0), "pl-pos")}
+    ${stat("Avg loss", usd(v.avg_loss ?? 0), "pl-neg")}
+    ${stat("Profit factor", v.profit_factor ?? "–")}
+    ${stat("Expectancy / trade", usd(v.expectancy ?? 0))}
+    ${stat("Best", usd(v.best ?? 0), "pl-pos")}
+    ${stat("Worst", usd(v.worst ?? 0), "pl-neg")}
+  </div>
+  <p class="muted small pad-x">These are the trades of <b>${escapeHtml(VENUE_SHORT[here] || here)}</b>, the account orders go to now, as booked:
+    after the commissions on record, before any that were never recorded.
+    <button class="ghost mini" id="stats-results">Results: session by session, after commissions</button></p>`
+    + leftOutNote(s.left_out) + byVenueHTML(s.by_venue, here) + byTypeHTML(s.by_type);
+  $("#stats-results").onclick = openResults;
+}
+
+/* Every account's closed trades, each by itself: the built-in simulator's and a broker's were never the same
+   money, so they aren't added up. Another IBKR account than the one connected comes as its platform and its last
+   characters ("ibkr-paper …0001"). */
+const accountLabel = key => {
+  const [venue, ...account] = key.split(" ");
+  return [VENUE_SHORT[venue] || venue, ...account].join(" ");
+};
+
+function byVenueHTML(bv, here) {
+  const rows = Object.entries(bv || {});
+  if (rows.length < 2) return "";
+  return `<table><thead><tr><th>Closed trades by account</th><th class="num">Closed</th><th class="num">Realized</th>
+    <th class="num">Win rate</th><th class="num">Expectancy / trade</th></tr></thead><tbody>${rows.map(([venue, r]) =>
+    `<tr><td>${escapeHtml(accountLabel(venue))}${venue === here ? ` <span class="muted">· orders go here now</span>` : ""}</td>
+      <td class="num">${r.n_closed}</td><td class="num ${r.realized_total >= 0 ? "pl-pos" : "pl-neg"}">${usd(r.realized_total)}</td>
+      <td class="num">${num(r.win_rate, 1)}%</td><td class="num">${usd(r.expectancy)}</td></tr>`).join("")}</tbody></table>`;
+}
+
+/* The records marked as left out of statistics: said under the figures they aren't in. Today's and the week's
+   P/L are the account's money and count every record. */
+function leftOutNote(l) {
+  if (!l || !l.trades) return "";
+  return `<p class="muted small pad-x">${plural(l.trades, "record")} marked as left out of statistics (${usd(l.realized_pl)}${l.trades === 1 ? "" : " between them"})
+    ${l.trades === 1 ? "isn't" : "aren't"} in these figures, except today's and the week's P/L. The mark is set on a trade's own record (Trade history).</p>`;
 }
 
 /* Closed trades by type: how many exited with a profit and how many with a loss. A pair counts once, both legs
@@ -511,6 +556,7 @@ function renderRecord(rec) {
   const partOff = t.initial_quantity && Math.abs(t.initial_quantity - t.quantity) > 1e-9;   // as the open row says it
   const fills = rec.fills || [], orders = rec.orders || [];
   const atBroker = bp ? `${num(bp.quantity, 0)} @ ${num(bp.market_price)} · <span class="${bp.unrealized_pl >= 0 ? "pl-pos" : "pl-neg"}">${usd(bp.unrealized_pl)}</span>`
+    : rec.other_account ? `held in your IBKR account ${escapeHtml(t.account || "")} — log IB Gateway back in to it to manage`
     : rec.on_current_venue ? "not reported yet" : `held on ${escapeHtml(rec.venue_label)} — switch to it to manage`;
   $("#drawer-title").textContent = `${t.symbol} · ${open ? "open" : "closed"} trade`;
   $("#drawer-body .rec-side").innerHTML = `
@@ -528,6 +574,9 @@ function renderRecord(rec) {
       ${open ? `<span>At the broker</span><span>${atBroker}</span><span>Market price</span><span data-price></span>`
       : `<span>P/L</span><span class="${t.realized_pl >= 0 ? "pl-pos" : "pl-neg"}">${usd(t.realized_pl)} (${pct(t.realized_pl_pct)}) · ${num(t.r_multiple, 2)}R</span>`}
       <span>Auto exit</span><span>${t.managed_exit ? "on" : "off"}</span>
+      <span data-term="left_out">Statistics</span><span>${t.excluded
+        ? `<span class="badge warn">left out</span>${t.excluded_note ? ` <span class="muted">${escapeHtml(t.excluded_note)}</span>` : ""}` : "counted"}
+        <button class="ghost mini lockable" id="rec-stats">${t.excluded ? "Count it again" : "Leave out"}</button></span>
       <span>Trade id</span><span><code>${escapeHtml(t.id)}</code></span>
     </div>
     ${p.explanation || p.rationale ? `<h4>Why it was taken</h4><div class="explain">${escapeHtml(p.explanation || p.rationale)}</div>` : ""}
@@ -546,7 +595,40 @@ function renderRecord(rec) {
       deleted once the broker confirms the position is gone.</p>` : ""}`;
   const exitBtn = $("#rec-exit");
   if (exitBtn) exitBtn.onclick = () => confirmExit(t, true);
+  $("#rec-stats").onclick = () => confirmStatistics(t);
   if (open) watchPrice($("#drawer-body [data-price]"), t.symbol);   // while this record stays open
+}
+
+/* The record's "left out of statistics" switch. Leaving a record out is the owner's call, one record at a time:
+   the record, its fills and its orders stay as they are, and it stops counting toward the P/L summary, the
+   Results page, its setup's real-trade record, the odds and the evidence weight made from that. */
+function confirmStatistics(t) {
+  const done = async r => {
+    toastResult(r);
+    if (drawerOpen("record") && S.recordId === t.id) openRecord(t.id);
+    statisticsChanged();
+  };
+  if (t.excluded) { post(`/api/trades/${encodeURIComponent(t.id)}/statistics`, { left_out: false }).then(done); return; }
+  openModal({
+    title: `Leave ${t.symbol} out of statistics?`,
+    bodyHTML: `<p>This record stays as it is, with its fills and orders, and stays in Trade history with a
+        <span class="badge warn">left out</span> badge.</p>
+      <p class="muted">It stops counting toward the P/L summary, the Results page, its setup's real-trade record, and the odds and
+        evidence weight made from that record. Use it for a record that doesn't show how the setup trades: one made by a fault
+        in the order handling, say, or a test. You can count it again at any time.</p>
+      ${t.pair_id ? `<p class="muted">This is one leg of a pair trade. A pair counts as one trade, so <b>both legs</b> are left out together.</p>` : ""}
+      <label class="field">Why (optional) <input type="text" id="stats-note" maxlength="200" placeholder="e.g. order-handling fault"></label>`,
+    okText: "Leave out", okClass: "",
+    onOk: async () => done(await post(`/api/trades/${encodeURIComponent(t.id)}/statistics`,
+      { left_out: true, note: ($("#stats-note") || {}).value || "" })),
+  });
+}
+
+/* A record's mark changed, here or in another tab: the tabs that show statistics draw again. */
+export function statisticsChanged() {
+  if (tabVisible("history")) loadHistory();
+  if (tabVisible("stats")) loadStats();
+  resultsChanged();
 }
 
 export function recordGone(ids) {

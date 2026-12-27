@@ -178,11 +178,11 @@ class ExitManager:
             log.exception("exit manager: could not list open trades")
             return []
         self._forget_all_but({t["id"] for t in open_trades})
-        # only trades held on this venue - an exit can't be sent anywhere else -
-        # and not while one of their close orders is still working
+        # only trades held on this venue, in the account connected now - an exit can't be
+        # sent anywhere else - and not while one of their close orders is still working
         in_flight = self.executor.pending_exit_trade_ids()
         mine = [t for t in open_trades if t["id"] not in in_flight and not t.get("pair_id")   # the pair desk's
-                and not (self.venue and (t.get("broker") or self.venue) != self.venue)]
+                and not (self.venue and (t.get("broker") or self.venue) != self.venue) and not t.get("other_account")]
         if full:
             self.watched = frozenset(t["symbol"] for t in mine)
         else:
@@ -531,7 +531,10 @@ class ExitManager:
             if (side == "LONG" and px >= float(target)) or (side == "SHORT" and px <= float(target)):
                 part = self._scale_out(t, managed, entry, sign, risk_ps)
                 if part is not None:
-                    return close("target-1", qty=part[0], after_fill=part[1])
+                    # a time exit due by now takes the whole position: the part may be waiting on the broker, pass
+                    # after pass (Executor._too_soon), and that mustn't hold a day trade past the close
+                    due = self._time_exit(t) if full else None
+                    return close(due) if due else close("target-1", qty=part[0], after_fill=part[1])
                 return close("target")
 
         # --- 2. time / session exits ------------------------------- #

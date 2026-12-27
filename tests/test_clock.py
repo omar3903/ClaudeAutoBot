@@ -50,3 +50,12 @@ def test_next_session_skips_holiday_weekend():
     nxt_dt, nxt_sess = clock.next_session_change(_t(2026, 9, 4, 20, 30))
     assert nxt_dt.date() == dt.date(2026, 9, 8)      # Tuesday
     assert nxt_sess is Session.PRE
+
+
+def test_the_calendar_covers_the_years_the_replays_look_back_over():
+    closed = [dt.date(2023, 11, 23), dt.date(2024, 3, 29), dt.date(2024, 12, 25), dt.date(2025, 1, 9)]
+    assert not any(clock.is_trading_day(d) for d in closed)
+    assert clock.regular_close_time(dt.date(2024, 11, 29)) == clock.HALF_DAY_CLOSE
+    # every year has its ten holidays, give or take one that falls on a weekend or a day of mourning
+    for year in range(2023, 2029):
+        assert 9 <= sum(d.year == year for d in clock._HOLIDAYS) <= 11

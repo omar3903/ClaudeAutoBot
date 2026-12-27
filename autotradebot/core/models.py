@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .enums import (
     AssetClass,
@@ -45,6 +45,9 @@ class Quote:
     #: where the broker's quote came from: "stream" or "snapshot" (empty for a price read off a candle).
     #: Not part of its value: the same prices are the same quote wherever they came from
     source: str = field(default="", compare=False)
+    #: the sides nobody quoted, "bid" and / or "ask": filled in around the last price, so that whatever shows or
+    #: simulates a price has one. An entry takes them for missing - it can't be filled there (engine._chase_check)
+    made_up: Tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def mid(self) -> float:
@@ -61,7 +64,7 @@ class Position:
     symbol: str
     quantity: float                     # signed: negative = short
     avg_price: float
-    market_price: float = 0.0
+    market_price: float = 0.0           # 0 = the broker gave no price
     asset_class: AssetClass = AssetClass.EQUITY
 
     @property
@@ -69,8 +72,9 @@ class Position:
         return Side.LONG if self.quantity >= 0 else Side.SHORT
 
     @property
-    def unrealized_pl(self) -> float:
-        return (self.market_price - self.avg_price) * self.quantity
+    def unrealized_pl(self) -> Optional[float]:
+        """None while the broker gives no price: a mark of 0 is no total loss."""
+        return (self.market_price - self.avg_price) * self.quantity if self.market_price > 0 else None
 
 
 @dataclass
@@ -78,7 +82,7 @@ class Account:
     account_id: str
     equity: float = 0.0                  # net liquidation value
     cash: float = 0.0
-    buying_power: float = 0.0
+    buying_power: Optional[float] = None    # None = the broker reported none; 0 and below = nothing is left
     day_trade_buying_power: float = 0.0
     is_cash_account: bool = False
     round_trips: int = 0                 # broker-reported day trades in last 5 sessions

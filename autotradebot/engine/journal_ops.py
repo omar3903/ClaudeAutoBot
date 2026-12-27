@@ -13,7 +13,9 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..research.replay import ReplaySettings
-from ..research.journal import ROLLING_SESSIONS, build_review, first_sightings, review_day
+from ..research.journal import (ROLLING_SESSIONS, build_review, closed_stats, counted, first_sightings, review_day,
+                                trade_rows, with_money, without_left_out)
+from ..research.results import session_of, session_open
 from ..research.movers import build_movers, read_session, rolling_capture, session_bounds
 from ..signals.calendar import describe as describe_report, next_report, sessions_until
 from .chart import candles
@@ -24,6 +26,30 @@ from ..util import clock
 from .support import movers_built
 
 log = logging.getLogger(__name__)
+
+
+def _pairs_sentence(rows: Sequence[Mapping[str, Any]]) -> str:
+    """The report's sentence on the pair trades closed that session, with the R of the ones that count: a pair
+    left out of statistics is said, and is in no total."""
+    kept = counted(rows)
+    said = f"{len(rows)} pair trade{'s' if len(rows) != 1 else ''} closed"
+    total = f"{sum(float(r.get('r_multiple') or 0.0) for r in kept):+.2f}R"
+    if len(kept) == len(rows):
+        return f"{said}: {total} in all."
+    return f"{said}, left out of statistics." if not kept else (
+        f"{said}, {len(rows) - len(kept)} of them left out of statistics: {total} in all for the rest.")
+
+
+def _pairs_as_marked(review: Dict[str, Any], marked: set) -> Dict[str, Any]:
+    """A stored review with its pair trades' marks as they stand now (``marked``: the pairs left out of
+    statistics), and the sentence on them written again when one has changed since."""
+    was = review.get("pairs") or []
+    rows = [{**r, "excluded": r.get("id") in marked} for r in was]
+    if all(r["excluded"] == bool(w.get("excluded")) for r, w in zip(rows, was)):
+        return review
+    said = _pairs_sentence(was)
+    return {**review, "pairs": rows,
+            "lessons": [_pairs_sentence(rows) if line == said else line for line in review.get("lessons") or []]}
 
 
 class JournalOps:
@@ -124,11 +150,10 @@ class JournalOps:
             fees_since=self.repo.first_fee_day())
         if pair_trades:
             review["pairs"] = [{k: r.get(k) for k in ("id", "pair", "side", "opened_at", "closed_at", "entry_z",
-                                                   "exit_z_at", "exit_reason", "realized_pl", "r_multiple", "by")}
+                                                   "exit_z_at", "exit_reason", "realized_pl", "r_multiple", "by",
+                                                   "excluded")}
                               for r in pair_trades]
-            total = sum(float(r.get("r_multiple") or 0.0) for r in pair_trades)
-            review["lessons"].append(f"{len(pair_trades)} pair trade{'s' if len(pair_trades) != 1 else ''} "
-                                     f"closed: {total:+.2f}R in all.")
+            review["lessons"].append(_pairs_sentence(pair_trades))
         if cfg.journal.movers > 0:
             built = earlier.get("movers")
             review["movers"] = self._movers(day, review, plays) or (self._stale_movers(day, built)
@@ -204,7 +229,7 @@ class JournalOps:
         listing and contract lookups for the whole market share IB Gateway with the orders."""
         if self._movers_ready(day):
             return True
-        if self.settings.config.journal.movers <= 0 or not self.md.attached or clock.is_market_open():
+        if self.settings.config.journal.movers <= 0 or not self.md.connected or clock.is_market_open():
             return False
         try:
             self.scanner.update_market_daily(day)
@@ -362,10 +387,72 @@ class JournalOps:
 
     def journal_state(self, limit: int = 60) -> Dict[str, Any]:
         cfg = self.settings.config.journal
-        return {"enabled": cfg.enabled, "review_at": cfg.review_at, "days": self.journal.days(limit)}
+        return {"enabled": cfg.enabled, "review_at": cfg.review_at, "days": self._days_as_marked(self.journal.days(limit))}
+
+    def _left_out(self) -> List[Dict[str, Any]]:
+        """The closed records the owner marked as left out of statistics - none, when they can't be read."""
+        try:
+            return self.repo.excluded_trades()
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the records left out of statistics", exc_info=True)
+            return []
+
+    def _days_as_marked(self, days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The Reports list with the records marked as left out of statistics taken out of each session's
+        closed trades, R and P/L. A review keeps the figures it was written with; a mark set afterwards is
+        applied here, from the trade records, to the sessions it touches, and a session whose review was written
+        without a marked record is counted again too - its mark may be lifted since. The rest stay as written."""
+        marked = {str(session_of(t)) for t in self._left_out() if not t.get("pair_id")}
+        out = []
+        for row in days:
+            if row["session"] in marked or row.get("wrote_left_out"):
+                try:
+                    day = dt.date.fromisoformat(row["session"])
+                    stats = closed_stats(trade_rows([t for t in self.repo.closed_trades_between(day, day)
+                                                     if not t.get("pair_id")]))
+                    row = {**row, "trades": stats["trades"], "total_r": stats.get("total_r", 0.0),
+                           "realized_pl": stats["realized_pl"], "left_out": stats["left_out"]}
+                except Exception:  # noqa: BLE001 - the row stays as it was written
+                    log.debug("could not recount %s for the Reports list", row["session"], exc_info=True)
+            out.append(row)
+        return out
+
+    def _as_marked(self, day: dt.date, review: Dict[str, Any]) -> Dict[str, Any]:
+        """A stored review with the marks as they stand now (research/journal.py without_left_out)."""
+        marked = self._left_out()
+        review = _pairs_as_marked(review, {t["pair_id"] for t in marked if t.get("pair_id")})
+        touched = marked or any((review.get("left_out") or {}).get(k) for k in ("day", "window"))
+        # a review from before the per-setup table had its money columns gets them from the same trades
+        bare = any(row.get("live_trades") and "live_pl_a_session" not in row for row in review.get("strategies") or [])
+        if not touched and not bare:
+            return review                                  # nothing is marked, and nothing was when it was written
+        try:
+            first = min(clock.last_n_sessions(day, ROLLING_SESSIONS))
+            rolling = self.repo.closed_trades_between(first, day)
+            if touched:
+                review = without_left_out(review, {t["id"] for t in marked}, rolling)
+            return with_money(review, rolling)
+        except Exception:  # noqa: BLE001 - the review as written is better than none
+            log.debug("could not recount the review of %s", day, exc_info=True)
+            return review
+
+    def _session_yardstick(self, day: dt.date, review: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+        """The two market yardsticks for one session's report (ResearchOps.yardstick), on what the account its
+        trades were made at was worth when the session opened - the account orders go to now, for a session
+        without trades. Worked out as the report is read, so the reports written before it have it too."""
+        venues = [t.get("venue") or "paper" for t in (*(review.get("trades") or []), *(review.get("opened") or []))]
+        venue = max(sorted(set(venues)), key=venues.count) if venues else self._venue
+        try:
+            capital = self.repo.equity_at(venue, session_open(day))
+        except Exception:  # noqa: BLE001 - the percentages still stand without the account's value
+            capital = None
+        return self.yardstick(day, day, capital)
 
     def journal_review(self, day: dt.date) -> Optional[Dict[str, Any]]:
         review = self.journal.get(day)
+        if review is not None:
+            review = self._as_marked(day, review)
+            review["yardstick"] = self._session_yardstick(day, review)
         if movers_built(review):
             sessions = [d["session"] for d in self.journal.days(3 * ROLLING_SESSIONS) if d["session"] <= day.isoformat()]
             review["capture"] = rolling_capture(r for s in sessions if (r := self.journal.get(dt.date.fromisoformat(s))))

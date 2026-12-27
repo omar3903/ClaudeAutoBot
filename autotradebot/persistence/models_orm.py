@@ -106,6 +106,9 @@ class Trade(Base):
     kind: Mapped[str] = mapped_column(sa.String(16))
     timeframe: Mapped[str] = mapped_column(sa.String(16))
     broker: Mapped[str] = mapped_column(sa.String(16), default="paper")
+    #: the broker account it was opened in, whole - private, so it leaves the repository only masked (trade_to_dict).
+    #: None on a record from before it was kept, until the position check sees its shares, and on the simulator's
+    account: Mapped[Optional[str]] = mapped_column(sa.String(24), nullable=True)
 
     status: Mapped[str] = mapped_column(sa.String(12), default="OPEN", index=True)  # OPEN / CLOSED
     quantity: Mapped[float] = mapped_column(MONEY, default=0)
@@ -123,8 +126,8 @@ class Trade(Base):
     entry_context: Mapped[Optional[dict]] = mapped_column(sa.JSON, nullable=True)
     #: seconds from the order going out to the fill coming back - the entry's, and the app's own exit's.
     #: A marketable order's is the broker's speed; a limit's includes the time it rested for its price
-    #: (the daily review tells the two apart). A stop or target resting at the broker has none, nor an
-    #: entry taken back after a restart, whose send time isn't known
+    #: (the daily review tells the two apart). A stop or target resting at the broker has none; an entry
+    #: taken back after a restart is timed from when its play was decided on, just before it went out
     entry_latency_s: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)
     exit_submitted_at: Mapped[Optional[dt.datetime]] = mapped_column(sa.DateTime, nullable=True)
     exit_latency_s: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)
@@ -164,6 +167,12 @@ class Trade(Base):
     session_date: Mapped[Optional[dt.date]] = mapped_column(sa.Date, nullable=True, index=True)
     #: the pair trade this is one leg of (see pairs/desk.py); its exits belong to the pair desk
     pair_id: Mapped[Optional[str]] = mapped_column(sa.String(32), nullable=True, index=True)
+    #: left out of statistics - the owner's own mark on a record that shouldn't count toward any record or
+    #: average (one made by a fault in the order handling, say, or a test). The Stats tab, the Results page, each
+    #: setup's real-trade record, the odds and the evidence weights all skip it; the record itself stays as it
+    #: is, with its fills and orders. Nothing in the app sets it: only the record's own switch does
+    excluded: Mapped[bool] = mapped_column(sa.Boolean, default=False)
+    excluded_note: Mapped[str] = mapped_column(sa.String(200), default="")     # why, in the owner's words
 
     notes: Mapped[str] = mapped_column(sa.Text, default="")
     created_at: Mapped[dt.datetime] = mapped_column(sa.DateTime, default=_utcnow)

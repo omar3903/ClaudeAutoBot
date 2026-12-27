@@ -179,3 +179,19 @@ def test_the_hidden_characters_these_tests_use_are_written_as_escapes():
     source = pathlib.Path(__file__).read_text(encoding="utf-8")
     raw = sorted({f"U+{ord(ch):04X}" for ch in source if unicodedata.category(ch) in ("Zl", "Zp", "Cf")})
     assert raw == []
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_setting_named_inside_another_ones_quoted_lines_is_never_taken_for_it(env, quote):
+    """A quoted value may run over several lines. One of them reading like the setting used to be rewritten in its
+    place, and the real line dropped as a duplicate: the setting was gone at the next start."""
+    before = f"NOTE={quote}first line\nIBKR_HOST=written in a note\nlast line{quote}\nIBKR_HOST=10.0.0.5\n"
+    env.write_text(before, encoding="utf-8")
+    with pytest.raises(ValueError, match="Gateway host: not saved") as refused:
+        ss.write({"IBKR_HOST": "127.0.0.1"}, path=env)
+    assert "nothing was changed" in str(refused.value).lower() and "127.0.0.1" not in str(refused.value)
+    assert env.read_text(encoding="utf-8") == before and "IBKR_HOST" not in os.environ
+    assert not env.with_name(".env.tmp").exists()
+    assert ss.write({"IBKR_CLIENT_ID": "12"}, path=env) == ["IBKR_CLIENT_ID"]     # another setting still saves
+    kept = dotenv_values(env)
+    assert (kept["IBKR_HOST"], kept["NOTE"].splitlines()[1]) == ("10.0.0.5", "IBKR_HOST=written in a note")

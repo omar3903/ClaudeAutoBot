@@ -18,6 +18,7 @@ from ..research.history import replay_symbols
 from ..research.in_play import in_play
 from ..research.replay import ReplaySettings
 from ..research.journal import live_records
+from ..research.results import yardsticks
 from ..research.weights import evidence_multiplier, pooled_odds
 from ..quant.sizing import MIN_TRADES as KELLY_MIN_TRADES, half_kelly_risk_pct
 from ..pairs.model import KEY as PAIRS_KEY
@@ -77,8 +78,7 @@ class ResearchOps:
             market=self._regime_history, earnings=self.earnings.times if cfg.signals.enabled else None,
             pairs=self._pair_replay_inputs() if cfg.pairs.enabled else None,
             held_out_fraction=float(cfg.replay.held_out_fraction),
-            news=self._news_history if cfg.signals.enabled else None, benchmark=BENCHMARK,
-            records=self.strategy_odds(), resume=resume)
+            news=self._news_history if cfg.signals.enabled else None, benchmark=BENCHMARK, resume=resume)
 
     def _resume_replay(self) -> None:
         """Once after a start, from the scan loop: pick up the replay a restart interrupted. The runner
@@ -135,8 +135,43 @@ class ResearchOps:
         proof = {s.key: self.autopilot.proof_missing(s.key) or "" for s in self.scanner.strategies}
         proof.update(self._one_candle_proof(proof))
         return {**state, "evidence": self.evidence_state(), "proof": proof, "look_ahead_regime": self.regime.look_ahead,
+                "yardstick": self._replay_yardstick(state),
                 "defaults": {"sessions": cfg.sessions, "swing_sessions": cfg.swing_sessions,
                              "held_out_fraction": cfg.held_out_fraction}}
+
+    def yardstick(self, first: dt.date, last: dt.date, capital: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """The two yardsticks for a result over the sessions ``first`` .. ``last`` on ``capital``
+        (research/results.py yardsticks): holding the S&P 500 fund, and the fund bought at each open and
+        sold at each close. From the fund's daily candles on disk - the long research history carried
+        forward with the live store's - so it needs no connection. None when they don't cover the sessions."""
+        try:
+            return yardsticks(self.md.deep_frame(BENCHMARK), first, last, capital, symbol=BENCHMARK)
+        except Exception:  # noqa: BLE001 - a report without its yardstick is still a report
+            log.debug("could not work out the yardstick for %s .. %s", first, last, exc_info=True)
+            return None
+
+    def _replay_yardstick(self, state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The yardsticks over the sessions the last replay covered - the day-trade setups' and the swing
+        setups', which reach further back - on what the account is worth now: the replay counts in R and
+        has no capital of its own. None before the first replay."""
+        last = state.get("last_session")
+        try:
+            if last:
+                last = dt.date.fromisoformat(str(last))
+            elif state.get("ran_at"):         # a replay saved before it kept the session: the one before it ran
+                last = clock.prev_trading_day(clock.session_date(dt.datetime.fromisoformat(str(state["ran_at"]))))
+        except ValueError:
+            last = None
+        if not last:
+            return None
+        capital = float(self._account.equity) if self._account is not None and self._account.equity > 0 else None
+        out = {}
+        for frame, n in (("INTRADAY", state.get("sessions")), ("SWING", state.get("swing_sessions"))):
+            days = clock.last_n_sessions(last, int(n)) if n else ()
+            found = self.yardstick(days[0], days[-1], capital) if days else None
+            if found:
+                out[frame] = found
+        return out or None
 
     def _one_candle_proof(self, proof: Dict[str, str]) -> Dict[str, str]:
         """A day setup that fires on one candle by its nature - its trigger bar moves into its own look-back
@@ -222,7 +257,7 @@ class ResearchOps:
             try:
                 first = min(clock.last_n_sessions(today, self.LIVE_SESSIONS))
                 closed = self.repo.closed_trades_between(first, today)
-                closed += [{"strategy": PAIRS_KEY, "r_multiple": r["r_multiple"]}
+                closed += [{"strategy": PAIRS_KEY, "r_multiple": r["r_multiple"], "excluded": r.get("excluded")}
                            for r in self.repo.pair_trades_closed_between(first, today)]
                 self._live_stats = live_records(closed)
             except Exception:  # noqa: BLE001
@@ -279,6 +314,29 @@ class ResearchOps:
         self.strategy_risk_pct(key)                            # sized now, or already
         return PRACTICE_LABEL if key in self._practice else None
 
+    def practice_position(self, key: str) -> Optional[float]:
+        """The share of the per-position cap a strategy's position may hold, for size_play: risk.practice_position_pct
+        of it while the strategy is at practice size (strategy_risk_pct - the replay hasn't proven it), None - the
+        usual cap - once it is proven, or with the setting at 100."""
+        self.strategy_risk_pct(key)                            # sized now, or already
+        share = float(getattr(self.settings.config.risk, "practice_position_pct", 100.0)) / 100.0
+        return share if key in self._practice and share < 1.0 else None
+
+    def practice_note(self) -> str:
+        """What practice size comes to, in a few words, for the status strip and the settings: the risk, as the
+        position size factor scales it (size_play), and the most one position may hold, which the factor doesn't
+        raise."""
+        risk = self.settings.config.risk
+        share = float(getattr(risk, "practice_position_pct", 100.0))
+        factor = float(self.size_factor)
+        pct = round(PRACTICE_RISK * float(risk.max_risk_per_trade_pct) * factor, 4)
+        words = f"{pct:g}% of the account at risk a trade"
+        if factor != 1.0:
+            words = f"at position size factor {factor:g}x, {words}"
+        if share < 100.0:
+            words += f", {float(risk.max_position_pct_of_equity) * share / 100.0:g}% of it at most in one position"
+        return words
+
     def _entry_context(self, p: Play, operator: str, sizing: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """What a play was taken on, kept in its evidence for the journal. ``sizing``: how the entry was sized
         (TradingEngine._sizing_record) - the risk, the size factor and which limit decided the share count."""
@@ -297,6 +355,12 @@ class ResearchOps:
                              "timeframes": list(self.filters.timeframes),
                              # the setups skipped as losers then, so a later review judges by these, not later replays
                              "replay_losers": [row["strategy"] for row in self.autopilot.replay_losers()],
+                             # the practice position cap in force (100 = off), and the loss stops
+                             "practice_position_pct": float(getattr(self.settings.config.risk,
+                                                                    "practice_position_pct", 100.0)),
+                             **{k: getattr(self.autopilot, k, None) for k in (
+                                 "max_daily_loss_pct", "daily_loss_counts_open", "rolling_loss_pct",
+                                 "rolling_loss_sessions", "max_per_strategy")},
                              **{k: getattr(self.autopilot, k) for k in (
                     "require_proven", "min_confidence", "min_swing_confidence", "min_reward_risk",
                     "min_confirmations", "confirm_on_new_candle", "model_mode", "max_auto_positions",

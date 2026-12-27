@@ -83,6 +83,7 @@ class CapitalOps:
         state["split"].update(on=self._both_kinds(), set_pct=self.day_trade_pct)
         state["size_factor"] = self.size_factor
         state["max_position_pct"] = float(self.settings.config.risk.max_position_pct_of_equity)
+        state["practice_position_pct"] = float(getattr(self.settings.config.risk, "practice_position_pct", 100.0))
         return state
 
     def _both_kinds(self) -> bool:
@@ -138,8 +139,9 @@ class CapitalOps:
                 "note": note + ". The caps on open risk, per stock, liquidity and buying power still hold."}
 
     def set_max_position_pct(self, pct: Any) -> Dict[str, Any]:
-        """The most one position may hold, 1-100% of the account's value (risk.max_position_pct_of_equity). Day
-        trades' stops are tight, so this cap - not the risk budget - usually decides their size."""
+        """The most one position may hold, 1-100% of the account's value, or of the amount set as trading capital
+        (risk.max_position_pct_of_equity). Day trades' stops are tight, so this cap - not the risk budget - usually
+        decides their size."""
         locked = self._locked()
         if locked:
             return {"ok": False, "reason": locked}
@@ -154,10 +156,26 @@ class CapitalOps:
         self._settings_changed()
         state = self.capital_state()
         self._publish("capital.updated", capital=state)
+        whose = "the trading capital" if self.capital.get(self._venue) else "the account's value"
         return {"ok": True, "capital": state,
-                "note": f"One position may now hold up to {value:g}% of the account's value. A day trade's tight stop "
+                "note": f"One position may now hold up to {value:g}% of {whose}"
+                        + self._position_cap_notes(value) + ". A day trade's tight stop "
                         "usually makes this the cap that decides its size; the open-risk ceiling, 1% of the stock's "
                         "daily volume and the buying power still hold."}
+
+    def _position_cap_notes(self, value: float) -> str:
+        """What else holds a position under the "Max % per position" just set: the cap on one stock, which only
+        config.yaml changes, and the smaller cap of a setup at practice size."""
+        risk, out = self.settings.config.risk, ""
+        per_stock = getattr(risk, "max_symbol_pct_of_equity", None)
+        if per_stock is not None and value > float(per_stock):
+            out += (f" - though never more than the {float(per_stock):g}% allowed in one stock "
+                    "(risk.max_symbol_pct_of_equity in config.yaml)")
+        share = float(getattr(risk, "practice_position_pct", 100.0))
+        if share < 100.0:
+            out += (f"; a setup the replay hasn't proven holds {value * share / 100.0:g}% at most "
+                    f"({share:g}% of this cap, risk.practice_position_pct)")
+        return out
 
     def _over_share_note(self, state: Optional[Dict[str, Any]]) -> str:
         """Said once, when a change leaves a kind of trade holding more than its share."""
@@ -229,4 +247,5 @@ class CapitalOps:
             account = accounts[capital.kind_of(p.timeframe)]
             size_play(p, account, self.settings.config.risk, open_risk_used=self._risk_used(open_risk, account),
                       symbol_notional=exposure.get(p.symbol, 0.0), risk_pct=self._play_risk_pct(p),
-                      risk_why=self.strategy_risk_why(p.strategy), size_factor=self.size_factor)
+                      risk_why=self.strategy_risk_why(p.strategy), size_factor=self.size_factor,
+                      practice_position=self.practice_position(p.strategy))

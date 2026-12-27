@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +38,9 @@ class _Repo:
         self.t = {x["id"]: dict(x) for x in trades}
         self.settled = []                        # (play id, status, outcome) - what became of each sent play
         self.paid = []                           # (trade id, ENTRY | EXIT, broker order id, commission) per booking
+        self.filled = []                         # (trade id, ENTRY | EXIT, when it filled) per booking
+        self.fills = []                          # the exits booked, as trade_record gives a trade's fills
+        self.audit = []                          # the order audit's rows (_AuditedRepo)
 
     def settle_play(self, play_id, status, outcome=None):
         self.settled.append((play_id, status, outcome))
@@ -47,28 +52,44 @@ class _Repo:
     def get_trade(self, tid):
         return dict(self.t[tid]) if tid in self.t else None
 
+    def trade_record(self, tid):
+        """The trade, the exits booked off it and the orders sent for it, as Repository.trade_record gives them."""
+        return {"trade": self.get_trade(tid), "fills": [f for f in self.fills if f["trade_id"] == tid],
+                "orders": [{**{k: r[k] for k in ("action", "ok", "message", "request")},
+                            "ts": r["ts"].isoformat() if r["ts"] else None,
+                            "order_id": str(r["response"].get("order_id") or "")}
+                           for r in self.audit if r["trade_id"] == tid]} if tid in self.t else None
+
+    def _exit_booked(self, tid, qty, price, commission, order_id, exit_time):
+        at = exit_time or dt.datetime.now(dt.timezone.utc)
+        self.paid.append((tid, "EXIT", order_id, commission))
+        self.filled.append((tid, "EXIT", exit_time))
+        self.fills.append({"trade_id": tid, "leg": "EXIT", "quantity": float(qty), "price": price,
+                           "commission": commission, "broker_order_id": order_id, "ts": at.isoformat()})
+
     def update_trade_risk(self, tid, **kw):
         self.t[tid].update({k: v for k, v in kw.items() if v is not None})
 
     def open_trade(self, play, price, qty, venue, order_id, commission=0.0, order_type="LIMIT",
-                   order_session="REGULAR", entry_context=None, submitted_at=None, decision=None):
+                   order_session="REGULAR", entry_context=None, submitted_at=None, decision=None, entry_time=None):
         tid = f"t{len(self.t) + 1}"
         self.t[tid] = _trade(id=tid, symbol=play.symbol, entry_price=price, quantity=qty, broker=venue)
         self.t[tid]["entry_context"], self.t[tid]["submitted_at"] = entry_context, submitted_at
         self.t[tid]["decision"] = decision
         self.paid.append((tid, "ENTRY", order_id, commission))
+        self.filled.append((tid, "ENTRY", entry_time))
         return tid
 
     def close_trade(self, tid, exit_price, exit_reason="", decision_price=None, submitted_at=None, commission=0.0,
-                    broker_order_id=""):
+                    broker_order_id="", exit_time=None):
+        self._exit_booked(tid, self.t[tid]["quantity"], exit_price, commission, broker_order_id, exit_time)
         self.t[tid].update(status="CLOSED", exit_price=exit_price, exit_reason=exit_reason,
                            exit_decision_price=decision_price, exit_submitted_at=submitted_at)
-        self.paid.append((tid, "EXIT", broker_order_id, commission))
         return dict(self.t[tid])
 
     def reduce_trade(self, tid, exit_qty, exit_price, exit_reason="", commission=0.0, stop_price=None,
-                     target_price=None, broker_order_id=""):
-        self.paid.append((tid, "EXIT", broker_order_id, commission))
+                     target_price=None, broker_order_id="", exit_time=None):
+        self._exit_booked(tid, exit_qty, exit_price, commission, broker_order_id, exit_time)
         t = self.t[tid]
         t["quantity"] -= exit_qty
         t["banked_pl"] = t.get("banked_pl", 0.0) + (exit_price - t["entry_price"]) * exit_qty
@@ -317,6 +338,18 @@ def test_orders_that_couldnt_be_listed_after_a_restart_are_taken_over_by_a_later
     assert told == [["play_left"]]                      # Autopilot hears of the entry it sent
     ex.sync_open_orders()
     assert told == [["play_left"]] and broker.cancelled == []                   # taken over once
+
+
+def test_an_entry_taken_over_partly_filled_is_said_to_have_filled_so_many_of_its_whole_size():
+    left = OrderResult(order_id="21", status="PARTIALLY_FILLED", symbol="AAA", submitted_qty=29, filled_qty=22,
+                       avg_fill_price=100.0, side=Side.LONG, tag="play_left")
+    broker, heard = _Broker({"AAA": 22}, working=[left]), []
+    ex = _executor(broker, _Repo([]), bus=SimpleNamespace(publish=lambda topic, **p: heard.append((topic, p))))
+    ex.adopt_working_orders()
+    broker.reports["21"] = replace(left, status="CANCELED")
+    ex.sync_open_orders()
+    [failed] = [p for topic, p in heard if topic == "order.failed"]
+    assert "after 22 of 29 shares filled" in failed["msg"]
 
 
 def test_an_entry_being_placed_is_never_taken_over_as_an_earlier_runs_beside_it():
@@ -659,6 +692,52 @@ def test_an_entry_the_broker_loses_track_of_books_what_its_executions_show_it_bo
     assert failed["filled_qty"] == 4.0 and "after 4 of 10 shares filled" in failed["msg"]   # it ended with part bought
 
 
+def _minutes_ago(n):
+    import datetime as dt
+
+    return dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=n)
+
+
+def test_an_order_is_booked_at_the_time_its_last_share_filled_not_when_the_app_heard_of_it():
+    broker, repo = _Broker({"AAA": 10}), _Repo([])
+    ex = _executor(broker, repo)
+    _entry(ex)
+    first, last, out = _minutes_ago(42), _minutes_ago(40), _minutes_ago(20)     # the connection was down since
+    broker.reports["1"] = OrderResult(order_id="1", status="FILLED", symbol="AAA", submitted_qty=10, filled_qty=10,
+                                      avg_fill_price=100.0, fills=[
+        Fill(order_id="1", symbol="AAA", side=Side.LONG, quantity=6, price=100.0, ts=first),
+        Fill(order_id="1", symbol="AAA", side=Side.LONG, quantity=4, price=100.0, ts=last)])
+    ex.sync_open_orders()
+    assert repo.filled == [("t1", "ENTRY", last)]
+    assert ex.close_trade("t1")["ok"]
+    broker.reports["2"] = OrderResult(order_id="2", status="CANCELED", symbol="AAA", submitted_qty=10, filled_qty=3,
+                                      avg_fill_price=101.0, fills=[
+        Fill(order_id="2", symbol="AAA", side=Side.SHORT, quantity=3, price=101.0, ts=out)])
+    ex.sync_open_orders()                                              # part of the exit, which then died
+    assert repo.filled[1:] == [("t1", "EXIT", out)]
+
+
+def test_an_order_booked_from_the_executions_carries_their_time():
+    at = _minutes_ago(30)
+    # one the broker no longer knows
+    broker, repo = _Broker({"AAA": 10}), _Repo([])
+    ex = _executor(broker, repo)
+    play = _entry(ex)
+    broker.reports["1"] = OrderResult(order_id="1", status="UNKNOWN", symbol="?", submitted_qty=0)
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="1", symbol="AAA", side=Side.LONG, quantity=10, price=100.02, tag=play.id, ts=at)]
+    for _ in range(ex.LOST_AFTER_POLLS):
+        ex.sync_open_orders()
+    assert repo.filled == [("t1", "ENTRY", at)]
+    # and an exit reported filled with neither a price nor its fills, as one rebuilt after a reconnect is
+    assert ex.close_trade("t1", reason="manual")["ok"]
+    broker.reports["2"] = OrderResult(order_id="2", status="FILLED", symbol="AAA", submitted_qty=10, filled_qty=10)
+    broker.get_fills = lambda symbol=None: [
+        Fill(order_id="2", symbol="AAA", side=Side.SHORT, quantity=10, price=97.5, tag="exit:t1", ts=at)]
+    ex.sync_open_orders()
+    assert repo.filled[1:] == [("t1", "EXIT", at)] and repo.t["t1"]["status"] == "CLOSED"
+
+
 def test_an_entry_the_broker_loses_track_of_is_not_given_up_while_its_executions_cant_be_read():
     from autotradebot.core.models import Fill
 
@@ -887,6 +966,7 @@ def test_an_entry_the_broker_didnt_answer_that_filled_at_once_is_booked_from_its
     ex.sync_open_orders()
     [t] = repo.open_trades()
     assert (t["quantity"], t["entry_price"], t["entry_context"]) == (10, 100.5, {"schema": 1})
+    assert repo.filled == [(t["id"], "ENTRY", broker.get_fills()[0].ts)]
     assert ex.working_entries() == [] and ex._unknown == {} and len(broker.orders) == 1
     assert [p["adopted"][0]["order_id"] for topic, p in heard if topic == "orders.adopted"] == ["1"]
 
@@ -920,6 +1000,39 @@ def test_an_entry_called_off_before_it_is_found_is_cancelled_as_it_is_found():
     assert ex.cancel_pending_entries() == 1                                # a quit
     ex.sync_open_orders()
     assert broker.cancelled == ["1"] and [w["order_id"] for w in ex.working_entries()] == ["1"]   # followed to its end
+
+
+def test_an_entry_a_quit_cancels_is_followed_to_its_end_and_the_part_that_filled_is_booked(monkeypatch):
+    from autotradebot.execution import executor as executor_module
+
+    now = [1000.0]
+    monkeypatch.setattr(executor_module.time, "monotonic", lambda: now[0])
+    broker, repo = _Broker(), _Repo([])
+    ex = _executor(broker, repo)
+    assert ex.execute_play(_day_play(), Account(account_id="DU"), plan=PLAN)["ok"]
+    broker.reports["1"] = OrderResult(order_id="1", status="WORKING", symbol="AAA", submitted_qty=10, filled_qty=4,
+                                      avg_fill_price=100.02)
+    ex.sync_open_orders()                                                  # 4 of the 10 bought, the rest working
+    assert ex.cancel_pending_entries() == 1 and broker.cancelled == ["1"]
+    [w] = ex.working_entries()
+    assert (w["order_id"], w["filled"], w["calling_off"]) == ("1", 4, "cancelled when quitting")
+    assert ex.cancel_pending_entries() == 0 and broker.cancelled == ["1"]   # called off already: left to that
+    now[0] += ex.CANCEL_AGAIN_S
+    ex.sync_open_orders()                                                  # still working: the cancel didn't take
+    assert broker.cancelled == ["1", "1"] and repo.open_trades() == []
+
+    broker.reports["1"] = OrderResult(order_id="1", status="CANCELED", symbol="AAA", submitted_qty=10, filled_qty=4,
+                                      avg_fill_price=100.02)
+    ex.sync_open_orders()
+    assert [(t["symbol"], t["quantity"]) for t in repo.open_trades()] == [("AAA", 4)] and ex.working_entries() == []
+
+
+def test_the_simulators_entries_are_let_go_as_a_quit_cancels_them():
+    broker = _Broker()
+    ex = Executor(broker, _Repo([]), cfg=get_settings().config.execution, bus=SILENT, venue="paper")
+    assert ex.execute_play(_day_play(), Account(account_id="SIM"), plan=PLAN)["ok"]
+    assert ex.cancel_pending_entries() == 1                                # its reset wipes what they bought
+    assert broker.cancelled == ["1"] and ex.working_entries() == []
 
 
 def test_an_unanswered_entry_still_not_found_while_the_broker_is_disconnected_is_said(monkeypatch):
@@ -1321,10 +1434,6 @@ def test_the_order_sync_skips_an_order_the_broker_cant_read_but_logs_any_other_f
 # ---------------------------------------------------------------- the order audit
 class _AuditedRepo(_Repo):
     """The fake repository, keeping the order audit's rows as the real one is handed them."""
-
-    def __init__(self, trades):
-        super().__init__(trades)
-        self.audit = []
 
     def record_order_audit(self, action, request, response, ok, broker, play_id="", trade_id="", message="",
                            ts=None):

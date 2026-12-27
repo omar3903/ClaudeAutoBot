@@ -1,7 +1,7 @@
 """US equity market clock + calendar.
 
 Knows the four sessions (closed / pre-market / regular / post-market), NYSE
-full-day holidays and half-days (1:00 pm early close) through 2028, and can
+full-day holidays and half-days (1:00 pm early close) from 2023 through 2028, and can
 say exactly what the market is doing right now and when it next opens/closes.
 
 Extended hours used here (America/New_York):
@@ -45,7 +45,20 @@ class Session(str, Enum):
 
 # NYSE full-day closures  ->  name
 _HOLIDAYS: Dict[dt.date, str] = {
-    dt.date(2025, 1, 1): "New Year's Day", dt.date(2025, 1, 20): "Martin Luther King Jr. Day",
+    dt.date(2023, 1, 2): "New Year's Day (observed)", dt.date(2023, 1, 16): "Martin Luther King Jr. Day",
+    dt.date(2023, 2, 20): "Washington's Birthday", dt.date(2023, 4, 7): "Good Friday",
+    dt.date(2023, 5, 29): "Memorial Day", dt.date(2023, 6, 19): "Juneteenth",
+    dt.date(2023, 7, 4): "Independence Day", dt.date(2023, 9, 4): "Labor Day",
+    dt.date(2023, 11, 23): "Thanksgiving Day", dt.date(2023, 12, 25): "Christmas Day",
+
+    dt.date(2024, 1, 1): "New Year's Day", dt.date(2024, 1, 15): "Martin Luther King Jr. Day",
+    dt.date(2024, 2, 19): "Washington's Birthday", dt.date(2024, 3, 29): "Good Friday",
+    dt.date(2024, 5, 27): "Memorial Day", dt.date(2024, 6, 19): "Juneteenth",
+    dt.date(2024, 7, 4): "Independence Day", dt.date(2024, 9, 2): "Labor Day",
+    dt.date(2024, 11, 28): "Thanksgiving Day", dt.date(2024, 12, 25): "Christmas Day",
+
+    dt.date(2025, 1, 1): "New Year's Day", dt.date(2025, 1, 9): "Day of mourning for President Carter",
+    dt.date(2025, 1, 20): "Martin Luther King Jr. Day",
     dt.date(2025, 2, 17): "Washington's Birthday", dt.date(2025, 4, 18): "Good Friday",
     dt.date(2025, 5, 26): "Memorial Day", dt.date(2025, 6, 19): "Juneteenth",
     dt.date(2025, 7, 4): "Independence Day", dt.date(2025, 9, 1): "Labor Day",
@@ -72,6 +85,11 @@ _HOLIDAYS: Dict[dt.date, str] = {
 
 # NYSE 1:00 pm early closes (day before July 4, day after Thanksgiving, Christmas Eve)
 _HALF_DAYS: Dict[dt.date, str] = {
+    dt.date(2023, 7, 3): "Independence Day (early close)",
+    dt.date(2023, 11, 24): "day after Thanksgiving (early close)",
+    dt.date(2024, 7, 3): "Independence Day (early close)",
+    dt.date(2024, 11, 29): "day after Thanksgiving (early close)",
+    dt.date(2024, 12, 24): "Christmas Eve (early close)",
     dt.date(2025, 7, 3): "Independence Day (early close)",
     dt.date(2025, 11, 28): "day after Thanksgiving (early close)",
     dt.date(2025, 12, 24): "Christmas Eve (early close)",

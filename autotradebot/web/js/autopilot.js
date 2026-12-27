@@ -2,6 +2,7 @@
 import { $, $$, escapeHtml, money, num, plural, post, pretty, usd } from "./util.js";
 import { S, emit, on } from "./state.js";
 import { openModal, toast } from "./ui.js";
+import { loadStrategies } from "./strategies.js";
 
 const typeName = t => ({ INTRADAY: "day", SWING: "swing", PAIRS: "pairs" })[t] || String(t).toLowerCase();
 
@@ -32,14 +33,15 @@ export function renderAutopilot() {
   const enabled = !!ap.enabled, eff = !!ap.effective;
   const fast = !!scan.fast, secs = scan.fast_cycle_seconds, mins = (scan.settings || {}).cycle_minutes;
   const types = (ap.trade_types || []).map(typeName).join("+");
-  btn.textContent = enabled ? `Autopilot: ${types || "on"}${ap.dry_run ? " · dry" : ""}${ap.daily_loss_stop ? " · stopped today" : fast ? ` ⚡${secs}s` : ""}` : "Autopilot: off";
+  btn.textContent = enabled ? `Autopilot: ${types || "on"}${ap.dry_run ? " · dry" : ""}${ap.rolling_stop ? " · stopped, re-arm" : ap.daily_loss_stop ? " · stopped today" : fast ? ` ⚡${secs}s` : ""}` : "Autopilot: off";
   btn.classList.toggle("on", enabled && eff);
   btn.classList.toggle("armed-paper", enabled && !eff);       // wants to run but paper-gated in live
   const split = splitSlots();
   const caps = `${ap.open_auto_positions ?? 0}/${ap.max_auto_positions ?? 0} open${split.text ? ` (${split.text})` : ""} · ${ap.auto_trades_today ?? 0}/${ap.max_auto_trades_per_day ?? 0} today`
     + ((ap.sent_today ?? 0) > (ap.auto_trades_today ?? 0) ? ` (${ap.sent_today}/${ap.sent_ceiling} orders sent)` : "");
   // the reason the stop was made with: it holds for the rest of the day, whatever today's P/L does after
-  const stopped = !ap.daily_loss_stop ? ""
+  const stopped = ap.rolling_stop ? ` Stopped until you re-arm it: ${ap.rolling_stop_reason || "the several-session loss stop was reached"}.`
+    : !ap.daily_loss_stop ? ""
     : ` Stopped for the day: ${ap.daily_loss_reason || "the daily loss limit or the give-back rule was reached"}.`;
   const cadence = fast ? ` The hot list is rescanned every ~${secs}s while the session is open.`
     : enabled && eff ? ` The hot list and buffers are rescanned every ${mins} min, and the hot list every ~${secs}s once the session opens.` : "";
@@ -50,6 +52,17 @@ export function renderAutopilot() {
   $("#autopilot-ctl").classList.toggle("live-warn", enabled && !eff);
   renderStrip();
   renderLossBanner();
+  sayLoweredLimits(ap.start_notes || []);
+}
+
+/* Saved limits past their ceilings are brought down when the app starts. Those were the owner's own numbers, so
+   it is said once when the page opens as well as in the settings, until they are saved there again. */
+let loweredSaid = false;
+
+function sayLoweredLimits(notes) {
+  if (loweredSaid || !notes.length) return;
+  loweredSaid = true;
+  toast(`🤖 Autopilot started with changed limits: ${notes.join(". ")}. Save its settings to keep them and clear this note.`, "warn", 20000);
 }
 
 /* Stopped for the day by the daily loss limit or the give-back rule (autopilot.daily_loss): a red banner that
@@ -106,6 +119,12 @@ function renderStrip() {
   }
   const el = $("#ap-strip-text");
   if (el.textContent !== text) el.textContent = text;          // a live region: say it again only when it changes
+  // stopped by the several-session loss stop: only the owner's click lets it take entries again
+  const rearmBtn = $("#ap-rearm");
+  if (rearmBtn) {
+    rearmBtn.classList.toggle("hidden", h.state !== "rolling-stop");
+    rearmBtn.onclick = rearm;
+  }
   el.title = (ap.replay_losers || []).map(l => `${l.strategy}: ${l.why}`).join("\n");
   if (h !== stripHeadline) {                                  // a fresh reading from the server
     stripHeadline = h;
@@ -115,6 +134,25 @@ function renderStrip() {
   if (stripDue > Date.now() && !stripTimer) stripTimer = setInterval(tickStrip, 1000);
   $("#ap-strip-today").innerHTML = (ap.today || []).map(t =>
     `<span class="chip ${t.r > 0 ? "good" : t.r < 0 ? "bad" : ""}" title="${escapeHtml(`${pretty(t.strategy)} today: ${plural(t.closed, "trade")} closed, ${t.wins} won, ${t.r >= 0 ? "+" : ""}${num(t.r)}R, ${usd(t.pl)}`)}">${escapeHtml(pretty(t.strategy))} ${t.wins}/${t.closed} · ${t.r >= 0 ? "+" : ""}${num(t.r, 1)}R</span>`).join("");
+}
+
+/* Re-arm after the several-session loss stop: asked for in a dialog that says what was lost, because the
+   stop is there so a bad week isn't traded through by habit. */
+function rearm() {
+  const ap = S.state.autopilot || {};
+  openModal({
+    title: "Re-arm Autopilot?",
+    bodyHTML: `<p>Autopilot stopped taking entries: <b>${escapeHtml(ap.rolling_stop_reason || "the several-session loss stop was reached")}</b>.</p>
+      <p class="muted">Re-arming lets it enter again and counts the stop afresh - the losses that stopped it, and any
+      closed since then, are not counted against it a second time. If it stopped today, entries resume with the next session. Positions already
+      open keep their stops and automatic exits either way.</p>`,
+    okText: "Re-arm", okClass: "danger",
+    onOk: async () => {
+      const r = await post("/api/autopilot/rearm", {});
+      if (r.autopilot) { S.state.autopilot = r.autopilot; renderAutopilot(); emit("autopilot"); }
+      toast(r.ok ? (r.note || "Autopilot is re-armed") : "Autopilot: " + (r.reason || "could not be re-armed"), r.ok ? "good" : "bad");
+    },
+  });
 }
 
 async function postAutopilot(body) {
@@ -144,9 +182,28 @@ function toggle() {
   });
 }
 
-function configure() {
-  const ap = S.state.autopilot || {};
+/* the kinds of trade ticked in the settings dialog */
+const tickedTypes = () => [["#ap-type-day", "INTRADAY"], ["#ap-type-swing", "SWING"], ["#ap-type-pairs", "PAIRS"]]
+  .filter(([box]) => $(box).checked).map(([, type]) => type);
+
+/* The setups "Only these setups" offers: the strategy list's, and any saved setup the list doesn't have - left out
+   of the boxes it would be dropped by the next save, and an empty list means every setup. null = no list. */
+function setupBoxes(saved) {
+  const all = Object.values(S.strategies || {});
+  if (!all.length) return null;
+  const known = all.filter(s => s.kind !== "FUNDAMENTAL").map(s => ({ key: s.key, title: s.title || pretty(s.key) }));
+  const missing = saved.filter(key => !known.some(s => s.key === key)).map(key => ({ key, title: `${pretty(key)} (saved earlier, not in this list)` }));
+  return [...known.sort((a, b) => String(a.title).localeCompare(String(b.title))), ...missing];
+}
+
+async function configure() {
+  // the page asks for the strategies once, when it opens: missed then (the app was busy), they are asked for again
+  if (!Object.keys(S.strategies || {}).length) await loadStrategies().catch(() => { /* said in the dialog */ });
+  const ap = S.state.autopilot || {}, setups = setupBoxes(ap.strategies || []);
   const live = S.state.mode === "live";
+  // each limit's range is the server's (config.yaml's ceilings), which holds a save to it whatever is typed here
+  const range = (name, min, max) => { const r = (ap.limit_ranges || {})[name] || {}; return `min="${r.min ?? min}" max="${r.max ?? max}"`; };
+  const most = name => ((ap.limit_ranges || {})[name] || {}).max;
   openModal({
     title: "Autopilot settings",
     bodyHTML: `<div class="ap-form">
@@ -160,9 +217,10 @@ function configure() {
         Autopilot may take of it. Untick day trades here to keep day plays on the board for the review without trading them.
         Taking now: <b>${(ap.trade_types || []).map(typeName).join(", ") || "none"}</b>.</p>
       <label title="Tick the setups Autopilot may take; none ticked = every setup. The others stay on the board for you to click - the Strategies panel is where a setup is switched off everywhere.">Only these setups <span class="muted">(none ticked = every setup)</span></label>
-      <div class="ap-noise">${Object.values(S.strategies || {}).filter(s => s.kind !== "FUNDAMENTAL")
-        .sort((a, b) => String(a.title || a.key).localeCompare(String(b.title || b.key))).map(s =>
-        `<label><input type="checkbox" class="ap-strat-check" value="${escapeHtml(s.key)}" ${(ap.strategies || []).includes(s.key) ? "checked" : ""}> ${escapeHtml(s.title || pretty(s.key))}</label>`).join("")}</div>
+      ${setups ? `<div class="ap-noise">${setups.map(s =>
+        `<label><input type="checkbox" class="ap-strat-check" value="${escapeHtml(s.key)}" ${(ap.strategies || []).includes(s.key) ? "checked" : ""}> ${escapeHtml(s.title)}</label>`).join("")}</div>`
+        : `<p class="small warn-text">⚠ The setups couldn't be loaded, so they can't be chosen here now. Saving leaves this choice as it is:
+        <b>${escapeHtml((ap.strategies || []).map(pretty).join(", ") || "every setup")}</b>. Close this and open it again to try once more.</p>`}
       ${(() => { const sp = splitSlots(); return sp.text ? `<p class="muted small">Positions follow the day / swing split of the trading capital (the slider above the plays): <b>${escapeHtml(sp.text)}</b> of ${ap.max_auto_positions ?? 0}, and the day's entries the same way.</p>${sp.warnings.map(w => `<p class="small warn-text">⚠ ${escapeHtml(w)}</p>`).join("")}` : ""; })()}
       <label>Minimum confidence, day trades <b id="ap-conf-v">${ap.min_confidence ?? 0.5}</b></label>
       <input type="range" id="ap-conf" min="0.4" max="0.9" step="0.01" value="${ap.min_confidence ?? 0.5}">
@@ -171,17 +229,24 @@ function configure() {
       <label>Minimum reward : risk</label>
       <input type="number" id="ap-rr" min="1" max="10" step="0.5" value="${ap.min_reward_risk ?? 2}">
       <div class="ap-row">
-        <span><label>Max open positions</label><input type="number" id="ap-maxpos" min="0" max="10" step="1" value="${ap.max_auto_positions ?? 2}"></span>
-        <span><label>Max per day</label><input type="number" id="ap-maxday" min="0" max="20" step="1" value="${ap.max_auto_trades_per_day ?? 3}"></span>
+        <span><label title="The most this can be set to comes from config.yaml (autopilot.ceilings), not from here.">Max open positions${most("max_auto_positions") != null ? ` <span class="muted">(up to ${most("max_auto_positions")})</span>` : ""}</label><input type="number" id="ap-maxpos" ${range("max_auto_positions", 0, 10)} step="1" value="${ap.max_auto_positions ?? 2}"></span>
+        <span><label title="The most this can be set to comes from config.yaml (autopilot.ceilings), not from here.">Max per day${most("max_auto_trades_per_day") != null ? ` <span class="muted">(up to ${most("max_auto_trades_per_day")})</span>` : ""}</label><input type="number" id="ap-maxday" ${range("max_auto_trades_per_day", 0, 20)} step="1" value="${ap.max_auto_trades_per_day ?? 3}"></span>
       </div>
       <div class="ap-row">
-        <span><label>Max per strategy</label><input type="number" id="ap-maxstrat" min="1" max="10" step="1" value="${ap.max_per_strategy ?? 2}"></span>
-        <span><label title="A scan cycle is a scan of the market: every 5 minutes for swing trades, every 60 seconds for day trades. The 15-second re-check of the board doesn't count as one.">New per scan cycle</label><input type="number" id="ap-maxcycle" min="1" max="10" step="1" value="${ap.max_new_per_cycle ?? 1}"></span>
+        <span><label>Max per strategy</label><input type="number" id="ap-maxstrat" ${range("max_per_strategy", 1, 10)} step="1" value="${ap.max_per_strategy ?? 2}"></span>
+        <span><label title="A scan cycle is a scan of the market: every 5 minutes for swing trades, every 60 seconds for day trades. The 15-second re-check of the board doesn't count as one.">New per scan cycle</label><input type="number" id="ap-maxcycle" ${range("max_new_per_cycle", 1, 10)} step="1" value="${ap.max_new_per_cycle ?? 1}"></span>
       </div>
       <div class="ap-row">
-        <span><label title="Aziz's daily maximum loss: once today's closed trades have lost this share of equity, no more entries until tomorrow. 0 = off">Stop for the day after losing % of equity</label><input type="number" id="ap-dayloss" min="0" max="50" step="0.5" value="${ap.max_daily_loss_pct ?? 2}"></span>
-        <span><label title="Aziz's give-back rule: once the day trades' realized gain has fallen this far from its best, stop for the day and keep what's left. Swing trades don't count. Either stop holds for the rest of the day; changing either limit lifts it. 0 = off">...or after giving back % of the day trades' gain</label><input type="number" id="ap-giveback" min="0" max="100" step="5" value="${ap.max_giveback_pct ?? 30}"></span>
+        <span><label title="Aziz's daily maximum loss: once today's closed trades${ap.daily_loss_counts_open === false ? "" : " and what the open positions have lost today"} come to a loss of this share of equity, no more entries until the next session. A stop that was reached holds for the rest of the day - changing the limit then only changes the next session's.">Stop for the day after losing % of equity</label><input type="number" id="ap-dayloss" ${range("max_daily_loss_pct", 0, 50)} step="0.25" value="${ap.max_daily_loss_pct ?? 2}"></span>
+        <span><label title="Aziz's give-back rule: once the day trades' realized gain has fallen this far from its best, stop for the day and keep what's left. Swing trades don't count. A stop that was reached holds for the rest of the day; changing a limit then only changes the next session's. 0 = off">...or after giving back % of the day trades' gain</label><input type="number" id="ap-giveback" min="0" max="100" step="5" value="${ap.max_giveback_pct ?? 30}"></span>
       </div>
+      <div class="ap-row">
+        <span><label title="The daily stop starts every session clean, so a run of losing days would never stop anything. Once the trades closed over the last sessions have lost this share of equity, Autopilot takes no entries until you re-arm it (a button on its strip). Set under the daily stop, it is reached first. 0 = off, where config.yaml allows it">Stop until re-armed after losing % of equity...</label><input type="number" id="ap-rollloss" ${range("rolling_loss_pct", 0, 50)} step="0.25" value="${ap.rolling_loss_pct ?? 1.5}"></span>
+        <span><label>...over this many sessions, today's included</label><input type="number" id="ap-rolldays" ${range("rolling_loss_sessions", 1, 20)} step="1" value="${ap.rolling_loss_sessions ?? 5}"></span>
+      </div>
+      <label title="A loss still open is a loss: in the regular session each open position is measured at the broker's price, from the previous close when it was carried over from an earlier day and from its own entry when it was opened since, a pair's two legs together, and open gains don't offset. Unticked, the daily stop counts closed trades only, as before. The several-session stop always counts closed trades only."><input type="checkbox" id="ap-openloss" ${ap.daily_loss_counts_open !== false ? "checked" : ""}> Count what the open positions have lost today in the daily loss stop</label>
+      ${ap.open_losses_note ? `<p class="small warn-text">⚠ ${escapeHtml(ap.open_losses_note)}</p>` : ""}
+      ${(ap.limit_notes || []).map(n => `<p class="small warn-text">⚠ ${escapeHtml(n)}</p>`).join("")}
       <div class="ap-row">
         <span><label title="How many times in a row a day setup must show before Autopilot takes it - on new 5-minute candles while the box below is ticked, otherwise in scans">Day trades: seen in a row</label><input type="number" id="ap-confirm" min="1" max="10" step="1" value="${ap.min_confirmations ?? 2}"></span>
         <span><label title="Aziz keeps the last half hour for closing, and the exit manager flattens day trades 10 minutes before the bell - a new one this late has no time to work. 0 = off">Day trades: none in the last N minutes</label><input type="number" id="ap-close" min="0" max="120" step="5" value="${ap.min_minutes_to_close ?? 30}"></span>
@@ -191,7 +256,7 @@ function configure() {
       <label data-term="noise">Skip plays flagged as noise</label>
       <div class="ap-noise">${Object.entries(ap.noise_labels || {}).map(([flag, label]) =>
         `<label><input type="checkbox" class="ap-noise-check" value="${escapeHtml(flag)}" ${(ap.skip_noise || []).includes(flag) ? "checked" : ""}> ${escapeHtml(label)}</label>`).join("")}</div>
-      <label title="With real money this is always on. On paper it is your choice: unticked, Autopilot practises the unproven setups too - at a quarter of the usual risk - and every trade is recorded with the settings it was taken on."><input type="checkbox" id="ap-proven" ${ap.require_proven !== false || live ? "checked" : ""} ${live ? "disabled" : ""}> Only trade strategies the replay has proven (Strategies panel)${live ? " - always on in Live" : (ap.require_proven === false ? " - off: unproven setups trade at practice size (a quarter of the risk)" : "")}</label>
+      <label title="With real money this is always on. On paper it is your choice: unticked, Autopilot practises the unproven setups too - at practice size (${escapeHtml(ap.practice_note || "a quarter of the usual risk")}) - and every trade is recorded with the settings it was taken on."><input type="checkbox" id="ap-proven" ${ap.require_proven !== false || live ? "checked" : ""} ${live ? "disabled" : ""}> Only trade strategies the replay has proven (Strategies panel)${live ? " - always on in Live" : (ap.require_proven === false ? ` - off: unproven setups trade at practice size (${escapeHtml(ap.practice_note || "a quarter of the usual risk")})` : "")}</label>
       <label title="With the box above unticked Autopilot practises unproven setups; this still skips a setup with evidence it loses: its replay, the way Autopilot takes it, averages -${ap.replay_loser_r ?? 0.05}R a trade or worse over ${ap.min_replay_trades ?? 30} trades and over 10 in the held-out sessions, or its own trades average -0.30R or worse over 10. A replay that recovers lifts it by itself. With proof required it has nothing to add.">Skip setups that lose in the replay
         <select id="ap-losers">
           <option value="off" ${ap.skip_replay_losers === "off" ? "selected" : ""}>off - practise them too</option>
@@ -213,15 +278,12 @@ function configure() {
       Sectors filters and the Strategies panel apply to Autopilot too. Exits are automatic no matter what.</p>
     </div>`,
     okText: "Save", okClass: "long",
+    check: () => tickedTypes().length ? "" : "Tick at least one kind of trade for Autopilot to take. To take none, close this and turn Autopilot off.",
     onOk: async () => {
-      const types = [];
-      if ($("#ap-type-day").checked) types.push("INTRADAY");
-      if ($("#ap-type-swing").checked) types.push("SWING");
-      if ($("#ap-type-pairs").checked) types.push("PAIRS");
       const int = sel => parseInt($(sel).value, 10);
       await postAutopilot({
-        trade_types: types.length ? types : ["INTRADAY"],
-        strategies: $$(".ap-strat-check").filter(c => c.checked).map(c => c.value),
+        trade_types: tickedTypes(),
+        ...(setups ? { strategies: $$(".ap-strat-check").filter(c => c.checked).map(c => c.value) } : {}),   // not shown: not touched
         min_confidence: parseFloat($("#ap-conf").value),
         min_swing_confidence: parseFloat($("#ap-sconf").value),
         min_reward_risk: parseFloat($("#ap-rr").value),
@@ -235,6 +297,9 @@ function configure() {
         max_gross_exposure_pct: parseFloat($("#ap-gross").value),
         max_daily_loss_pct: parseFloat($("#ap-dayloss").value),
         max_giveback_pct: parseFloat($("#ap-giveback").value),
+        rolling_loss_pct: parseFloat($("#ap-rollloss").value),
+        rolling_loss_sessions: int("#ap-rolldays"),
+        daily_loss_counts_open: $("#ap-openloss").checked,
         skip_noise: $$(".ap-noise-check").filter(c => c.checked).map(c => c.value),
         ...(live ? {} : { require_proven: $("#ap-proven").checked }),      // in Live the box is locked on; the paper choice is kept
         skip_replay_losers: $("#ap-losers").value,

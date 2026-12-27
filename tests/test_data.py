@@ -124,7 +124,7 @@ def test_without_a_data_subscription_quotes_come_from_candles(tmp_path):
     gateway, md = fakes.FakeGateway(delayed=True), MarketData(DailyBarStore(tmp_path))
     md.attach(gateway)
     q = md.quote("AAA")
-    assert q.bid < q.last < q.ask and md.delayed
+    assert q.bid < q.last < q.ask and md.delayed and q.made_up == ("bid", "ask")   # a candle has neither
     assert [bar for _, bar, _ in gateway.requests] == ["1 min"]
     md.quote("AAA")
     assert len(gateway.requests) == 1                                     # cached

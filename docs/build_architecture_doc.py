@@ -641,8 +641,8 @@ def fig_states() -> str:
                     "target; flatten day trades 10 min before the close;", 8)
     s.text(60, 304, "close swings after 10 days; once +1.3R move the stop to lock +0.3R; past +2R trail the stop at "
                     "half the gain. The stop never crosses the current price.", 8)
-    s.text(60, 318, "A record whose position disappears at the broker is settled from the broker's own fills "
-                    "(_settle_gone / _exit_fill), never deleted on a stale answer.", 8)
+    s.text(60, 318, "A record whose position disappears at the broker is settled from its fills there, else on a noted "
+                    "estimate (_settle_gone), never deleted on a stale answer.", 8)
     s.text(60, 332, "Positions with no record show as 'untracked' on the blotter and can be closed by hand.", 8)
     s.text(560, 320, "", 1)
     return s.render("Figure 5 - State machines: a play's status and a trade's life under the exit manager.")
@@ -1051,7 +1051,8 @@ def build() -> str:
       'record and the time exits left to the next full pass.</li>'
       '<li><b>A stop that outlives the app.</b> On IBKR the executor also keeps a good-till-cancelled stop order '
       'resting at the broker for every open trade (<code>execution/protective_stops.py</code>), made to match the '
-      'trade record on every pass. It is cancelled, and the cancel confirmed, before the app sends any exit of its '
+      'trade record on every pass - and cut to the shares held while the account holds fewer than the record. It is '
+      'cancelled, and the cancel confirmed, before the app sends any exit of its '
       'own; if it filled first, that fill is booked and nothing else is sent; a stop whose trade is no longer open '
       'is swept away. Beside the stop rests a limit order at the target, in one one-cancels-all group with it (IBKR '
       'reduces the other by what fills): profit is taken at the target on real prices, even on delayed quotes or with '
@@ -1092,10 +1093,12 @@ def build() -> str:
          "play refused for want of room under the open-risk ceiling alone is asked again on the next pass",
          "risk.*, max_gross_exposure_pct"),
         ("the last look", "at the live quote (a stream's when it ticked in the last 2 s, else a snapshot - the log "
-         "says which, and how old): refused when the price is already at or through the stop, the spread is "
+         "says which, and how old): refused when the price is already at or through the stop, live data has no price "
+         "on the side the entry pays, the spread is "
          "over 0.10R of the risk or the price has run 0.25R past the entry; within that the limit is priced off "
          "the quote and judged again there - re-sized at that price (never above the order preview's shares), "
-         "and refused when it sizes to nothing or its reward:risk to the first target falls under the floor (the "
+         "and refused when it sizes to nothing or its reward:risk to the first target, at the ask or bid it pays, "
+         "falls under the floor (the "
          "higher of Autopilot's and risk.min_reward_risk for its entries, risk.min_reward_risk for a click); a "
          "day-trade entry unfilled "
          "after 10 minutes is cancelled; any entry filled in part 30 seconds ago and still working has the rest "
@@ -1295,7 +1298,8 @@ def build() -> str:
       'and merges the simulated trades into per-strategy records: trade count, win rate, expectancy in R, '
       'profit factor, worst drawdown, and the same block for the held-out sample. It also learns which noise '
       'checks are worth skipping (<code>learned_skips</code>): only one whose removed trades averaged 0.05R or '
-      'more worse than the kept ones, with a Welch t of -2 or lower, and worse on the held-out sessions too.</p>')
+      'more worse than the kept ones, with a Welch t of -2 or lower, and worse on the held-out sessions too - '
+      'judged among the day trades and among the swing trades separately.</p>')
     A('<p><b>Proof rule.</b> Autopilot, with <code>require_proven</code> on, refuses a strategy whose record '
       'does not show at least 30 trades averaging +0.05R with a positive held-out sample of at least 10. That is '
       'why no swing trade was taken on 16 September: the records were negative or too thin. In <b>Live</b> the '

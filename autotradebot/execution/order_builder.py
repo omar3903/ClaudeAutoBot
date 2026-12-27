@@ -8,6 +8,7 @@ so we never fire a market/stop order into a session that can't accept it.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional
 
 from ..core.enums import OrderType, Side, TimeInForce
@@ -27,8 +28,36 @@ def _marketable_limit(play: Play, offset_bps: float) -> float:
     return round(px, 2)
 
 
-def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
-    """What order would we send right now? ``executable`` gates the UI."""
+def crossing_limit(touch: float, side: Side, offset_bps: float, cap: Optional[float] = None) -> Optional[float]:
+    """The limit of an entry that crosses the spread now. ``touch`` is the price it fills against - the ask for a
+    buy, the bid for a short sale - and the limit goes ``offset_bps`` beyond it, so a quote that ticks away by that
+    much still fills. The last trade can sit anywhere inside the spread: a limit priced off it, or off the play's
+    own entry, often rests there, fills in part and leaves the shares it did buy waiting for their stop.
+
+    It is rounded to the tick away from the touch - never inside it - and never beyond ``cap``, the furthest the
+    entry may pay (the play's entry plus execution.max_chase_r of its risk). None when even the touch is beyond
+    the cap: the entry can't cross without paying more than it may."""
+    touch = float(touch)
+    if touch <= 0:
+        return None
+    off = float(offset_bps) / 1e4
+    places = 2 if touch >= 1.0 else 4                  # cents from a dollar up, hundredths of a cent below
+    unit = 10 ** places
+    if side is Side.LONG:
+        limit = math.ceil(touch * (1 + off) * unit - 1e-6) / unit
+        if cap is not None:
+            limit = min(limit, math.floor(float(cap) * unit + 1e-6) / unit)
+        return round(limit, places) if limit >= touch - 1e-9 else None
+    limit = math.floor(touch * (1 - off) * unit + 1e-6) / unit
+    if cap is not None:
+        limit = max(limit, math.ceil(float(cap) * unit - 1e-6) / unit)
+    return round(limit, places) if limit <= touch + 1e-9 else None
+
+
+def plan_order(play: Play, session: Session, cfg, venue: str = "") -> Dict[str, Any]:
+    """What order would we send right now? ``executable`` gates the UI. ``venue``: where it goes (brokers/venues.py) -
+    before the open and after the close the simulator still works a stop, and IBKR doesn't: its own stop orders
+    trigger in the regular session only, and the app sends it no exit outside that (Executor._exchange_closed)."""
     offset = float(getattr(cfg, "limit_offset_bps", 5.0))
     want = str(getattr(cfg, "default_order_type", "LIMIT")).upper()
     bracket_cfg = bool(getattr(cfg, "bracket_orders", True))
@@ -52,6 +81,8 @@ def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
 
     if session.is_extended:
         which = "pre-market" if session is Session.PRE else "after-hours"
+        on_ibkr = str(venue or "").startswith("ibkr")
+        opens = "09:30" if session is Session.PRE else "09:30 on the next trading day"
         return {
             "executable": True,
             "order_type": "LIMIT",
@@ -60,8 +91,12 @@ def plan_order(play: Play, session: Session, cfg) -> Dict[str, Any]:
             "limit_price": _marketable_limit(play, offset),
             "stop_price": None,
             "tif": "DAY",
-            "bracket_mode": "managed",
-            "note": (f"{which.capitalize()} orders are limit-only and cannot carry a "
+            "bracket_mode": "at_open" if on_ibkr else "managed",
+            "note": (f"{which.capitalize()} orders are limit-only. No stop can act before {opens}: IBKR's own stop "
+                     f"orders and the app's exits both wait for the regular session. If the price goes through the "
+                     f"stop ({play.stop:.2f}) before then, the position is held until the open, however far it goes."
+                     if on_ibkr else
+                     f"{which.capitalize()} orders are limit-only and cannot carry a "
                      f"native stop. The automatic exit manager holds the stop "
                      f"({play.stop:.2f}) and target ({(play.primary_target or 0):.2f}) instead."),
         }

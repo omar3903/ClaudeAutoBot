@@ -12,6 +12,8 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from ..core.models import Account, Play
+from ..pairs.model import KEY as PAIRS_KEY
+from ..secrets_store import mask
 from ..util import clock
 from .db import session_scope
 from .models_orm import (AccountSnapshot, DailyReviewLog, Fill, OrderAudit, PairTradeLog, PlayLog, ScanRun,
@@ -21,6 +23,17 @@ log = logging.getLogger(__name__)
 
 #: where a play row's evidence keeps why Autopilot refused it and how the play stood then (note_refusal)
 REFUSAL = "autopilot_refused"
+#: ...and the first refusal the play met in a session, whatever the check or cap - a short gate key, the reason
+#: and how the play stood (note_first_refusals)
+FIRST_REFUSAL = "autopilot_first_refusal"
+#: the gate key of a day trade that hasn't been seen often enough in a row yet: it is waiting, not turned away, so
+#: a note with it gives way to the first refusal by any other check or cap (note_first_refusals, AutoPilot._refuse)
+UNCONFIRMED = "unconfirmed"
+#: ...and the key of a play that waits for the regular session (AutoPilot._session_wait), which gives way the same
+SESSION_WAIT = "session"
+WAITING_GATES = (UNCONFIRMED, SESSION_WAIT)
+#: the notes a play row keeps when a scan or an approval writes the play again (_keeping_refusal)
+ROW_NOTES = (REFUSAL, FIRST_REFUSAL)
 
 # the pauses before a trade write SQLite turned away as "database is locked" is tried again: once its busy wait ran out
 # (persistence/db.py), or at once where waiting could deadlock two writers. The transaction was rolled back whole, so
@@ -108,6 +121,11 @@ def _dhm(td: dt.timedelta) -> str:
     return f"{m}m"
 
 
+def trade_id_of(play_id: str) -> str:
+    """The id of the trade a play makes when its entry fills - one play, one trade (Repository.open_trade)."""
+    return f"trd_{play_id.split('_', 1)[-1]}"
+
+
 def _f(x) -> Optional[float]:
     return None if x is None else float(x)
 
@@ -117,6 +135,7 @@ def trade_to_dict(t: Trade) -> Dict[str, Any]:
         "id": t.id, "play_id": t.play_id, "symbol": t.symbol,
         "sector": getattr(t, "sector", "") or "", "side": t.side,
         "strategy": t.strategy, "kind": t.kind, "timeframe": t.timeframe, "broker": t.broker,
+        "account": mask(getattr(t, "account", None)),        # its last characters only: the whole id is private
         "status": t.status, "quantity": _f(t.quantity),
         "initial_quantity": _f(getattr(t, "initial_quantity", None)),
         "banked_pl": _f(getattr(t, "banked_pl", 0.0)) or 0.0,
@@ -149,6 +168,9 @@ def trade_to_dict(t: Trade) -> Dict[str, Any]:
         "is_day_trade": bool(t.is_day_trade),
         "session_date": t.session_date.isoformat() if t.session_date else None,
         "notes": t.notes, "pair_id": getattr(t, "pair_id", None),
+        # the owner's mark: left out of every record and average (a database from before the mark has none)
+        "excluded": bool(getattr(t, "excluded", False) or False),
+        "excluded_note": getattr(t, "excluded_note", "") or "",
         # the times the plan gave it stay on a closed trade too, so its review can hold it to them
         "expected_exit_at": t.expected_exit_at.isoformat() if getattr(t, "expected_exit_at", None) else None,
         "overwatch_at": t.overwatch_at.isoformat() if getattr(t, "overwatch_at", None) else None,
@@ -171,10 +193,16 @@ def play_to_dict(p: PlayLog) -> Dict[str, Any]:
         "noise": list(getattr(p, "noise", None) or []), "confirmations": int(getattr(p, "confirmations", None) or 1),
         "probability": _f(getattr(p, "probability", None)),
         "status": p.status, "decided_by": getattr(p, "decided_by", None),
+        "decided_at": p.decided_at.isoformat() if getattr(p, "decided_at", None) else None,
     }
 
 
 class Repository:
+    def __init__(self) -> None:
+        #: the account orders go to on each venue (the engine sets it as it connects one): stamped on the trades opened
+        #: there, and what a record's own account is held against (_elsewhere). Whole ids - they never leave here
+        self.accounts: Dict[str, str] = {}
+
     # -------------------------------------------------------------- #
     #  Scans + plays                                                #
     # -------------------------------------------------------------- #
@@ -197,11 +225,11 @@ class Repository:
                 row = s.get(PlayLog, p.id)
                 if row is not None and row.status != "PROPOSED":
                     continue
-                s.merge(_keeping_refusal(row, _play_row(p)))
+                s.merge(_keeping_refusal(row, _linked(s, _play_row(p))))
 
     def record_play(self, play: Play) -> None:
         with session_scope() as s:
-            s.merge(_keeping_refusal(s.get(PlayLog, play.id), _play_row(play)))
+            s.merge(_keeping_refusal(s.get(PlayLog, play.id), _linked(s, _play_row(play))))
 
     def note_refusal(self, play: Play, refusal: Dict[str, Any]) -> None:
         """Why Autopilot refused a play at the engine's assessment or at the last look before the order, and how the
@@ -209,8 +237,32 @@ class Repository:
         stays: the play is still offered (a click can take it, a change of settings hands it back to Autopilot), and
         the row written again by a later scan, or by an approval, keeps the note (_keeping_refusal)."""
         with session_scope() as s:
-            row = s.get(PlayLog, play.id) or s.merge(_play_row(play))
+            row = s.get(PlayLog, play.id) or s.merge(_linked(s, _play_row(play)))
             row.evidence = {**(row.evidence or {}), REFUSAL: dict(refusal)}
+
+    def note_first_refusals(self, notes: Dict[str, Dict[str, Any]]) -> List[str]:
+        """The first refusal each play met this session (play id -> a note with its ``session``, ``gate`` key and
+        reason), kept in its row's evidence (FIRST_REFUSAL) - all in one write. The first stands: a row that holds
+        one for the same session keeps it - except that a play noted as not confirmed yet, or as waiting for the
+        regular session (WAITING_GATES), takes the first refusal by another check that follows. Only rows a scan has
+        logged are written - a play the board holds that no scan has logged yet is not added to the log for this.
+        Returns the ids now settled (written, or already holding the session's first), so the caller tries the
+        others again."""
+        settled: List[str] = []
+        if not notes:
+            return settled
+        with session_scope() as s:
+            for play_id, note in notes.items():
+                row = s.get(PlayLog, play_id)
+                if row is None:
+                    continue
+                kept = (row.evidence or {}).get(FIRST_REFUSAL)
+                stands = isinstance(kept, dict) and kept.get("session") == note.get("session") and (
+                    kept.get("gate") not in WAITING_GATES or note.get("gate") in WAITING_GATES)
+                if not stands:
+                    row.evidence = {**(row.evidence or {}), FIRST_REFUSAL: dict(note)}
+                settled.append(play_id)
+        return settled
 
     def get_play(self, play_id: str) -> Optional[Dict[str, Any]]:
         with session_scope() as s:
@@ -233,10 +285,14 @@ class Repository:
     def submitted_plays(self, since: dt.datetime, until: dt.datetime) -> List[Dict[str, Any]]:
         """The plays sent to a broker from ``since`` to ``until`` (when they were decided, else recorded) whose
         ending was never heard: still SUBMITTED, with no trade record - an entry that may have filled while the
-        app was off (Executor._book_entries_filled_while_off). Oldest first."""
+        app was off (Executor._book_entries_filled_while_off). Oldest first. One still ACCEPTED is among them, and a
+        pair's leg still PROPOSED: a play is accepted, and a leg written, only to be sent the next moment, so the word
+        that it was sent didn't reach its row (a busy database)."""
         sent = func.coalesce(PlayLog.decided_at, PlayLog.created_at)
+        unheard = or_(PlayLog.status.in_(("SUBMITTED", "ACCEPTED")),
+                      and_(PlayLog.status == "PROPOSED", PlayLog.strategy == PAIRS_KEY))
         with session_scope() as s:
-            rows = s.execute(select(PlayLog).where(PlayLog.status == "SUBMITTED", ~PlayLog.trade.has(),
+            rows = s.execute(select(PlayLog).where(unheard, ~PlayLog.trade.has(),
                                                    sent >= _naive(since), sent < _naive(until))
                              .order_by(sent)).scalars().all()
             return [play_to_dict(r) for r in rows]
@@ -258,14 +314,15 @@ class Repository:
         broker_order_id: str = "", commission: float = 0.0,
         order_type: str = "LIMIT", order_session: str = "REGULAR",
         entry_context: Optional[Dict[str, Any]] = None, submitted_at: Optional[dt.datetime] = None,
-        decision: Optional[Dict[str, Any]] = None,
+        decision: Optional[Dict[str, Any]] = None, entry_time: Optional[dt.datetime] = None,
     ) -> str:
         """``entry_context``: the play's features at the fill (research/features.py), the row a
         model learns from; ``submitted_at``: when the entry order went out; ``decision``: the quote
         at the decision (``mid``, ``spread_bps``, ``live``), which the fill is measured against when it
-        was live (_shortfall)."""
-        tid = f"trd_{play.id.split('_', 1)[-1]}"
-        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        was live (_shortfall); ``entry_time``: when the last of its shares filled, for a fill learned
+        after the fact (default: now) - the trade's session and its time stop are counted from it."""
+        tid = trade_id_of(play.id)
+        now = _naive(entry_time) or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         with session_scope() as s:
             existing = s.get(Trade, tid)
             if existing is not None:
@@ -280,11 +337,14 @@ class Repository:
                 float(getattr(play, "expected_hold_max", 0.0) or 0.0),
             )
             pair_id = getattr(play, "pair_id", None)     # a pair leg: no stop or target of its own
+            if s.get(PlayLog, play.id) is None:          # the shares are held, whether or not the play was ever saved
+                s.add(_linked(s, _play_row(play)))
             s.add(Trade(
                 id=tid, play_id=play.id, symbol=play.symbol,
                 sector=getattr(play, "sector", "") or "", side=play.side.value,
                 strategy=play.strategy, kind=play.kind.value, timeframe=play.timeframe.value,
-                broker=broker, status="OPEN", quantity=fill_qty, initial_quantity=fill_qty,
+                broker=broker, account=self.accounts.get(broker) or None,
+                status="OPEN", quantity=fill_qty, initial_quantity=fill_qty,
                 entry_price=fill_price,
                 entry_time=now, order_type=order_type, order_session=order_session,
                 submitted_at=_naive(submitted_at),
@@ -298,7 +358,7 @@ class Repository:
                 initial_target_price=None if pair_id else play.primary_target,
                 hwm_price=fill_price, managed_exit=not pair_id, pair_id=pair_id, fees=commission,
                 expected_exit_at=exp_exit, overwatch_at=overwatch,
-                session_date=clock.session_date(),
+                session_date=clock.session_date(_as_utc(now)),
                 is_day_trade=(play.timeframe.value == "INTRADAY"),
             ))
             s.add(Fill(trade_id=tid, broker_order_id=broker_order_id, ts=now,
@@ -345,6 +405,30 @@ class Repository:
             if t and not t.overdue_notified:
                 t.overdue_notified = True
 
+    def set_trade_excluded(self, trade_id: str, on: bool, note: str = "") -> Optional[Dict[str, Any]]:
+        """Mark a record as left out of statistics, or count it again - the owner's switch on the trade record.
+        Nothing else of the record changes: its fills, its P/L and its orders stay. ``note``: why, kept with the
+        mark and dropped with it. A pair is one trade, so a leg's mark goes on both of its legs: one leg counted
+        without the other would make a losing pair read as a winner. None when there is no such record."""
+        with session_scope() as s:
+            t = s.get(Trade, trade_id)
+            if t is None:
+                return None
+            legs = s.execute(select(Trade).where(Trade.pair_id == t.pair_id)).scalars().all() if t.pair_id else [t]
+            for leg in legs:
+                leg.excluded = bool(on)
+                leg.excluded_note = str(note or "").strip()[:200] if on else ""
+            out = trade_to_dict(t)
+        log.info("trade record %s %s", trade_id, "left out of statistics" if on else "counted in statistics again")
+        return out
+
+    def excluded_trades(self) -> List[Dict[str, Any]]:
+        """The closed records marked as left out of statistics, oldest first - few, and usually none."""
+        with session_scope() as s:
+            rows = s.execute(select(Trade).where(Trade.excluded.is_(True), Trade.status == "CLOSED")
+                             .order_by(Trade.exit_time)).scalars().all()
+            return [trade_to_dict(t) for t in rows]
+
     @_retry_locked
     def close_trade(
         self, trade_id: str, exit_price: float, exit_reason: str = "manual",
@@ -374,16 +458,18 @@ class Repository:
     @_retry_locked
     def reduce_trade(self, trade_id: str, exit_qty: float, exit_price: float, exit_reason: str = "target-1",
                      commission: float = 0.0, stop_price: Optional[float] = None,
-                     target_price: Optional[float] = None, broker_order_id: str = "") -> Optional[Dict[str, Any]]:
+                     target_price: Optional[float] = None, broker_order_id: str = "",
+                     exit_time: Optional[dt.datetime] = None) -> Optional[Dict[str, Any]]:
         """Book part of a position taken off - the scale-out at the first target: those shares
         leave the record, what they made after their fee is banked toward the trade's final P/L, and
         the stop and target move on to what the rest of the position now has to do (the stop only ever
         in the trade's favour). A part covering the whole position closes the trade instead. The check
         and the booking are one transaction, so two bookings at once can't both take the same shares off,
         nor one take a part off a record another has just closed. A part sold on the session the trade
-        was entered makes it a day trade - one buy and a sale the same day - whatever becomes of the rest."""
+        was entered makes it a day trade - one buy and a sale the same day - whatever becomes of the rest.
+        ``exit_time``: when it was sold, for a fill learned after the fact (default: now)."""
         qty = float(exit_qty)
-        now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        now = _naive(exit_time) or dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         with session_scope() as s:
             # the shares come off first, in one conditional write: only from an OPEN record holding more than them.
             # The write also locks the record (SQLite: the database) until this commits, so what is read below stays
@@ -490,10 +576,29 @@ class Repository:
         return _as_utc(first).astimezone(clock.NY).date() if first else None
 
     def open_trades(self) -> List[Dict[str, Any]]:
+        """Every open trade, newest first, each with ``other_account``: whether it was opened in another account than
+        the one connected on its venue now (_elsewhere), where nothing may be sold, booked or deleted for it."""
         with session_scope() as s:
             rows = s.execute(select(Trade).where(Trade.status == "OPEN")
                              .order_by(Trade.entry_time.desc())).scalars().all()
-            return [trade_to_dict(r) for r in rows]
+            return [{**trade_to_dict(r), "other_account": self._elsewhere(r)} for r in rows]
+
+    def _elsewhere(self, t: Trade) -> bool:
+        """The record's account and the one connected on its venue are both known, and differ."""
+        here = self.accounts.get(t.broker or SIMULATOR)
+        return bool(t.account and here and t.account != here)
+
+    def note_account(self, trade_ids: List[str], venue: str, account: str = "") -> int:
+        """Put the account connected on ``venue`` - or ``account``, another one of its login - on the open records among
+        ``trade_ids`` that have none yet: ones from before it was kept, whose shares have just been seen in it. Returns
+        how many."""
+        here = account or self.accounts.get(venue)
+        if not here or not trade_ids:
+            return 0
+        with session_scope() as s:
+            return int(s.execute(update(Trade).where(Trade.id.in_(trade_ids), Trade.status == "OPEN",
+                                                     Trade.account.is_(None)).values(account=here)
+                                 .execution_options(synchronize_session=False)).rowcount or 0)
 
     def recent_trades(self, limit: int = 100) -> List[Dict[str, Any]]:
         """The latest trades, newest first, each with its exit fills averaged (exit_avg_price, exit_parts), so
@@ -504,14 +609,20 @@ class Repository:
             return [{**trade_to_dict(r), **exits.get(r.id, NO_EXITS)} for r in rows]
 
     def get_trade(self, trade_id: str) -> Optional[Dict[str, Any]]:
+        """One trade - with ``other_account``, as open_trades gives it, while it is open."""
         with session_scope() as s:
             t = s.get(Trade, trade_id)
-            return trade_to_dict(t) if t else None
+            if t is None:
+                return None
+            return {**trade_to_dict(t), **({"other_account": self._elsewhere(t)} if t.status == "OPEN" else {})}
 
     def get_open_trade_for_symbol(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """The latest open trade of ``symbol`` - on any venue, but none opened in another account than the one
+        connected on its venue now (_elsewhere): its shares aren't held here."""
         with session_scope() as s:
-            t = s.execute(select(Trade).where(Trade.symbol == symbol, Trade.status == "OPEN")
-                          .order_by(Trade.entry_time.desc())).scalars().first()
+            rows = s.execute(select(Trade).where(Trade.symbol == symbol, Trade.status == "OPEN")
+                             .order_by(Trade.entry_time.desc())).scalars().all()
+            t = next((r for r in rows if not self._elsewhere(r)), None)
             return trade_to_dict(t) if t else None
 
     def delete_trade(self, trade_id: str, open_only: bool = False) -> bool:
@@ -569,11 +680,13 @@ class Repository:
         the session they were entered, or a part sold then), the open ones with a part sold on the session they were
         entered - a day trade already, whatever becomes of the rest - and the open day trades entered today, which
         the session's end will make one. A trade counts once, however many parts it left in. ``venue``: only the
-        trades booked there - the rule is counted per account, and the simulator's or the paper account's trades
-        say nothing about the live one's."""
+        trades booked there, and none opened in another account than the one connected there - the rule is counted
+        per account, and the simulator's or the paper account's trades say nothing about the live one's."""
         today = clock.session_date()
         lo = clock.last_n_sessions(today, lookback_sessions)[0]
-        here = _at_venue(venue)
+        here, account = _at_venue(venue), self.accounts.get(venue)
+        if account:
+            here += (or_(Trade.account.is_(None), Trade.account == account),)       # as _elsewhere has it
         with session_scope() as s:
             closed = s.execute(
                 select(func.count()).select_from(Trade)
@@ -623,12 +736,16 @@ class Repository:
             return [trade_to_dict(r) for r in rows]
 
     def pair_trades_closed_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        """Pair trades closed during the New York sessions ``first`` .. ``last``, oldest first. ``excluded``: the
+        pair is left out of statistics - the mark is kept on its legs' records (set_trade_excluded)."""
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(PairTradeLog).where(PairTradeLog.status == "CLOSED",
                                                         PairTradeLog.closed_at >= start, PairTradeLog.closed_at < end)
                              .order_by(PairTradeLog.closed_at)).scalars().all()
-            return [pair_to_dict(r) for r in rows]
+            marked = set(s.execute(select(Trade.pair_id).where(Trade.excluded.is_(True), Trade.pair_id.is_not(None)))
+                         .scalars().all())
+            return [{**pair_to_dict(r), "excluded": r.id in marked} for r in rows]
 
     def pair_trades_opened_on(self, day: dt.date) -> int:
         """Pair trades entered during the New York session ``day`` - failed attempts aside."""
@@ -643,21 +760,21 @@ class Repository:
     # -------------------------------------------------------------- #
     def closed_trades_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Trades closed during the New York sessions ``first`` .. ``last``, oldest first, each
-        with the play it came from - its evidence holds what the trade was taken on - and its exit
-        fills averaged (exit_avg_price, exit_parts)."""
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        with the play it came from - its evidence holds what the trade was taken on - its exit
+        fills averaged (exit_avg_price, exit_parts), and ``other_account`` (_elsewhere)."""
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(Trade, PlayLog).outerjoin(PlayLog, Trade.play_id == PlayLog.id)
                              .where(Trade.status == "CLOSED", Trade.exit_time >= start, Trade.exit_time < end)
                              .order_by(Trade.exit_time)).all()
             exits = _exit_fills(s, [t.id for t, _ in rows])
-            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "play": play_to_dict(p) if p is not None else None}
-                    for t, p in rows]
+            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "other_account": self._elsewhere(t),
+                     "play": play_to_dict(p) if p is not None else None} for t, p in rows]
 
     def trades_opened_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Trades opened during the New York sessions ``first`` .. ``last`` - still open or closed
         since - oldest first, each with the play it came from and its exit fills so far averaged."""
-        start, end = _ny_bounds(first)[0], _ny_bounds(last)[1]
+        start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(Trade, PlayLog).outerjoin(PlayLog, Trade.play_id == PlayLog.id)
                              .where(Trade.entry_time >= start, Trade.entry_time < end)
@@ -666,14 +783,45 @@ class Repository:
             return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "play": play_to_dict(p) if p is not None else None}
                     for t, p in rows]
 
+    def closed_trades_with_fills(self) -> List[Dict[str, Any]]:
+        """Every closed trade, oldest first, each with its fills (``fills``: leg, shares, price and the fee
+        booked with it) and its exits averaged - what the Results page is made from (research/results.py)."""
+        with session_scope() as s:
+            rows = s.execute(select(Trade).where(Trade.status == "CLOSED").order_by(Trade.exit_time)).scalars().all()
+            ids = [t.id for t in rows]
+            fills: Dict[str, List[Dict[str, Any]]] = {}
+            for i in range(0, len(ids), _IN_CHUNK):
+                for f in s.execute(select(Fill).where(Fill.trade_id.in_(ids[i:i + _IN_CHUNK]))
+                                   .order_by(Fill.ts, Fill.id)).scalars().all():
+                    fills.setdefault(f.trade_id, []).append({"leg": f.leg, "quantity": _f(f.quantity),
+                                                             "price": _f(f.price), "commission": _f(f.commission)})
+            exits = _exit_fills(s, ids)
+            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "fills": fills.get(t.id, [])} for t in rows]
+
+    def equity_at(self, venue: str, at: dt.datetime) -> Optional[float]:
+        """What the account at ``venue`` was worth at ``at`` (naive UTC): its last snapshot up to then, else its
+        first one within the day after - None when it has neither. A snapshot is the value as the app read it:
+        an account kept in another currency moves with the exchange rate too, so this is a base for a percentage,
+        not a check on the trades' P/L."""
+        here = (AccountSnapshot.broker == venue,)
+        with session_scope() as s:
+            value = s.execute(select(AccountSnapshot.equity).where(*here, AccountSnapshot.ts <= at)
+                              .order_by(AccountSnapshot.ts.desc()).limit(1)).scalar()
+            if value is None:
+                value = s.execute(select(AccountSnapshot.equity)
+                                  .where(*here, AccountSnapshot.ts > at, AccountSnapshot.ts < at + dt.timedelta(days=1))
+                                  .order_by(AccountSnapshot.ts).limit(1)).scalar()
+        return float(value) if value is not None and float(value) > 0 else None
+
     def trades_on(self, day: dt.date) -> List[Dict[str, Any]]:
-        """Trades opened or closed during the New York session ``day``, oldest first."""
-        start, end = _ny_bounds(day)
+        """Trades opened or closed during the New York session ``day``, oldest first, each with ``other_account``:
+        whether it was opened in another account than the one connected on its venue now (_elsewhere)."""
+        start, end = _session_bounds(day, day)
         with session_scope() as s:
             rows = s.execute(select(Trade).where(or_(and_(Trade.entry_time >= start, Trade.entry_time < end),
                                                      and_(Trade.exit_time >= start, Trade.exit_time < end)))
                              .order_by(Trade.entry_time)).scalars().all()
-            return [trade_to_dict(t) for t in rows]
+            return [{**trade_to_dict(t), "other_account": self._elsewhere(t)} for t in rows]
 
     def plays_on(self, day: dt.date, limit: int = 5000) -> List[Dict[str, Any]]:
         """The plays recorded during the New York session ``day``, oldest first, each with when the scan that
@@ -780,21 +928,30 @@ class Repository:
             return dict(row.review) if row is not None and row.review else None
 
     def list_reviews(self, limit: int = 60) -> List[Dict[str, Any]]:
+        """The reviews kept, newest first, each with its session's figures as they were written - and how many
+        closed trades it was written without, as left out of statistics (``wrote_left_out``)."""
         with session_scope() as s:
             rows = s.execute(select(DailyReviewLog).order_by(DailyReviewLog.session_date.desc())
                              .limit(limit)).scalars().all()
             return [{"session": r.session_date.isoformat(), "trades": r.trades, "total_r": r.total_r,
                      "realized_pl": _f(r.realized_pl), "mistakes": r.mistakes,
                      "opened": int(r.opened or 0), "open_r": float(r.open_r or 0.0),
+                     "wrote_left_out": int(((r.review or {}).get("left_out") or {}).get("day") or 0),
                      "created_at": r.created_at.isoformat() if r.created_at else None} for r in rows]
 
     # -------------------------------------------------------------- #
     #  P/L analytics                                                #
     # -------------------------------------------------------------- #
     def pnl_summary(self, venue: Optional[str] = None) -> Dict[str, Any]:
-        """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in
-        the last five, by when they closed - a swing trade entered last week and closed today is today's - and with
-        ``venue`` only those booked there, the account orders go to now. The rest covers every closed trade."""
+        """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in the
+        last five, by when they closed - a swing trade entered last week and closed today is today's - and with
+        ``venue`` only those booked there, in the account orders go to now (none opened in another one, _elsewhere):
+        the account's money, so every record counts there. The rest are statistics over the closed trades but the ones
+        marked as left out of them (Trade.excluded), which ``left_out`` counts apart: the figures at the top are every
+        account's together, ``by_venue`` has them for each account by itself - by its venue, followed by the last
+        characters of the account for one that isn't the one connected there now - and ``by_type`` and ``left_out``
+        are, like today's P/L, only of the trades of the account at ``venue`` when it is given: they are shown under
+        its figures."""
         today = clock.session_date()
         wk = clock.last_n_sessions(today, 5)[0]
         # a session runs to the next one's day: a close booked on a weekend or a holiday belongs to the session
@@ -802,16 +959,28 @@ class Repository:
         day_from, week_from = _ny_bounds(today)[0], _ny_bounds(wk)[0]
         until = _ny_bounds(clock.next_trading_day(today))[0]
         with session_scope() as s:
-            closed = s.execute(select(Trade).where(Trade.status == "CLOSED")).scalars().all()
+            every = s.execute(select(Trade).where(Trade.status == "CLOSED")).scalars().all()
             pairs_open = set(s.execute(select(Trade.pair_id).where(Trade.status != "CLOSED",
                                                                    Trade.pair_id.is_not(None))).scalars().all())
+
+        def asked_for(t: Trade) -> bool:
+            return not venue or ((t.broker or SIMULATOR) == venue and not self._elsewhere(t))
+
+        closed = [t for t in every if not t.excluded]
+        left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None and asked_for(t)]
         pls = [float(t.realized_pl) for t in closed if t.realized_pl is not None]
+        # each account apart: the simulator's trades and a broker's were never the same money
+        at_venue: Dict[str, List[float]] = {}
+        for t in closed:
+            if t.realized_pl is not None:
+                key = (t.broker or SIMULATOR) + (f" {mask(t.account)}" if self._elsewhere(t) else "")
+                at_venue.setdefault(key, []).append(float(t.realized_pl))
         # closed trades that made or lost money, by type: a pair is one trade - its legs' P/L together, once both
         # are closed
         by_type = {k: {"closed": 0, "profit": 0, "loss": 0, "even": 0} for k in ("INTRADAY", "SWING", "PAIRS")}
         pair_pl: Dict[str, float] = {}
         for t in closed:
-            if t.realized_pl is None:
+            if t.realized_pl is None or not asked_for(t):
                 continue
             if t.pair_id:
                 if t.pair_id not in pairs_open:
@@ -820,27 +989,17 @@ class Repository:
             _count_outcome(by_type["INTRADAY" if t.timeframe == "INTRADAY" else "SWING"], float(t.realized_pl))
         for pl in pair_pl.values():
             _count_outcome(by_type["PAIRS"], pl)
-        wins = [x for x in pls if x > 0]
-        losses = [x for x in pls if x < 0]
-        here = [t for t in closed if t.exit_time and (not venue or (t.broker or SIMULATOR) == venue)]
+        here = [t for t in every if t.exit_time and asked_for(t)]
         day = sum(float(t.realized_pl or 0) for t in here if day_from <= t.exit_time < until)
         week = sum(float(t.realized_pl or 0) for t in here if week_from <= t.exit_time < until)
-        gross_win = sum(wins)
-        gross_loss = abs(sum(losses))
-        n = len(pls)
         return {
-            "n_closed": n,
-            "realized_total": round(sum(pls), 2),
+            **_pl_stats(pls),
             "realized_today": round(day, 2),
             "realized_week": round(week, 2),
-            "win_rate": round(len(wins) / n * 100, 1) if n else 0.0,
-            "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
-            "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
-            "profit_factor": round(gross_win / gross_loss, 2) if gross_loss else None,
-            "expectancy": round(sum(pls) / n, 2) if n else 0.0,
-            "best": round(max(pls), 2) if pls else 0.0,
-            "worst": round(min(pls), 2) if pls else 0.0,
             "by_type": by_type,
+            # the same figures for each account by itself, the one asked for first
+            "by_venue": {v: _pl_stats(at_venue[v]) for v in sorted(at_venue, key=lambda v: (v != venue, v))},
+            "left_out": {"trades": len(left_out), "realized_pl": round(sum(left_out), 2)},
         }
 
     # -------------------------------------------------------------- #
@@ -850,10 +1009,10 @@ class Repository:
         with session_scope() as s:
             s.add(AccountSnapshot(
                 broker=broker, equity=account.equity, cash=account.cash,
-                buying_power=account.buying_power,
+                buying_power=account.buying_power or 0.0,
                 day_trades_5d=self.count_day_trades(5, venue=broker),
                 open_positions=len([p for p in account.positions if abs(p.quantity) > 1e-9]),
-                unrealized_pl=sum(p.unrealized_pl for p in account.positions),
+                unrealized_pl=sum(p.unrealized_pl or 0.0 for p in account.positions),   # None: no price
                 realized_pl_day=realized_day,
             ))
 
@@ -871,6 +1030,24 @@ class Repository:
 
 _PAIR_COLUMNS = {"first": "first_symbol", "second": "second_symbol"}
 _PAIR_TIMES = ("opened_at", "closed_at", "created_at")
+
+
+def _pl_stats(pls: List[float]) -> Dict[str, Any]:
+    """The closed trades' P/L as the summary's figures: how many, what they came to, and how the winners and
+    the losers compare."""
+    wins, losses, n = [x for x in pls if x > 0], [x for x in pls if x < 0], len(pls)
+    gross_loss = abs(sum(losses))
+    return {
+        "n_closed": n,
+        "realized_total": round(sum(pls), 2),
+        "win_rate": round(len(wins) / n * 100, 1) if n else 0.0,
+        "avg_win": round(sum(wins) / len(wins), 2) if wins else 0.0,
+        "avg_loss": round(sum(losses) / len(losses), 2) if losses else 0.0,
+        "profit_factor": round(sum(wins) / gross_loss, 2) if gross_loss else None,
+        "expectancy": round(sum(pls) / n, 2) if n else 0.0,
+        "best": round(max(pls), 2) if pls else 0.0,
+        "worst": round(min(pls), 2) if pls else 0.0,
+    }
 
 
 def _count_outcome(tally: Dict[str, int], pl: float) -> None:
@@ -913,6 +1090,13 @@ def _ny_bounds(day: dt.date):
     return utc(day), utc(day + dt.timedelta(days=1))
 
 
+def _session_bounds(first: dt.date, last: dt.date):
+    """The New York sessions ``first`` .. ``last`` as naive-UTC bounds. A session runs to the next one's day: a trade
+    booked on a weekend or a holiday - shares found gone from the account then, say - belongs to the session before
+    it, as clock.session_date has it and as the P/L summary and the Results page count it."""
+    return _ny_bounds(first)[0], _ny_bounds(clock.next_trading_day(last))[0]
+
+
 #: a trade with no exit fills on record (a record older than the fills, or one still whole)
 NO_EXITS: Dict[str, Any] = {"exit_avg_price": None, "exit_parts": 0}
 
@@ -939,6 +1123,7 @@ def _exit_fills(s, trade_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
 # --------------------------------------------------------------------------- #
 def _play_row(p: Play) -> PlayLog:
+    pair = {"pair_id": p.pair_id} if p.pair_id else {}
     return PlayLog(
         id=p.id, scan_run_id=p.scan_run_id, created_at=_naive(p.created_at),
         symbol=p.symbol, sector=getattr(p, "sector", "") or "",
@@ -947,21 +1132,32 @@ def _play_row(p: Play) -> PlayLog:
         reward_risk=p.reward_risk, confidence=p.confidence, score=p.score,
         suggested_qty=p.suggested_qty, dollar_risk=p.dollar_risk, notional=p.notional,
         rationale=p.rationale[:400], explanation=p.explanation,
-        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on
+        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on - and a pair
+        # leg's keeps its pair, without which its shares would be booked as a trade of their own
         evidence={**(p.evidence or {}), "expected_hold": [float(p.expected_hold_typical or 0.0),
-                                                          float(p.expected_hold_max or 0.0)]},
+                                                          float(p.expected_hold_max or 0.0)], **pair},
         tags=p.tags, noise=list(p.noise), confirmations=int(p.confirmations),
         probability=float(getattr(p, "probability", 0.5) or 0.0),
         status=p.status.value if hasattr(p.status, "value") else str(p.status),
     )
 
 
+def _linked(s, row: PlayLog) -> PlayLog:
+    """``row`` without its scan when that scan isn't on record - its save failed (a busy database), or a click came
+    before it was made. The database refuses a play that names one, and with it the order the click asked for."""
+    if row.scan_run_id and s.get(ScanRun, row.scan_run_id) is None:
+        row.scan_run_id = None
+    return row
+
+
 def _keeping_refusal(row: Optional[PlayLog], new: PlayLog) -> PlayLog:
-    """``new``, the row a play is written again as, with the refusal Autopilot noted on the row it replaces
-    (note_refusal): a scan that finds the setup again writes it from the board's play, which doesn't carry it."""
-    note = (row.evidence or {}).get(REFUSAL) if row is not None else None
-    if note and REFUSAL not in (new.evidence or {}):
-        new.evidence = {**(new.evidence or {}), REFUSAL: note}
+    """``new``, the row a play is written again as, with the refusals Autopilot noted on the row it replaces
+    (note_refusal, note_first_refusals): a scan that finds the setup again writes it from the board's play, which
+    doesn't carry them."""
+    for key in ROW_NOTES:
+        note = (row.evidence or {}).get(key) if row is not None else None
+        if note and key not in (new.evidence or {}):
+            new.evidence = {**(new.evidence or {}), key: note}
     return new
 
 

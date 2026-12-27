@@ -35,7 +35,7 @@ function renderTop() {
   $("#pill-conn").title = `${c.detail || ""}\nClick to open Connections`;
   if (s.strategies_on != null) $("#btn-strategies").textContent = `Strategies · ${s.strategies_on}`;
   renderBanner(c);
-  renderMismatches(s.mismatches || []);
+  renderMismatches(s.mismatches || [], s.other_account || "");
 }
 
 /* LIVE and disarmed: every new entry - yours, Autopilot's, a pair's - is refused until the account is back over
@@ -64,14 +64,15 @@ function renderArmed(s) {
 
 let mismatchKey = "";
 
-function renderMismatches(list) {
-  // positions a different size than their records add up to - shown until they agree again, each with its Fix. Drawn
-  // again only when the list changes, so a snapshot arriving mid-click doesn't swap the button out from under it
-  const b = $("#records-banner"), key = JSON.stringify(list.map(m => [m.symbol, m.note]));
-  b.classList.toggle("hidden", !list.length);
+function renderMismatches(list, otherAccount) {
+  // positions a different size than their records add up to - shown until they agree again, each with its Fix - and
+  // first the ones opened in another IBKR account than the one connected (engine._other_account_note). Drawn again only
+  // when the list changes, so a snapshot arriving mid-click doesn't swap the button out from under it
+  const b = $("#records-banner"), key = JSON.stringify([otherAccount, ...list.map(m => [m.symbol, m.note])]);
+  b.classList.toggle("hidden", !list.length && !otherAccount);
   if (key === mismatchKey) return;
   mismatchKey = key;
-  b.innerHTML = list.map(m => `<span>⚠ ${escapeHtml(m.note)}</span>
+  b.innerHTML = (otherAccount ? `<span>⚠ ${escapeHtml(otherAccount)}</span>` : "") + list.map(m => `<span>⚠ ${escapeHtml(m.note)}</span>
     <button class="mini" data-fix="${escapeHtml(m.symbol)}" title="See what the record and the account hold, and fix the record">Fix…</button>`).join("");
   $$("[data-fix]", b).forEach(btn => { btn.onclick = () => openFix(btn.dataset.fix); });
 }
@@ -188,22 +189,25 @@ function renderBalances(s) {
   const dt = $("#a-dt");
   dt.textContent = live ? `${used} / ${limit}` : `${used}`;
   dt.style.color = live && used >= limit ? "var(--short)" : live && used >= limit - 1 ? "var(--warn)" : "var(--fg)";
-  const today = (s.pnl || {}).realized_today ?? 0, pnl = $("#a-pnl-today");
-  pnl.textContent = foreign ? money(today, "USD") : usd(today);
-  pnl.title = foreign ? "Trades are in US dollars" : "";
+  const today = (s.pnl || {}).realized_today ?? null, pnl = $("#a-pnl-today");
+  pnl.textContent = today == null ? "–" : foreign ? money(today, "USD") : usd(today);
+  pnl.title = today == null ? "Today's closed trades couldn't be read - see the log" : foreign ? "Trades are in US dollars" : "";
   pnl.style.color = today > 0 ? "var(--long)" : today < 0 ? "var(--short)" : "var(--fg)";
   renderOpenPL(s);
 }
 
 /* The header's Unrealized: the positions held now, each at its latest price against its average cost - in US
-   dollars, like the trades. Drawn with the balances, and again by each streamed price (events.js). */
+   dollars, like the trades. One with no price from the broker or the app is left out, and the tooltip says so.
+   Drawn with the balances, and again by each streamed price (events.js). */
 export function renderOpenPL(s = S.state) {
   const foreign = (((s.account || {}).base || {}).currency || "USD") !== "USD";
   const held = s.positions || [], open = held.reduce((sum, p) => sum + (p.unrealized_pl || 0), 0);
+  const blank = held.filter(p => p.unrealized_pl == null).length;
   const upl = $("#a-pnl-open");
-  upl.textContent = held.length ? (foreign ? money(open, "USD") : usd(open)) : "–";
+  upl.textContent = held.length > blank ? (foreign ? money(open, "USD") : usd(open)) : "–";
   upl.title = held.length
     ? `The ${held.length} position${held.length === 1 ? "" : "s"} held now, at the latest price against the average cost - since each was bought, not since today's open`
+      + (blank ? `. ${blank} of them ${blank === 1 ? "has no price right now and isn't" : "have no price right now and aren't"} counted` : "")
     : "No positions held";
   upl.style.color = open > 0 ? "var(--long)" : open < 0 ? "var(--short)" : "var(--fg)";
 }
@@ -264,7 +268,7 @@ async function openCapital() {
         ${option("margin", "Whole account, with margin", "new positions may use the buying power IBKR allows.")}
         ${option("cash", "Cash only", "longs and shorts together never hold more than the account is worth: nothing is borrowed.")}
         ${option("amount", "A set amount", `only this much of the account's money, no margin:
-          <input type="number" id="cap-amt" min="1" max="${c.account_value}" step="1000" value="${Math.round(c.limit || c.account_value)}"> ${escapeHtml(ccy)}`)}
+          <input type="number" id="cap-amt" min="1" max="${c.account_value}" step="1000" value="${Math.floor(c.limit || c.account_value)}"> ${escapeHtml(ccy)}`)}
       </div>
       <p class="muted">Risk per trade and position-size limits are always measured against the account's value (or the set
         amount), never against margin: margin only lets more positions be open at once. Autopilot fills up to its

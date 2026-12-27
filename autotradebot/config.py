@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_DIR = PROJECT_ROOT / "config"
+CONFIG_DIR = Path(os.getenv("ATB_CONFIG_DIR") or (PROJECT_ROOT / "config"))
 # overridable so tests never read or write yours
 DATA_DIR = Path(os.getenv("ATB_DATA_DIR") or (PROJECT_ROOT / "data"))
 ENV_PATH = Path(os.getenv("ATB_ENV_PATH") or (PROJECT_ROOT / ".env"))
@@ -34,6 +34,15 @@ LOG_DIR = Path(os.getenv("ATB_LOG_DIR") or (PROJECT_ROOT / "logs"))
 RUNTIME_PATH = Path(os.getenv("ATB_RUNTIME_PATH") or (DATA_DIR / "runtime.json"))
 
 load_dotenv(ENV_PATH)
+
+
+def absolute_sqlite_url(url: str) -> str:
+    """``url`` with a relative SQLite path read from the project folder. SQLite reads one from the folder the
+    program was started in, so the same setting would open another database - a new, empty one - elsewhere."""
+    prefix, path = "sqlite:///", url[len("sqlite:///"):]
+    if not url.startswith(prefix) or not path or path.startswith((":memory:", "file:")) or Path(path).is_absolute():
+        return url
+    return prefix + (PROJECT_ROOT / path).as_posix()
 
 
 class Secrets(BaseSettings):
@@ -89,7 +98,7 @@ class Secrets(BaseSettings):
 
     def resolved_database_url(self) -> str:
         if self.database_url:
-            return self.database_url
+            return absolute_sqlite_url(self.database_url)
         pw = f":{self.db_password}" if self.db_password else ""
         return (f"mysql+pymysql://{self.db_user}{pw}@{self.db_host}:{self.db_port}/{self.db_name}"
                 "?charset=utf8mb4")
@@ -117,7 +126,8 @@ class AccountCfg(_Model):
 class RiskCfg(_Model):
     max_risk_per_trade_pct: float = 1.0
     max_open_risk_pct: float = 4.0             # all the risk at work: each open trade from its entry to the stop it
-                                               # opened with, plus entries working; a new trade gets what's left
+                                               # opened with, each pair at the risk it was sized at, plus entries
+                                               # working; a new trade gets what's left
     max_position_pct_of_equity: float = 12.0   # one trade's notional (or the dashboard's "Max % per position")
     max_symbol_pct_of_equity: float = 15.0     # everything in one stock: shares held + entries working + this trade
     max_adv_pct: float = 1.0                   # one order's shares, as % of the stock's median daily volume over its
@@ -126,6 +136,17 @@ class RiskCfg(_Model):
     round_lot: int = 1
     midday_size_pct: float = 60.0              # a day trade sized at Mid-day (12-3 pm ET) risks this % of the usual
                                                # (Aziz: lower your size mid-day); 100 = off
+    practice_position_pct: float = 25.0        # a setup the replay hasn't proven trades at practice size: a quarter of
+                                               # the usual risk, and a position of at most this % of the per-position
+                                               # cap above (a quarter of 12% = 3% of the account). A day trade's stop is
+                                               # tight, so the position cap - not the risk - decides its size, and
+                                               # without this an unproven setup's position is as big as a proven one's.
+                                               # 1-100; 100 = the usual cap (off)
+
+    @field_validator("practice_position_pct", mode="after")
+    @classmethod
+    def _a_share_of_the_cap(cls, value: float) -> float:
+        return max(1.0, min(100.0, value))
 
 
 class ScannerCfg(_Model):
@@ -236,7 +257,9 @@ class ExecutionCfg(_Model):
                                           # than this share of the distance to the stop - the reward:risk the play was
                                           # judged on is gone; within it a limit entry is priced off the live quote so
                                           # it fills now, re-sized at that price and refused when its reward:risk to
-                                          # the first target falls under the floor (0 = off)
+                                          # the first target falls under the floor (0 = off). On live quotes the
+                                          # price is the one the entry pays - the ask for a buy, the bid for a short
+                                          # - and its limit goes limit_offset_bps beyond that, never beyond this cap
     stream_lines: int = 80                # on proven real-time data, hold IBKR streams for this many stocks - the
                                           # positions and working entries first, then the best plays, then the watch
                                           # tier - and price them off a stream that ticked in the last 2 s instead of
@@ -282,6 +305,21 @@ class ExitManagerCfg(_Model):
                                           # closes it at that day's close (0 = off)
     scale_out_pct: float = 50.0           # at the first target of a play with two, take this % off (0 = exit all there)
     scale_out_lock_r: float = 0.0         # ...and move the stop to the entry plus this R (Aziz: break-even)
+
+
+class AutopilotCeilings(_Model):
+    """The loosest Autopilot's limits may be set from the dashboard. config.yaml only: the dashboard can go below a
+    ceiling, never above it, and a saved value above one is brought down to it at the start (and said). The limit's
+    own value in config.yaml is always allowed, whatever the ceiling."""
+
+    max_auto_positions: int = 10          # positions open at once
+    max_auto_trades_per_day: int = 20     # entries in a session
+    max_per_strategy: int = 10            # positions of one setup at once
+    max_new_per_cycle: int = 10           # new entries per scan cycle
+    max_daily_loss_pct: float = 5.0       # the daily loss stop, as % of equity - and with a ceiling the dashboard
+                                          # can't switch the stop off (0). 0 here = no ceiling: 0-50, 0 = off
+    rolling_loss_pct: float = 5.0         # the several-session loss stop, the same way
+    rolling_loss_sessions: int = 20       # ...and the most sessions it may look back over
 
 
 class AutopilotCfg(_Model):
@@ -337,11 +375,22 @@ class AutopilotCfg(_Model):
                                           # (Aronson's reality check on the replayed trades), is this or less; 0 = off
     cooldown_after_loss: bool = True
     max_daily_loss_pct: float = 2.0       # no new entries once today's closed trades have lost this % of equity (0 = off)
+    daily_loss_counts_open: bool = True   # ...counting what the open positions have lost today as well, in the
+                                          # regular session at the broker's mark, from the previous close for one
+                                          # carried over and from its own entry for one opened since (a pair's legs
+                                          # together; open gains don't offset): a loss still open is a loss, and until
+                                          # it closes the closed trades alone say nothing
+    rolling_loss_pct: float = 1.5         # no new entries once the trades closed over the last rolling_loss_sessions
+                                          # sessions, today's included, have lost this % of equity - until you re-arm
+                                          # Autopilot on the dashboard: a bad week stops it, where the daily stop
+                                          # starts every session clean. Closed trades only (0 = off)
+    rolling_loss_sessions: int = 5
     max_giveback_pct: float = 30.0        # ...or once the day trades' realized gain has given back this % of its peak
                                           # (swing and pair trades don't count; 0 = off). Either stop holds all session
     giveback_floor_pct: float = 0.25      # the give-back rule only counts a peak gain of at least this % of equity
     require_catalyst: bool = False
     dry_run: bool = False
+    ceilings: AutopilotCeilings = Field(default_factory=AutopilotCeilings)   # the most the dashboard may set
 
     @field_validator("skip_replay_losers", mode="before")
     @classmethod

@@ -6,6 +6,7 @@ import { busy, toastResult } from "./ui.js";
 import { inR, journalHTML, pctOf, tone } from "./journal.js";
 import { bindMovers, moversHTML } from "./movers.js";
 import { sheet, sheetOpen } from "./sheet.js";
+import { YARDSTICK_NOTE, yardstickHTML } from "./yardstick.js";
 
 const SEEN = "reports.seen";
 const BUILD = "Rebuild the last session", BUILDING = "Rebuilding - reading the session's candles…";
@@ -56,6 +57,7 @@ async function loadDays() {
         ${d.opened && !d.trades
           ? `<span class="${tone(d.open_r)}" title="Nothing closed this session; the positions opened stood here on the close">${d.opened} opened, still open · standing ${inR(d.open_r)}</span>`
           : `<span class="${tone(d.total_r)}">${d.opened ? `${d.opened} opened · ` : ""}${d.trades} closed · ${inR(d.total_r)} · ${usd(d.realized_pl)}</span>`}
+        ${d.left_out ? `<span class="badge warn" data-term="left_out">${d.left_out} left out of statistics</span>` : ""}
         ${d.mistakes ? `<span class="badge warn">${d.mistakes} to learn from</span>` : ""}
       </button>`).join("") : `<div class="empty">No reports yet. The first is written after the next close.</div>`}`;
   $$("#reports-side [data-day]").forEach(b => { b.onclick = () => { selected = b.dataset.day; loadDays(); }; });
@@ -104,7 +106,17 @@ function headerHTML(r) {
         ? `<div><label>Plays offered</label><b>${r.plays_offered || 0}</b></div>`
         : `<div title="${count(r.plays_offered)} play-log rows: a setup that leaves the board and comes back is logged again"><label>Setups offered</label><b>${count(r.setups_offered)}</b></div>`}
       ${s ? `<div><label>Top movers traded</label><b>${s.traded} of ${s.movers}</b></div>` : ""}
-    </div>`;
+    </div>${yardstickLine(r)}`;
+}
+
+/* The session's two market yardsticks, set beside what the bot's closed trades made (yardstick.js). */
+function yardstickLine(r) {
+  const y = r.yardstick, d = r.day || {};
+  if (!y) return "";
+  const share = y.capital && d.trades ? 100 * d.realized_pl / y.capital : null;
+  const bot = d.trades ? `the bot's closed trades <b class="${tone(d.realized_pl)}">${usd(d.realized_pl)}</b>${share == null ? "" : ` <span class="muted">(${share >= 0 ? "+" : ""}${share.toFixed(2)}%)</span>`} · ` : "";
+  return `<p class="muted" title="${escapeHtml(YARDSTICK_NOTE)}">Against the market that session${y.capital ? `, on the account's ${usd(y.capital)} at the open` : ""}:
+    ${bot}${yardstickHTML(y)}.</p>`;
 }
 
 function longDate(iso, short = false) {

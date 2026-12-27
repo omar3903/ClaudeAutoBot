@@ -96,7 +96,6 @@ class ReplayRunner:
               held_out_fraction: float = HELD_OUT_FRACTION,
               news: Optional[Callable[[Sequence[str], dt.date], Mapping[str, Sequence[Mapping[str, Any]]]]] = None,
               benchmark: Optional[str] = None,
-              records: Optional[Mapping[str, Mapping[str, Any]]] = None,
               prepare: Optional[Callable[[Callable[[int, int], None]], Any]] = None,
               in_play: Optional[Callable[[Callable[[int, int], None]], Mapping[str, Sequence[dt.date]]]] = None,
               download_budget_s: Optional[float] = None, resume: bool = False) -> Dict[str, Any]:
@@ -110,8 +109,9 @@ class ReplayRunner:
         stay the fallback when it fails or finds nothing; ``market``: the turbulent regime's probability per day, from a model fitted before the
         given first day; ``earnings``: when each stock's earnings filings were accepted; ``news``:
         each stock's stored stories since a first day, for the news checks; ``benchmark``: the
-        S&P 500 ETF's symbol, whose candles the market model behind those checks needs; ``records``:
-        each strategy's pooled record, so the replayed plays state the same calibrated odds as live.
+        S&P 500 ETF's symbol, whose candles the market model behind those checks needs.
+        The replayed plays state the setups' own odds: the record that calibrates them live is made from this
+        very replay, held-out sessions included, and handed back it would judge a trade by what came after it.
         All are asked for on the replay's own thread, and the replay goes on without them if they fail."""
         with self._lock:
             if self.running:
@@ -121,7 +121,7 @@ class ReplayRunner:
                 target=self._run, name="replay", daemon=True,
                 args=(list(strategies), source, daily_frame, list(intraday_symbols), list(swing_symbols),
                       sessions, swing_sessions, settings, noise, con_ids or {}, market, earnings,
-                      held_out_fraction, pairs, news, benchmark, dict(records or {}), prepare, in_play,
+                      held_out_fraction, pairs, news, benchmark, prepare, in_play,
                       download_budget_s, resume))
             self._thread.start()
         held = f"{held_out_fraction:.0%}"
@@ -138,7 +138,7 @@ class ReplayRunner:
 
     def _run(self, strategies, source, daily_frame, intraday_symbols, swing_symbols, sessions, swing_sessions,
              settings, noise, con_ids, market, earnings, fraction, pairs=None, news=None, benchmark=None,
-             records=None, prepare=None, in_play=None, download_budget_s=None, resume=False) -> None:
+             prepare=None, in_play=None, download_budget_s=None, resume=False) -> None:
         started = time.monotonic()
         try:
             self._optional("the long daily history", prepare,
@@ -175,12 +175,12 @@ class ReplayRunner:
             split = {"INTRADAY": held_out_from(last, sessions, fraction),
                      "SWING": held_out_from(last, swing_sessions, fraction)}
             jobs = [("intraday", strategies, s, chunk, daily, settings, noise, n, regime, reports.get(s, ()),
-                     stories.get(s, ()), bench_bars, bench_daily, records)
+                     stories.get(s, ()), bench_bars, bench_daily)
                     for s in intraday_symbols if s in bars and (daily := daily_frame(s)) is not None
                     for chunk, n in (day_chunks(bars[s], days[s], self.sessions_per_job) if days
                                      else session_chunks(bars[s], sessions, self.sessions_per_job))]
             jobs += [("swing", strategies, s, None, daily, settings, noise, swing_sessions, regime, (),
-                      stories.get(s, ()), None, bench_daily, records)
+                      stories.get(s, ()), None, bench_daily)
                      for s in swing_symbols if (daily := daily_frame(s)) is not None]
             if pairs:
                 # the pair desk forms and trades its pairs on the live store's year, so its replay does too
@@ -193,6 +193,7 @@ class ReplayRunner:
             trades = self._replay(jobs, header, resume)
             data = {
                 "ran_at": dt.datetime.now(dt.timezone.utc).isoformat(), "sessions": sessions,
+                "last_session": last.isoformat(),            # the latest session replayed: both windows end on it
                 "swing_sessions": swing_sessions, "swing_symbols": len(swing_symbols),
                 "intraday_symbols": sum(1 for s in intraday_symbols if s in bars),
                 # with the stocks chosen session by session: how many stock-days the day-trade setups ran on
@@ -327,6 +328,11 @@ class ReplayRunner:
                             "autopilot": self.records(skip_noise, min_confirmations, min_reward_risk,
                                                       confidence_floors)}}
 
+    def all_records(self) -> Dict[str, Dict[str, Any]]:
+        """Each setup's record over every replayed trade of it, entered on sight - whatever Autopilot's own
+        checks would have made of the play. The largest sample the replay has of a setup."""
+        return self._records_of_all()
+
     def _records_of_all(self) -> Dict[str, Dict[str, Any]]:
         """Every replayed trade's records - judged for luck with a few thousand resamples, so made
         once per replay rather than on every look at the panel."""
@@ -369,6 +375,7 @@ class ReplayRunner:
         summary = {k: data[k] for k in ("ran_at", "sessions", "swing_sessions", "intraday_symbols", "swing_symbols",
                                          "held_out_from", "costs", "market_regime_days", "earnings_stocks")}
         summary["news_stocks"] = data.get("news_stocks", 0)
+        summary["last_session"] = data.get("last_session")
         summary["trade_count"] = len(trades)
         summary["records"] = strategy_records(trades, split=data["held_out_from"])
         summary["noise"] = {check: {"removes": row["removes"], "removed_avg_r": row["removed_avg_r"],
@@ -513,8 +520,7 @@ def fingerprint(last: dt.date, sessions: int, swing_sessions: int, split: Mappin
                 noise: NoiseSettings, strategies: Sequence[Strategy], benchmark: Optional[str]) -> str:
     """Everything that decides a run's trades, hashed, so a checkpoint is only picked up by the same
     replay: its sessions, the held-out split, the fills and exits, the noise checks, the setups and
-    their parameters, the benchmark and the replay code. The strategies' pooled records aren't in it -
-    they move during the day and only nudge the odds the replayed plays state."""
+    their parameters, the benchmark and the replay code."""
     terms = {"last": last.isoformat(), "sessions": sessions, "swing_sessions": swing_sessions, "held_out_from": split,
              "settings": dataclasses.asdict(settings), "noise": dataclasses.asdict(noise),
              "strategies": {s.key: [s.params, s.weight] for s in strategies}, "benchmark": benchmark,
@@ -531,9 +537,9 @@ def replay_job(job: tuple) -> List[Dict[str, Any]]:
         trades = replay_pairs(frames, pairs["groups"], pairs["rules"], pairs["finder"], sessions)
         return [dataclasses.asdict(t) for t in trades]
     (kind, strategies, symbol, bars, daily, settings, noise, sessions, market, earnings, news, bench_bars,
-     bench_daily, records) = job
+     bench_daily) = job
     trades = (replay_intraday(strategies, symbol, bars, daily, settings, noise, sessions, market, earnings,
-                              news, bench_bars, bench_daily, records)
+                              news, bench_bars, bench_daily)
               if kind == "intraday" else replay_swing(strategies, symbol, daily, settings, noise, sessions, market,
-                                                      news, bench_daily, records))
+                                                      news, bench_daily))
     return [dataclasses.asdict(t) for t in trades]

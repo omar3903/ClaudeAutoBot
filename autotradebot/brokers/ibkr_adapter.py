@@ -46,6 +46,8 @@ _DELAYED_ERRS = {10167, 10168, 10197, 10089, 354}
 COMPETING_SESSION = 10197
 _COMPETING_WORDS = "different ip address"          # error 162: historical data refused for the same reason
 _SCAN_CANCELLED = "scanner subscription cancelled"  # error 162 again: IBKR's echo of a market scan's cancel
+# error 162 once more: IBKR has no candles for the stock and the time asked about
+_NO_CANDLES_WORDS = ("returned no data", "no data of type", "no historical market data for")
 #: what the dashboard says about delayed or refused data
 COMPETING_REASON = ("IBKR sends no market data to this login while your live account is logged in somewhere else "
                     "(IBKR Mobile, Client Portal, TWS or the web trader) - with market data shared to the paper "
@@ -81,6 +83,8 @@ _MODIFY_REFUSED_WARNINGS = frozenset({105, 110, 321, 329, 434})
 # what ib_async takes for a warning on an order (with 2100-2199): the order works on, so it is none of the order's
 # errors the audit keeps (_note_order_error) - unless it refuses a modify
 _IB_WARNINGS = frozenset({105, 110, 165, 321, 329, 399, 404, 434, 492, 10167})
+# an execution whose report came this long after it was made is timed by IBKR's clock, not by when it came (_made_at)
+_LATE_REPORT = dt.timedelta(minutes=1)
 # the states ib_async counts as an order's end - it sends no change for an order in one
 _IB_DONE = frozenset({"Filled", "Cancelled", "ApiCancelled", "Inactive"})
 
@@ -187,9 +191,16 @@ class _IBSession:
             self._loop.call_soon_threadsafe(self._loop.stop)
 
 
+def _has_no_candles(code: int, text: str) -> bool:
+    """Whether an error that ended a candle request is IBKR's word that it has none: no such stock, or no data for it.
+    Any other - asked too fast, its data servers timed out, the login in use elsewhere, no permission for the stock's
+    exchange - says nothing about what it has."""
+    return code == 200 or (code == 162 and any(words in str(text).lower() for words in _NO_CANDLES_WORDS))
+
+
 class Candles(dict):
-    """history_many's answer, symbol -> candles. ``failed``: the symbols whose request timed out or
-    errored - not the same as IBKR having nothing for them."""
+    """history_many's answer, symbol -> candles. ``failed``: the symbols whose request timed out or was answered
+    with an error - not the same as IBKR having nothing for them, which it says in one of its own (_has_no_candles)."""
 
     def __init__(self, *args, failed=(), **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -296,6 +307,9 @@ class IbkrBroker(BrokerAdapter):
         #: the request for the open orders that is out now, which any other caller waits on (see _open_orders)
         self._orders_lock = threading.Lock()
         self._orders_asked: Optional[Future] = None
+        #: the tagged orders the last list of the open ones showed in another account of the login, tag -> that account:
+        #: list_orders leaves them out, and a record with no account learns from them which one holds its shares
+        self.elsewhere: Dict[str, str] = {}
         #: the orders IBKR has said are cancelled (its 202), and the orders a modify was sent for, with the status
         #: each had then, where the modify sits in its log, when it was sent and the trigger and shares it held
         #: before - see _true_status. Order id -> ...
@@ -858,9 +872,21 @@ class IbkrBroker(BrokerAdapter):
         def first(*tags: str) -> float:
             return next((x for x in (_num(summary.get(t)) for t in tags) if x), 0.0)
 
+        def reported(*tags: str) -> Optional[float]:
+            """The first of these the account reports, a 0 included, or None when it reports none of them: a buying
+            power of 0 is no room for a new position, not a figure to look for elsewhere."""
+            for t in tags:
+                try:
+                    x = float(summary[t])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if math.isfinite(x):
+                    return x
+            return None
+
         in_base = {"equity": first("NetLiquidation", "EquityWithLoanValue"),
                    "cash": first("TotalCashValue", "CashBalance", "AvailableFunds"),
-                   "buying_power": first("BuyingPower", "AvailableFunds", "ExcessLiquidity")}
+                   "buying_power": reported("BuyingPower", "AvailableFunds", "ExcessLiquidity")}
         if base == "USD":
             usd_per_base: Optional[float] = 1.0
         elif base_per_usd > 0:
@@ -884,7 +910,7 @@ class IbkrBroker(BrokerAdapter):
             account_id=str(acct or "ibkr"),
             equity=round(in_base["equity"] * k, 2),
             cash=round(in_base["cash"] * k, 2),
-            buying_power=round(in_base["buying_power"] * k, 2),
+            buying_power=None if in_base["buying_power"] is None else round(in_base["buying_power"] * k, 2),
             positions=positions,
             base_currency=base,
             usd_per_base=k,
@@ -1163,13 +1189,21 @@ class IbkrBroker(BrokerAdapter):
         ``end`` (default: now); ``rth`` False includes the pre-market and after-hours
         candles. Symbols IBKR has nothing for are left out of the result; the ones whose request
         timed out or failed are left out too and named in the result's ``failed`` - they may well
-        have candles, so a caller that remembers what IBKR lacks mustn't count them."""
+        have candles, so a caller that remembers what IBKR lacks mustn't count them. ib_async raises
+        nothing for a request IBKR answers with an error: it comes back empty at once, as one with no
+        candles does, and only errorEvent says why - before the request's answer is handed on."""
         if not self.is_connected:
             raise AuthError("IBKR not connected")
         if not requests:
             return Candles()
         con_ids = con_ids or {}
         failed: set = set()
+        errors: set = set()                              # the ids of the requests answered with an error
+
+        def heard(req_id: int, code: int, text: str, _contract: Any = None) -> None:
+            # a warning doesn't end the request: its answer is still to come
+            if not (code in _IB_WARNINGS or 2100 <= code < 2200 or _has_no_candles(code, text)):
+                errors.add(req_id)
 
         async def one(ib, gate: asyncio.Semaphore, symbol: str, bar: str, duration: str):
             async with gate:
@@ -1182,13 +1216,18 @@ class IbkrBroker(BrokerAdapter):
                 except Exception:  # noqa: BLE001
                     failed.add(symbol)
                     return symbol, None
-                if not bars and time.monotonic() - asked_at >= timeout - 0.5:
-                    failed.add(symbol)                   # ib_async answers a timeout with an empty list
+                if not bars and (time.monotonic() - asked_at >= timeout - 0.5
+                                 or getattr(bars, "reqId", None) in errors):
+                    failed.add(symbol)                   # ib_async answers a timeout with an empty list too
                 return symbol, _bars_to_df(bars) if bars else None
 
         async def run(ib):
             gate = asyncio.Semaphore(self.HISTORY_CONCURRENCY)
-            return await asyncio.gather(*(one(ib, gate, s, bar, dur) for s, (bar, dur) in requests.items()))
+            ib.errorEvent += heard
+            try:
+                return await asyncio.gather(*(one(ib, gate, s, bar, dur) for s, (bar, dur) in requests.items()))
+            finally:
+                ib.errorEvent -= heard
 
         budget = timeout * (len(requests) / self.HISTORY_CONCURRENCY + 1) + 30
         got = self._session.run_coro(run, timeout=budget)
@@ -1199,7 +1238,9 @@ class IbkrBroker(BrokerAdapter):
         They book a record whose position was closed in TWS, or by an exit that filled while the
         app was down. [] only when IBKR answered with none: a read that fails (not connected, an
         error, no answer in time) raises BrokerError - "not known" is never "none", which would
-        let a record whose position is gone be deleted rather than booked."""
+        let a record whose position is gone be deleted rather than booked. The fee is the one on the
+        copy ib_async made when it first heard of the execution: IBKR's report comes a moment later
+        and goes on that one alone, so the answers to later requests carry none."""
         if not self.is_connected:
             raise BrokerError("IBKR is not connected - its executions can't be read")
         from ib_async import ExecutionFilter
@@ -1207,10 +1248,11 @@ class IbkrBroker(BrokerAdapter):
         wanted = ExecutionFilter(symbol=symbol or "", acctCode=self.account_id or "")
 
         async def run(ib):
-            return await ib.reqExecutionsAsync(wanted)
+            answer = await ib.reqExecutionsAsync(wanted) or []
+            return answer, {f.execution.execId: _commission(f.commissionReport) for f in ib.fills()}
 
         try:
-            reported = self._session.run_coro(run, timeout=timeout) or []
+            reported, fees = self._session.run_coro(run, timeout=timeout)
         except Exception as e:  # noqa: BLE001
             log.debug("executions for %s unavailable: %s", symbol or "the account", e)
             raise BrokerError(f"IBKR's executions for {symbol or 'the account'} couldn't be read: {e}") from e
@@ -1231,7 +1273,8 @@ class IbkrBroker(BrokerAdapter):
                             symbol=contract.symbol,
                             side=Side.LONG if str(getattr(execution, "side", "")).upper().startswith("B") else Side.SHORT,
                             quantity=shares, price=float(execution.price), ts=when,
-                            commission=_commission(getattr(item, "commissionReport", None)),
+                            commission=(_commission(getattr(item, "commissionReport", None))
+                                        or fees.get(getattr(execution, "execId", ""), 0.0)),
                             tag=str(getattr(execution, "orderRef", "") or "")))
         return sorted(out, key=lambda f: f.ts)
 
@@ -1481,18 +1524,30 @@ class IbkrBroker(BrokerAdapter):
         return self._result(t, str(order_id))
 
     def list_orders(self, status: Optional[str] = None) -> List[OrderResult]:
+        """The orders of the account connected here. IBKR lists those of every account of the login, each with its
+        account: one in another account buys or sells the shares held there, so it is left out and nobody up from here
+        can take it for an order of this one. An order that names no account, or that is listed before the account
+        connected is known, is kept."""
         if not self.is_connected:
             # no list at all - an empty one would read as "nothing is working" beside a stop that rests
             raise AuthError("IBKR not connected")
         if status in (None, "OPEN", "WORKING"):
             trades = self._open_orders()
+            self.elsewhere = {t.order.orderRef: t.order.account for t in trades
+                              if self._in_other_account(t) and getattr(t.order, "orderRef", "")}
         else:
             trades = self._session.call(lambda ib: list(ib.trades()), timeout=8) or []
-        results = [self._result(t) for t in trades]
+        results = [self._result(t) for t in trades if not self._in_other_account(t)]
         return [r for r in results if not status or status.upper() in (r.status, "OPEN", "WORKING")]
 
+    def _in_other_account(self, t) -> bool:
+        """The order's account and the one connected here are both known, and differ."""
+        account = str(getattr(t.order, "account", "") or "")
+        return bool(account and self.account_id and account != self.account_id)
+
     def _open_orders(self) -> list:
-        """Every open order on the account, including ones an earlier run of the app left working.
+        """Every open order of the login - of its other accounts too, which list_orders leaves out - including ones
+        an earlier run of the app left working.
 
         One request at a time: ib_async keeps a single slot for it, so a second request sent while the
         first is still being answered leaves the first waiting for an answer that never comes, and can
@@ -1618,7 +1673,7 @@ class IbkrBroker(BrokerAdapter):
         kind = getattr(o, "orderType", "") or ""
         side = Side.LONG if o.action == "BUY" else Side.SHORT
         fills = [Fill(order_id=oid, symbol=t.contract.symbol, side=side,
-                      quantity=float(f.execution.shares), price=float(f.execution.price),
+                      quantity=float(f.execution.shares), price=float(f.execution.price), ts=_made_at(f),
                       commission=_commission(getattr(f, "commissionReport", None)))
                  for f in (t.fills or [])]
         filled, avg = float(os_.filled or 0.0), float(os_.avgFillPrice or 0.0)
@@ -1652,6 +1707,24 @@ def _num(v: Any) -> float:
     except (TypeError, ValueError):
         return 0.0
     return x if math.isfinite(x) else 0.0
+
+
+def _made_at(fill: Any) -> dt.datetime:
+    """When an execution was made, in UTC: the moment its report came in, by this computer's clock (ib_async's own time
+    on the fill) - the clock its order was sent by, so the seconds it took to fill are right. IBKR's time on it, in
+    whole seconds, when the report came _LATE_REPORT or more after it - one the Gateway passed on once its link to IBKR
+    was back, say. Now, for one that says neither."""
+    came, made = _utc(getattr(fill, "time", None)), _utc(getattr(getattr(fill, "execution", None), "time", None))
+    if came is None or (made is not None and came - made >= _LATE_REPORT):
+        came = made
+    return came or dt.datetime.now(dt.timezone.utc)
+
+
+def _utc(at: Any) -> Optional[dt.datetime]:
+    """A time IBKR gave, aware of its zone (one that names none is UTC); None for anything else."""
+    if not isinstance(at, dt.datetime):
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
 
 
 def _commission(report: Any) -> float:
@@ -1694,11 +1767,13 @@ def _price(value) -> Optional[float]:
 def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
     """The quote a Ticker holds - the one reading a snapshot and a stream both go through, so the two give the
     same price. Call it on the loop thread, where ib_async writes the Ticker: read from another thread, the
-    price could come from one packet and the spread from the next. None when there is no price to give."""
+    price could come from one packet and the spread from the next. A side IBKR gives no price for is filled in
+    around the last one and marked so (Quote.made_up). None when there is no price to give."""
     last = _price(tk.last) or _price(tk.close) or _price(getattr(tk, "marketPrice", None))
     bid, ask = _price(tk.bid), _price(tk.ask)
     if not last and not (bid and ask):
         return None                   # no price at all, or one side of the book and no trade to make up the other
+    made_up = tuple(name for name, side in (("bid", bid), ("ask", ask)) if not side)
     spread = max(0.01, (last or bid or ask) * 0.0005)
     bid = bid or round(last - spread, 2)
     ask = ask or round(last + spread, 2)
@@ -1708,7 +1783,7 @@ def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
     elif when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
     return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume),
-                 ts=when, source=source)
+                 ts=when, source=source, made_up=made_up)
 
 
 def _qualified(contract: Any) -> bool:

@@ -84,6 +84,45 @@ def test_find_levels_ranks_and_locates(daily_with_shelf):
     assert max(l.price for l in sr.levels) > 106.0
 
 
+def _rising(n=60, step=1.0):
+    """A steady climb of ``step`` a session: no swing high or low anywhere."""
+    close = 100.0 + step * np.arange(n)
+    return pd.DataFrame({"open": close - 0.1, "high": close + 0.1, "low": close - 0.2, "close": close,
+                         "volume": np.full(n, 2e6)}, index=pd.bdate_range("2025-01-02", periods=n, tz="America/New_York"))
+
+
+def _sources_at(sr, price):
+    return {s for lvl in sr.levels if abs(lvl.price - price) < 0.3 for s in lvl.sources}
+
+
+def test_the_price_being_judged_is_no_level_of_its_own():
+    daily = _rising()                                              # its last close is 159, its closes $1 apart
+    # read at the close, the last candle's close is the price itself
+    assert "recent close" not in _sources_at(find_levels(daily, 159.0, max_levels=50), 159.0)
+    # today's candle is still forming and the price has ticked on since its last bar: still the price's own candle
+    assert "recent close" not in _sources_at(find_levels(daily, 159.2, max_levels=50, forming=True), 159.0)
+    # a finished session's close is a level for a price that has moved away from it
+    assert "recent close" in _sources_at(find_levels(daily, 162.0, max_levels=50), 159.0)
+    # and the closes before it always are
+    assert "recent close" in _sources_at(find_levels(daily, 159.0, max_levels=50), 157.0)
+
+
+def test_the_prior_close_is_the_one_before_the_session_being_traded():
+    from autotradebot.data.market_data import quote_from_price
+    from autotradebot.strategies.base import StrategyContext
+
+    daily = _rising()
+    last, nxt = daily.index[-1], daily.index[-1] + pd.offsets.BDay(1)
+    # before the open there is no candle of today's yet, so the last one is yesterday's
+    early = StrategyContext(symbol="LVL", intraday=None, daily=daily, now=(nxt + pd.Timedelta(hours=8)).to_pydatetime(),
+                            quote=quote_from_price("LVL", 162.0))
+    assert "prior-day close" in _sources_at(early.levels(), 159.0)
+    # at that session's own close, it is the one before
+    late = StrategyContext(symbol="LVL", intraday=None, daily=daily, now=(last + pd.Timedelta(hours=16)).to_pydatetime(),
+                           quote=quote_from_price("LVL", 159.0))
+    assert "prior-day close" in _sources_at(late.levels(), 158.0)
+
+
 def test_find_levels_empty_on_thin_data():
     sr = find_levels(pd.DataFrame(), last_price=50.0)
     assert sr.levels == []

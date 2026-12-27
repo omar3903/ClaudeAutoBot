@@ -25,8 +25,8 @@ from autotradebot.data.sec_edgar import SecEdgarFundamentals, annual_series, fin
 from autotradebot.data.sectors import SECTORS, sector_from_ibkr
 from autotradebot.data.symbols import SymbolMaster
 from autotradebot.scanner import evaluator, schedule
-from autotradebot.scanner.evaluator import (evaluate, last_session, median_volume, prev_close_known, stale_daily,
-                                            with_today)
+from autotradebot.scanner.evaluator import (evaluate, last_session, median_volume, prev_close, prev_close_known,
+                                            stale_daily, with_today)
 from autotradebot.scanner.heat import daily_metrics, intraday_metrics, liquid, rank_by_daily_heat
 from autotradebot.scanner.scanner import BENCHMARK, Scanner
 from autotradebot.scanner.schedule import ScanSettings
@@ -36,7 +36,7 @@ from autotradebot.util import clock
 
 @pytest.fixture
 def scanner(tmp_path):
-    settings = get_settings()
+    settings = get_settings().model_copy(deep=True)        # a test changes these, never the ones the others read
     md = MarketData(DailyBarStore(tmp_path / "bars"))
     md.attach(fakes.FakeGateway(fakes.SYMBOLS + [BENCHMARK]))
     return Scanner(settings, md, SymbolMaster(tmp_path / "symbols.json"), fakes.FakeListings(fakes.SYMBOLS),
@@ -335,9 +335,23 @@ def test_no_day_setups_run_when_neither_the_store_nor_the_bars_reach_the_last_se
     assert skipped == [logging.INFO, logging.DEBUG]
 
 
-def test_a_weekday_the_market_was_shut_that_the_calendar_doesnt_list_isnt_taken_for_a_missed_session():
-    # the session after a closure the holiday calendar doesn't hold, as for a national day of mourning
+def test_the_previous_close_is_the_last_sessions_or_none():
+    intraday = fakes.intraday_bars("AAA")
+    day = intraday.index[-1].date()
+    prev = clock.prev_trading_day(day)
+    daily = fakes.daily_bars("AAA")
+    stale, current = daily[daily.index.date < prev], daily[daily.index.date < day]
+    held = intraday[intraday.index.date == prev]
+    assert prev_close(current, None, day) == prev_close(daily, intraday, day) == float(current["close"].iloc[-1])
+    assert prev_close(stale, intraday, day) == float(held["close"].iloc[-1])        # the store misses it: its bars
+    assert prev_close(stale, None, day) is None and prev_close(None, None, day) is None   # never an older one
+    assert prev_close(stale, held.iloc[:20], day) is None           # bars read during that session, and not since
+
+
+def test_a_weekday_the_market_was_shut_that_the_calendar_doesnt_list_isnt_taken_for_a_missed_session(monkeypatch):
+    # the session after a closure announced since the holiday calendar was written, as for a national day of mourning
     day, shut, last = dt.date(2025, 1, 10), dt.date(2025, 1, 9), dt.date(2025, 1, 8)
+    monkeypatch.delitem(clock._HOLIDAYS, shut)                      # that one is in it by now
     assert clock.prev_trading_day(day) == shut
     sessions = [dt.date(2025, 1, 6), dt.date(2025, 1, 7), last, day]                 # no bars on the day it was shut
     index = pd.DatetimeIndex([t for d in sessions

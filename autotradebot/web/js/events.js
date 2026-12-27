@@ -7,12 +7,13 @@ import { openQuitDialog, renderLock, showShutdown } from "./quit.js";
 import { onDailyLoss, renderAutopilot } from "./autopilot.js";
 import { onScanEvent } from "./scan.js";
 import { mergePlay, renderPlays, selectPlay, tickPlays } from "./plays.js";
-import { loadHistory, loadOpen, loadStats, openRecord, recordGone, tabVisible, tickOpen } from "./blotter.js";
+import { loadHistory, loadOpen, loadStats, openRecord, recordGone, statisticsChanged, tabVisible, tickOpen } from "./blotter.js";
 import { renderWatchlist } from "./watchlist.js";
 import { indexStrategies, onReplayEvent } from "./strategies.js";
 import { loadOrders, ordersChanged } from "./orders.js";
 import { addNotes } from "./notes.js";
 import { reportsUpdated } from "./reports.js";
+import { resultsChanged } from "./results.js";
 import { signalsUpdated } from "./signals.js";
 import { loadPairs, showPairs } from "./pairs.js";
 import { priceTicks } from "./price.js";
@@ -190,6 +191,7 @@ function handle(topic, p) {
         (t.realized_pl || 0) >= 0 ? "good" : "bad");
       if (t.id && t.id === S.recordId && drawerOpen("record")) openRecord(t.id);
       loadOpen(); loadHistory(); loadStats(); refreshState();
+      resultsChanged();
       break;
     }
     case "trade.reduced":
@@ -266,6 +268,13 @@ function handle(topic, p) {
     case "stop.lost":
       toast(`⚠ ${p.symbol}: the stop order at the broker is gone (${p.reason}) - placing it again`, "bad");
       break;
+    case "stop.cut":
+      // the account holds fewer shares than the records: the stops at the broker were brought down to them, so they
+      // can't open a position the other way. Said once for each size, and it stays up longer
+      toast("⚠ " + p.reason, "bad", 30000);
+      loadOrders();
+      if (tabVisible("open")) loadOpen();
+      break;
     case "stop.failed":
       toast("⚠ Protective stop: " + (p.reason || "could not be placed"), "warn");
       break;
@@ -283,6 +292,11 @@ function handle(topic, p) {
       loadOpen();
       break;
     }
+    case "trade.statistics":
+      // a record was marked as left out of statistics, or counted again - here or in another tab
+      statisticsChanged();
+      if (drawerOpen("record") && S.recordId === p.trade_id) openRecord(p.trade_id);
+      break;
     case "trade.overdue":
       toast("⏰ " + (p.msg || `${p.symbol} exit is overdue`), p.winning ? "good" : "bad");
       loadOpen();
@@ -388,12 +402,13 @@ function handle(topic, p) {
       if (topic === "quit.started") { closeModal(); loadOpen(); }
       break;
     case "quit.done":
-      showShutdown(p.note);
+      showShutdown(p.note, p.warn);
       break;
     case "quit.cancelled":
       S.state.quit = null;
       renderLock();
-      toast(`Quit cancelled - ${p.left} position${p.left === 1 ? "" : "s"} stay open and managed`, "warn");
+      toast(p.left == null ? "Quit cancelled - every position still open stays open and managed"
+        : `Quit cancelled - ${p.left} position${p.left === 1 ? "" : "s"} stay open and managed`, "warn");
       refreshState();
       break;
 
@@ -415,6 +430,11 @@ function handle(topic, p) {
     case "autopilot.daily_loss":
       onDailyLoss(p);
       refreshState();                             // the strip's reading says it too
+      break;
+    case "autopilot.rolling_loss":
+      // the several-session stop: the strip says so, with the Re-arm button, until the owner re-arms it
+      toast(`🤖 Autopilot stopped until you re-arm it: ${p.reason || "the several-session loss stop was reached"}`, "bad");
+      refreshState();
       break;
     case "autopilot.skipped": {
       // it tried a play and the engine's assessment or the order was refused: a note, and the play's robot

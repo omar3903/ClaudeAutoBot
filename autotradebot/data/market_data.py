@@ -62,12 +62,12 @@ class PriceSource(Protocol):
 
 
 def quote_from_price(symbol: str, last: float, volume: float = 0.0, ts: Optional[dt.datetime] = None) -> Quote:
-    """A quote with an estimated spread, for when only a last price is known. ``ts``: when the price is
-    from (a candle's time) - now when not given."""
+    """A quote with an estimated spread, for when only a last price is known - both its sides are marked as made up
+    (Quote.made_up). ``ts``: when the price is from (a candle's time) - now when not given."""
     spread = max(0.01, last * 0.0005)
     extra = {"ts": ts} if ts is not None else {}
     return Quote(symbol=symbol, bid=round(last - spread, 2), ask=round(last + spread, 2),
-                 last=round(last, 4), volume=volume, **extra)
+                 last=round(last, 4), volume=volume, made_up=("bid", "ask"), **extra)
 
 
 def _candle_time(frame: pd.DataFrame) -> dt.datetime:

@@ -105,7 +105,7 @@ function confirmEnter(r) {
       <p>${long ? "Buy" : "Short"} <b>${escapeHtml(r.first)}</b> and ${long ? "short" : "buy"} <b>${escapeHtml(r.second)}</b> at the market —
         $${num(r.hedge, 2)} of ${escapeHtml(r.second)} for every $1 of ${escapeHtml(r.first)}. The spread is at z ${num(r.z, 2)}, past its ±${num(r.entry_z, 2)} band.</p>
       <p class="muted">Both legs are closed together back at the mean, at z ±${num(r.stop_z, 2)}, after ${r.time_stop_days} sessions, or at once if the pair loses
-        twice its planned risk. The shares are sized so that reaching the stop costs about the usual risk per trade. If the second order can't go in,
+        twice its planned risk. The shares are sized so that reaching the stop costs about the risk per trade, times the Position Size factor. If the second order can't go in,
         the first is closed again.</p>`,
     okText: "Enter pair", okClass: "long",
     onOk: async () => { const res = await post("/api/pairs/enter", { pair: r.id }); toastResult(res); loadPairs(); loadOpen(); },

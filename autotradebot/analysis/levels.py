@@ -63,6 +63,10 @@ def _round_number_levels(low: float, high: float) -> List[float]:
     return out
 
 
+#: a daily close within half a cent of the price being judged is that price
+OWN_PRICE_TOL = 0.005
+
+
 def find_levels(
     daily: pd.DataFrame,
     last_price: float,
@@ -71,11 +75,18 @@ def find_levels(
     max_levels: int = 8,
     band_pct: float = 0.30,
     extra_levels: Optional[Iterable[Tuple[float, str]]] = None,
+    forming: bool = False,
+    prior_close: Optional[float] = None,
 ) -> SupportResistance:
     """Build the S/R map around ``last_price`` (only levels within ``band_pct``
     of it - Aziz: levels far from the current range don't matter). ``extra_levels``
     are (price, source) pairs known from elsewhere - the pre-market high and low
-    the gap check read, when the intraday candles are regular hours only."""
+    the gap check read, when the intraday candles are regular hours only.
+
+    The price being judged is no level of its own: the last daily candle's close is left out of the recent
+    closes when that candle is today's, still ``forming``, or when its close is ``last_price`` itself (a swing
+    setup read at the close). ``prior_close`` is the close of the session before the one being traded; without
+    it, the close before the last candle's."""
     if daily is None or len(daily) < 10 or last_price <= 0:
         return SupportResistance([], last_price)
 
@@ -93,13 +104,16 @@ def find_levels(
             piv.append((highs[i], 1.0, "swing high"))
         if lows[i] == min(lows[i - w:i + w + 1]):
             piv.append((lows[i], 1.0, "swing low"))
-    # recent closes carry weight for swing context (Aziz p.216)
-    for c in closes[-10:]:
+    # recent closes carry weight for swing context (Aziz p.216) - but not the price now, which would find itself
+    own = forming or abs(float(closes[-1]) - last_price) < OWN_PRICE_TOL
+    for c in (closes[:-1] if own else closes)[-10:]:
         piv.append((c, 0.5, "recent close"))
     for rn in _round_number_levels(lo_band, hi_band):
         piv.append((rn, 0.6, "round number"))
-    if len(daily) >= 2:
-        piv.append((float(daily["close"].iloc[-2]), 1.2, "prior-day close"))
+    if prior_close is None and len(daily) >= 2:
+        prior_close = float(daily["close"].iloc[-2])
+    if prior_close:
+        piv.append((float(prior_close), 1.2, "prior-day close"))
 
     if intraday is not None and len(intraday):
         try:

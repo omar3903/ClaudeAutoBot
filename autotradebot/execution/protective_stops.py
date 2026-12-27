@@ -36,9 +36,22 @@ Resting orders bring two dangers, and the rules here exist for them:
   beside one is never sent; a stop crossed while it rests (``stop_resting``: the price reaching it
   where it rests at the broker, in the regular session) gets ``broker_stop_grace_s`` to fill before
   the exit manager sends an exit of its own.
+* **Shares sold twice.** A resting order that filled while the app was off is done: it isn't among the
+  broker's working orders to be taken over, and the trade's record still holds the shares it sold. So
+  before anything is sold for a trade this run didn't open - and before anything rests or moves for it -
+  the broker's executions are looked through for what the trade's own orders filled, and what the record
+  hasn't booked is booked, each fill once by its order's id (``_book_unseen_fills``) - or, of a target that
+  filled on an earlier day, by the shares it took off the stop (``_book_what_cut_the_stop``). In the minute after a
+  connect, while the broker's lists reload, what isn't among them yet may have happened all the same: a
+  part of the position (the first target) waits that minute out, as does a whole exit when the stock has two
+  records and shares of theirs are missing - but never one at the stop (``_too_soon`` says what waits and why).
 * **An order that outlives its position** would open a position the other way when it triggers.
   Orders are only placed while the broker shows the shares and its order list could be read for
-  certain; every pass cancels a tracked order whose trade record is no longer open; and a sweep
+  certain - the shares left once the orders resting for the stock's other records are counted, so
+  two records in one stock never rest stops for more shares than the account holds
+  (``_covered_for_others``); when shares leave without the app (sold in the broker's own window, say) the stops
+  already resting are brought down to the shares held, the newest record's first, once two passes in a row have
+  seen it (``_fit_to_shares``); every pass cancels a tracked order whose trade record is no longer open; and a sweep
   cancels any ``stop:<trade id>`` / ``tgt:<trade id>`` order at the broker whose trade isn't open,
   or that duplicates another. Before placing, the broker's working orders are searched for orders
   an earlier run left - they are adopted, never doubled. One that filled while the app was off has
@@ -54,7 +67,9 @@ target with the orders at the broker. The stop's price is moved in place (the br
 trailing ratchets), at most once every ``STOP_MOVE_S``, leaving its size as the broker holds it: a
 target that filled in part has already taken its shares off the stop. A resize (a scale-out booked)
 asks for the record's shares less what the target has filled, and grows the stop past what the broker
-holds only with no target resting and for shares the account shows. Anything structural - no target resting
+holds only with no target resting and for shares the account shows. While the account holds fewer shares
+than the record, its stop is smaller than the record - never bigger - and rests alone: the app works the
+target itself until the counts agree. Anything structural - no target resting
 where one belongs, a target for the wrong shares or price, the scale-out just taken - has the pair
 stood down and placed afresh in a new group, because an order can't change its group (only once the
 broker's orders have been read: never a stop cancelled that can't be replaced). A broker that refuses
@@ -62,7 +77,9 @@ the pair gets a plain stop, and the app works the target itself as before. A mov
 make until it says what became of the stop (OrderInDoubt) leaves the stop resting where it is. A stop,
 target or move the broker doesn't answer in time is no refusal either: the order may rest all the same,
 so it is looked for among the broker's orders by its tag before another is placed, and taken over if
-it is there.
+it is there. An exit of the app's takes such a target over too, and stands it down with the stop; while the
+broker doesn't show it yet, nor that it filled, the exit waits (half a minute at most, once the orders can be read) -
+but for one at the stop, which goes at once: the target is cancelled as soon as it shows.
 
 Every stop and target placed, every cancel and every move asked of the broker here is a row of the order audit
 (PLACE, CANCEL, MODIFY - see executor.py), failed with why when the broker refused it or didn't answer in time.
@@ -75,18 +92,21 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..brokers.base import OUTCOME_UNKNOWN, DONE_STATUSES, BrokerError, OrderInDoubt, OrderNotSent
 from ..core.enums import OrderType, Side, TimeInForce
 from ..core.models import OrderRequest, OrderResult
-from .exit_manager import scale_out_plan
+from ..util import clock
+from .exit_manager import _utc, scale_out_plan
 
 log = logging.getLogger(__name__)
 
 TAG = "stop:"
 TARGET_TAG = "tgt:"
 OCA_REDUCE = 3                     # IBKR: the others are reduced by what fills, no routing block
+PROTECTIVE = ("stop", "trailing-stop")      # the reasons of an exit sent because the price is through the stop
+UNREAD: Any = object()             # the broker's executions weren't asked for (None: they couldn't be read)
 
 
 class BookingFailed(Exception):
@@ -145,9 +165,50 @@ def fees_of(fills: List[Any]) -> float:
     return sum(float(getattr(f, "commission", 0.0) or 0.0) for f in fills)
 
 
+def filled_at(fills: Optional[List[Any]], shares: float = 0.0) -> Optional[dt.datetime]:
+    """When the last of the executions in ``fills`` was made, in UTC: what a trade is entered or closed at, however
+    late the app hears of it. None for none - or when they add up to fewer than ``shares``, the count the broker
+    gives: the last of them isn't among them, so the fill is as good as now."""
+    fills = [f for f in fills or [] if isinstance(getattr(f, "ts", None), dt.datetime)]
+    if not fills or (shares and sum(float(f.quantity) for f in fills) < float(shares) - 1e-9):
+        return None
+    return max(f.ts if f.ts.tzinfo else f.ts.replace(tzinfo=dt.timezone.utc) for f in fills)
+
+
 def order_fees(res: Any) -> float:
     """The fees on what an order filled: the broker's figure for the order, else its fills' own."""
     return float(getattr(res, "commission", 0.0) or 0.0) or fees_of(getattr(res, "fills", None) or [])
+
+
+def not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -> List[Tuple[Any, float]]:
+    """The broker's ``executions`` (of one stock, the exit side) that a record hasn't booked, oldest first, each with
+    its shares not booked yet. ``booked`` is the record's own fills (Repository.trade_record): as many shares of an
+    order as the record booked from it - its fills keep the order's id - are skipped, and then the first shares of the
+    rest for what it booked off today with no order's id (a booking from before the ids were kept, or one a
+    share-count fix made). Its earlier days' bookings aren't among the executions: IBKR reports only today's. Nor is
+    one of today with an id they don't carry: a target's that filled on an earlier day, booked only now."""
+    reported, today = {str(f.order_id) for f in executions}, clock.session_date()
+    by_order: Dict[str, float] = {}
+    loose = 0.0
+    for b in booked:
+        if b.get("leg") != "EXIT":
+            continue
+        qty, oid, at = float(b.get("quantity") or 0.0), str(b.get("broker_order_id") or ""), _utc(b.get("ts"))
+        if oid and oid in reported:
+            by_order[oid] = by_order.get(oid, 0.0) + qty
+        elif not oid and at is not None and clock.session_date(at) == today:
+            loose += qty
+    out: List[Tuple[Any, float]] = []
+    for f in sorted(executions, key=lambda f: _utc(f.ts) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)):
+        take, oid = float(f.quantity), str(f.order_id)
+        skip = min(by_order.get(oid, 0.0), take)
+        if skip > 0:
+            by_order[oid], take = by_order[oid] - skip, take - skip
+        skip = min(loose, take)
+        loose, take = loose - skip, take - skip
+        if take > 1e-9:
+            out.append((f, take))
+    return out
 
 
 def stop_exit_reason(initial_stop: Optional[float], trigger: float) -> str:
@@ -177,12 +238,22 @@ class ProtectiveStops:
     #: a position with no stop at the broker for this long is reported, and again every UNPROTECTED_REPEAT_S
     UNPROTECTED_WARN_S = 90.0
     UNPROTECTED_REPEAT_S = 300.0
-    #: ...and when the broker's share count is only catching up with a fill that arrived in pieces
-    SHARES_RETRY_S = 5.0
+    #: ...and when the broker's share count is only catching up with a fill: some of its shares are there, or none yet
+    #: and the position has been without a stop for less than SHARES_LAND_S
+    SHARES_RETRY_S, SHARES_LAND_S = 5.0, 60.0
     #: seconds before a target that couldn't be placed, or was lost, is tried again
     TARGET_RETRY_S = 300.0
     #: a pair the broker finishes unfilled this soon after placing it was refused, not lost
     REFUSED_WITHIN_S = 20.0
+    #: seconds the two passes that find the account short of a stock's records must lie apart (_fit_to_shares): a
+    #: Refresh right behind the order sync is no second look, and a fill still landing settles well within it
+    SHORTFALL_S = 3.0
+    #: seconds before the look for fills nothing here followed is tried again, when the broker's orders or executions
+    #: couldn't be read (_look_for_unseen_fills)
+    UNSEEN_RETRY_S = 30.0
+    #: seconds a look for them may wait for IBKR's executions, which mostly answer in well under one: it runs under the
+    #: executor's lock, and a Gateway slow to answer must not hold an exit up for long
+    UNSEEN_READ_TIMEOUT_S = 3.0
 
     def _init_stops(self) -> None:
         self._stops: Dict[str, _Stop] = {}
@@ -193,9 +264,10 @@ class ProtectiveStops:
         self._bare_since: Dict[str, float] = {}      # when each position was first seen with no stop at the broker
         self._bare_warned: Dict[str, float] = {}
         self._plain: set = set()          # trades whose one-cancels-all pair the broker refused: a stop alone
-        #: trades whose target got no answer in time (OrderOutcomeUnknown) -> the group it was sent in: looked for at
-        #: the broker before the pair is placed afresh (_adopt_unknown_target)
-        self._targets_unknown: Dict[str, str] = {}
+        #: trades whose target got no answer in time (OrderOutcomeUnknown) -> the order as it was sent (``moved_at``:
+        #: when the call gave up; no id until it is seen at the broker). It may rest there all the same: it is looked
+        #: for each pass and before an exit (_unknown_target_in), and no other is placed for the trade meanwhile
+        self._targets_unknown: Dict[str, _Stop] = {}
         self._group_seq = getattr(self, "_group_seq", 0)
         self._swept_at = 0.0
         self._cancels_sent: Dict[str, float] = {}   # order id -> when a stand-down first asked the broker to cancel it
@@ -207,6 +279,20 @@ class ProtectiveStops:
         #: the re-sync after a connect), or that this run opened: an exit for one no longer waits on a list that can't
         #: be read - nothing this run doesn't follow can rest for it (_take_over_for_exit)
         self._left_looked: set = set()
+        #: trades none of whose own orders can have filled unheard of: the broker's executions have been looked through
+        #: for the fills of the ones an earlier run left that were done before this one followed them, or this run
+        #: opened the trade (_book_unseen_fills), and none has been let go since with its fate unknown (_look_again) -
+        #: and when that look may next be tried (monotonic)
+        self._fills_looked: set = set()
+        self._unseen_retry_at = 0.0
+        #: stocks whose account holds fewer shares than their records -> when that was first seen (monotonic), the
+        #: shares held then, and what the records held and their targets had filled (_fit_to_shares)
+        self._short_seen: Dict[str, Tuple[float, float, tuple]] = {}
+        self._fewer: Dict[str, float] = {}          # ...and those this pass takes it as settled for -> the shares held
+        #: trades whose stop covers less than their record because the account holds fewer shares: no target rests for
+        #: them meanwhile (_target_plan)
+        self._cut: set = set()
+        self._cut_said: Dict[str, float] = {}       # ...and the size the dashboard was last told of (_say_cut)
 
     def native_stops_on(self) -> bool:
         return bool(getattr(self.cfg, "native_stop", True)) and bool(getattr(self.broker, "supports_native_stop", False))
@@ -227,7 +313,10 @@ class ProtectiveStops:
         """The ids of ``trades`` that a stop order resting at the broker protects: one this run follows, or - in
         the minute after a start, before the first pass has taken them over - one an earlier run left, tagged
         for the trade and still working for all its shares. The broker is asked only when a trade isn't
-        followed yet; when it can't be asked, only the followed ones count."""
+        followed yet; when it can't be asked, only the followed ones count. Not one the app has asked the broker to
+        cancel (stops_going)."""
+        going = self.stops_going(trades)
+        trades = [t for t in trades if t["id"] not in going]
         ids = {t["id"] for t in trades}
         protected = {s["trade_id"] for s in self.protective_stops()} & ids
         rest = [t for t in trades if t["id"] not in protected]
@@ -243,9 +332,18 @@ class ProtectiveStops:
                 protected.add(t["id"])
         return protected
 
+    def stops_going(self, trades: List[Dict[str, Any]]) -> set:
+        """The ids of ``trades`` with an order the app has asked the broker to cancel, its word on it still to come:
+        their stop may be gone a moment from now, and is placed again then."""
+        return {t["id"] for t in trades if self._cancel_asked(t["id"])}
+
     def resting_targets(self) -> List[Dict[str, Any]]:
         return [{"trade_id": s.trade_id, "symbol": s.symbol, "order_id": s.order_id, "qty": s.qty, "limit_price": s.price}
                 for s in list(self._targets.values())]
+
+    def target_unanswered(self, trade_id: str) -> bool:
+        """Whether a target placed for this trade got no answer in time and is still looked for at the broker."""
+        return trade_id in self._targets_unknown
 
     def target_resting(self, trade_id: str) -> bool:
         """Whether the broker is working this trade's target - the exit manager then leaves it to it."""
@@ -335,7 +433,11 @@ class ProtectiveStops:
             if self._broker_resyncing():
                 return
             o.unseen += 1
-            if o.unseen >= self.LOST_AFTER_POLLS and not self._filled_unseen(book, fill, o):
+            if o.unseen >= self.LOST_AFTER_POLLS and not (seen := self._filled_unseen(book, fill, o)):
+                if seen is None or book is self._targets:
+                    # what it filled is booked once the executions can be read - or, for a target that filled on an
+                    # earlier day, whose execution is gone, from the shares it took off the stop beside it
+                    self._look_again(o.trade_id)
                 self._lose(book, o, "the broker no longer knows it")
         else:
             o.unseen = 0
@@ -378,7 +480,7 @@ class ProtectiveStops:
                     "show %s shares @ %.4f - booked", "STOP" if book is self._stops else "TARGET", o.symbol,
                     o.order_id, qty, price)
         fill(o, OrderResult(order_id=o.order_id, status="FILLED", symbol=o.symbol, submitted_qty=o.qty,
-                            filled_qty=qty, avg_fill_price=price, commission=fees_of(mine)))
+                            filled_qty=qty, avg_fill_price=price, commission=fees_of(mine), fills=mine))
         return True
 
     def _executions(self, symbol: Optional[str], timeout: Optional[float] = None) -> Optional[List[Any]]:
@@ -395,13 +497,318 @@ class ProtectiveStops:
             log.debug("executions for %s unavailable", symbol or "the account", exc_info=True)
             return None
 
+    # ------------------------------------------------------------------ #
+    #  Fills nothing here followed                                        #
+    # ------------------------------------------------------------------ #
+    def _look_for_unseen_fills(self) -> None:
+        """Book what the open trades' own orders filled while the app was off, for every trade an earlier run left:
+        once after each start, before anything rests or moves for them - and again for one of whose orders the
+        broker's last word is out (_look_again). It waits until the broker is past its reload
+        after the connect - an empty answer before that is no "none" - and is tried again every UNSEEN_RETRY_S while
+        the broker's orders or executions can't be read; an exit in the meantime looks for itself
+        (_unseen_fills_first)."""
+        now = time.monotonic()
+        if (not getattr(self.broker, "supports_native_stop", False) or now < self._unseen_retry_at
+                or getattr(self.broker, "is_connected", True) is False or self._broker_resyncing()):
+            return
+        due = [t for t in self.repo.open_trades() if t["id"] not in self._fills_looked and not t.get("pair_id")
+               and (t.get("broker") or "paper") == self.venue and not t.get("other_account")]
+        if not due:
+            return
+        self._unseen_retry_at = now + self.UNSEEN_RETRY_S
+        working = self._orders_for_certain()
+        executions = self._executions(None, timeout=self.UNSEEN_READ_TIMEOUT_S) if working is not None else None
+        if executions is None:
+            return
+        for t in due:
+            try:
+                self._book_unseen_fills(t, working, executions)
+            except BookingFailed:
+                pass                                     # (said as it failed) looked for again, and booked then
+        if all(t["id"] in self._fills_looked for t in due):
+            self._unseen_retry_at = 0.0
+
+    def _book_unseen_fills(self, t: Dict[str, Any], working: List[OrderResult], executions: List[Any]) -> bool:
+        """Book what a trade's own orders filled that nothing here heard of. Its target filled while the app was off,
+        say: that order is done, so it is no longer among the broker's ``working`` orders to be taken over
+        (_follow_left), and only the broker's ``executions`` still tell of it, by the tag its stop, target and exits
+        carry. Unbooked, the record holds shares the account doesn't: at the target the app would sell that part a
+        second time, and its stop would rest for shares that are gone.
+
+        A fill is booked once: the shares the record has booked from an order already are skipped by the order's id
+        (not_booked) - executions are listed all day, those booked live too - and an order still working, or followed
+        here, is left to whoever follows it, who books all it filled once it is done. Each order comes off at its own
+        price, fees and time, the first to fill first. The account isn't asked: an execution with the trade's own tag
+        is a fact, while the share count is still loading in the first minute after a connect. In that minute the
+        orders may not have loaded yet either, and one missing from the list may still be working: nothing is booked
+        before the list shows an order of the trade's - its stop, say - or the minute is over. IBKR lists only today's
+        executions: of a target that filled on an earlier day the stop it cut tells (_book_what_cut_the_stop).
+
+        Returns whether anything was booked. The trade counts as looked for (``_fills_looked``) once the answer can't
+        change any more: the broker's orders read for certain, past its reload, and none of the trade's own still
+        working there unfollowed, nor a target still looked for that got no answer as it was placed. Of that one a
+        part filled isn't booked: it may work on, though the list doesn't show it yet. Raises BookingFailed when the
+        database refuses. Under the executor's lock."""
+        tid = t["id"]
+        if tid in self._fills_looked or f"exit:{tid}" in self._unknown:
+            return False                                 # (an exit that got no answer is _look_for_unknown's to book)
+        kinds = {target_tag(tid): "target", stop_tag(tid): "stop", f"exit:{tid}": "exit"}
+        followed = self.resting_order_ids(tid) | set(self._pending)
+        listed = {o.order_id for o in working if o.tag in kinds}
+        if self._broker_resyncing() and not listed:
+            return False
+        unfollowed = listed - followed
+
+        def tag(f: Any) -> str:
+            return getattr(f, "tag", "") or ""
+
+        sold = self._sales_of(t, executions)
+        orders: Dict[str, List[Tuple[Any, float]]] = {}      # order id -> its executions and their shares not booked
+        if any(tag(f) in kinds and str(f.order_id) not in followed | unfollowed for f in sold):
+            record = self._record_of(t)
+            for f, shares in not_booked(record.get("fills") or [], sold):
+                if tag(f) in kinds and str(f.order_id) not in followed | unfollowed:
+                    orders.setdefault(str(f.order_id), []).append((f, shares))
+            for order_id, fills in list(orders.items()):
+                kind = kinds[tag(fills[0][0])]
+                unknown = self._targets_unknown.get(tid) if kind == "target" else None
+                if unknown is not None and sum(q for _, q in fills) < unknown.qty - 1e-9:
+                    del orders[order_id]                 # booked once it is found, or taken as done
+                    continue
+                self._book_unseen(t, kind, order_id, fills, record)
+                if unknown is not None:
+                    del self._targets_unknown[tid]       # that was the target that got no answer: it is done
+        if self._broker_resyncing():
+            return bool(orders)
+        cut = self._book_what_cut_the_stop(t, working)
+        if not unfollowed and cut is not None and tid not in self._targets_unknown:
+            self._fills_looked.add(tid)
+        return bool(orders) or bool(cut)
+
+    @staticmethod
+    def _sales_of(t: Mapping[str, Any], executions: Sequence[Any]) -> List[Any]:
+        """The ``executions`` that may have come off a trade's record: its own orders', by the tag its stop, target and
+        exits carry - and the sales from outside the app since it was entered: shares a share-count fix booked off
+        under no order's id are theirs (not_booked)."""
+        tid, exit_side = t["id"], Side.SHORT if t["side"] == "LONG" else Side.LONG
+        own, entered = (stop_tag(tid), target_tag(tid), f"exit:{tid}"), _utc(t.get("entry_time"))
+        return [f for f in executions if f.symbol == t["symbol"] and f.side is exit_side
+                and ((getattr(f, "tag", "") or "") in own
+                     or (not getattr(f, "tag", "") and (entered is None or _utc(f.ts) >= entered)))]
+
+    def _sold_unbooked(self, t: Mapping[str, Any], executions: Sequence[Any]) -> float:
+        """The shares on a trade's record that the ``executions`` show its own orders to have sold already: they are out
+        of the account, whether the order still works or its booking is yet to come. Raises BookingFailed when what is
+        booked already can't be read."""
+        sales = self._sales_of(t, executions)
+        if not any(getattr(f, "tag", "") for f in sales):
+            return 0.0
+        unbooked = not_booked(self._record_of(t).get("fills") or [], sales)
+        return min(abs(float(t.get("quantity") or 0.0)), sum(q for f, q in unbooked if getattr(f, "tag", "")))
+
+    def _look_again(self, trade_id: str) -> None:
+        """One of a trade's resting orders is let go, or never came to be followed, with the broker's last word on it
+        still out: it may have filled, or may yet before its cancel lands. The executions are looked through again
+        before anything is sold for the trade."""
+        self._fills_looked.discard(trade_id)
+
+    def _record_of(self, t: Dict[str, Any]) -> Dict[str, Any]:
+        """A trade's Repository.trade_record: the fills booked for it, each with the id of its order, and the orders
+        sent. Raises BookingFailed when it can't be read (the database busy, say): what is booked already isn't known
+        then, and nothing may be booked on top of it."""
+        try:
+            return self.repo.trade_record(t["id"]) or {}
+        except Exception as e:  # noqa: BLE001
+            raise BookingFailed(f"the fills booked for the {t['symbol']} trade couldn't be read: {e}") from e
+
+    def _book_unseen(self, t: Dict[str, Any], kind: str, order_id: str, fills: List[Tuple[Any, float]],
+                     record: Mapping[str, Any]) -> None:
+        """Book one order's fills (each with its shares not booked yet) that nothing here followed, as they would have
+        been live: a stop's with the reason its trigger gives, a target's part as the scale-out, with the stop and
+        target the rest then gets, and an exit's with the reason it was sent for (the order audit in ``record``: the
+        trade's Repository.trade_record). ``t`` is the trade as it was while the orders rested."""
+        fresh = self.repo.get_trade(t["id"])
+        if not fresh or fresh.get("status") == "CLOSED":
+            return
+        on_record, shares = abs(float(fresh.get("quantity") or 0.0)), sum(q for _, q in fills)
+        price = sum(float(f.price) * q for f, q in fills) / shares
+        fees = sum(float(getattr(f, "commission", 0.0) or 0.0) * q / float(f.quantity) for f, q in fills)
+        take = min(shares, on_record)
+        partial = take < on_record - 1e-9
+        decision: Optional[float] = None
+        if kind == "stop":
+            decision = self._record_stop(t)
+            reason = stop_exit_reason(t.get("initial_stop_price"), decision)
+        elif kind == "target":
+            decision, reason = t.get("target_price"), "target-1" if partial else "target"
+        else:
+            sent = next((o["request"] for o in record.get("orders") or [] if o.get("action") == "PLACE"
+                         and str(o.get("order_id") or "") == order_id and isinstance(o.get("request"), dict)), {})
+            reason = str(sent.get("reason") or "exit")
+        plan = scale_out_plan(fresh, getattr(self, "exit_cfg", None)) if partial and reason == "target-1" else None
+        log.warning("%s FILLED WHILE NOTHING HERE FOLLOWED IT  %s %s: order %s, %s shares @ %.4f (%s) - booked from "
+                    "the broker's executions", kind.upper(), t["symbol"], t["id"], order_id, f"{take:,.0f}", price,
+                    reason)
+        self._book_exit(t["symbol"], t["id"], price, take, reason, partial,
+                        (plan[1] if plan else {}) if partial else None, decision, commission=fees * take / shares,
+                        order_id=order_id, exit_time=filled_at([f for f, _ in fills]))
+
+    def _book_what_cut_the_stop(self, t: Dict[str, Any], working: List[OrderResult]) -> Optional[bool]:
+        """Book the part of a trade that its first target sold on an earlier day, unseen (the app was off, or the
+        Gateway down over the change of day): that execution is gone from the broker's list, but the stop beside it
+        still works for fewer shares than the app last asked it to (the order audit says), and only the group the two
+        share takes shares off a stop on its own - the ones the target sold. They are booked at the target's limit,
+        which a limit order fills at or better, and the record's notes say so. Never more than the records hold beyond
+        the account, nor what is booked from that target already.
+        A stop the app cut itself (_fit_to_shares) was asked for that size, and shares sold by hand cut no stop: both
+        are left to the share-count warning. A target this run follows cut it on this very day, if one did: its fill is
+        its follower's to book (_book_target_fill). Returns whether anything was booked, None when the account can't
+        be read."""
+        tid, symbol = t["id"], t["symbol"]
+        if tid in self._targets:
+            return False                                 # one just filled no longer works, and may not be booked yet
+        fresh, tags = self.repo.get_trade(tid), (stop_tag(tid), target_tag(tid))
+        resting = {o.tag: o for o in working if o.tag in tags}
+        stop = resting.get(stop_tag(tid))
+        if stop is None or len(resting) > 1 or not fresh or fresh.get("status") == "CLOSED":
+            return False                                 # (what a target still working has filled is its follower's)
+        on_record, left = abs(float(fresh.get("quantity") or 0.0)), float(stop.submitted_qty or 0.0)
+        if not 0 < left < on_record - 1e-9:
+            return False
+        record = self._record_of(t)
+        asked, target = 0.0, None                        # the stop's shares as last asked for, and the target beside it
+        for o in record.get("orders") or []:             # oldest first
+            req = o.get("request") if isinstance(o.get("request"), dict) else {}
+            qty = float(req.get("qty") or 0.0)
+            if o.get("action") == "MODIFY" and str(req.get("order_id")) == str(stop.order_id) and qty > 0:
+                asked = qty if o.get("ok") else min(asked, qty)     # (one that got no answer may have been taken)
+            elif o.get("action") == "PLACE" and o.get("ok") and str(o.get("order_id")) == str(stop.order_id):
+                asked, target = qty, None
+            elif o.get("action") == "PLACE" and o.get("ok") and req.get("tag") == target_tag(tid):
+                target = {**req, "order_id": str(o.get("order_id") or "")}
+        limit = float(target.get("limit") or 0.0) if target else 0.0
+        if not limit:
+            return False
+        booked = sum(float(f.get("quantity") or 0.0) for f in record.get("fills") or []
+                     if f.get("leg") == "EXIT" and str(f.get("broker_order_id") or "") == target["order_id"])
+        sold = min(asked - left, float(target["qty"] or 0.0)) - booked
+        if sold <= 1e-9:
+            return False
+        beyond = self._beyond_the_account(fresh)
+        if beyond is None:
+            return None
+        take = min(sold, beyond, on_record - left)
+        if take <= 1e-9:
+            return False
+        plan = scale_out_plan(fresh, getattr(self, "exit_cfg", None))
+        log.warning("TARGET FILLED ON AN EARLIER DAY  %s %s: its stop is down to %s of %s shares - %s booked at the "
+                    "target's %.2f", symbol, tid, f"{left:,.0f}", f"{asked:,.0f}", f"{take:,.0f}", limit)
+        self._book_exit(symbol, tid, limit, take, "target-1", True, plan[1] if plan else {}, limit,
+                        order_id=target["order_id"])
+        try:
+            self.repo.update_trade_risk(tid, note_append=(
+                f"{take:,.0f} shares sold by the target on an earlier day have no execution at the broker (IBKR keeps "
+                f"only today's) - booked at its limit, {limit:.2f}"))
+        except Exception:  # noqa: BLE001 - the booking stands without its note
+            log.debug("the note on %s's estimated exit couldn't be saved", tid, exc_info=True)
+        return True
+
+    def _unseen_fills_first(self, t: Dict[str, Any], working: Optional[List[OrderResult]],
+                            qty: Optional[float]) -> Tuple[Dict[str, Any], Any, str]:
+        """Before an exit sells any of a trade's shares, what the trade's own orders filled that nothing here heard of
+        comes off its record (_book_unseen_fills): an exit sized from a record that still holds those shares would
+        sell them again. Returns the record as it is then, the executions read for it (UNREAD: none were needed; None:
+        they, or the ``working`` orders, couldn't be) and why the exit must wait - "" when it may go on. A whole exit
+        goes on in the same call, for what the record then holds. A part of the position (``qty``: the first target's)
+        waits for its next try once something was booked: its size, and the stop and target it leaves the rest with,
+        were worked out from the record as it was. What the stock's other records' orders filled is booked along with
+        it: whether shares on record are missing from the account is asked of all of them together (_too_soon)."""
+        tid = t["id"]
+        if (tid in self._fills_looked or t.get("pair_id")
+                or not getattr(self.broker, "supports_native_stop", False)):
+            return t, UNREAD, ""
+        part = qty is not None and 0 < float(qty) < abs(float(t["quantity"])) - 1e-9
+        executions = (self._executions(t["symbol"], timeout=self.UNSEEN_READ_TIMEOUT_S) if working is not None
+                      else None)
+        if executions is None:
+            return t, None, ""
+        for other in self.repo.open_trades():
+            if (other["symbol"] == t["symbol"] and other["id"] != tid and not other.get("pair_id")
+                    and (other.get("broker") or "paper") == self.venue and not other.get("other_account")):
+                try:
+                    self._book_unseen_fills(other, working, executions)
+                except BookingFailed:
+                    pass                                 # (said as it failed) booked on a later look; this one goes on
+        if self._book_unseen_fills(t, working, executions):
+            t = self.repo.get_trade(tid) or t
+            if part:
+                return t, executions, ("An order of this position filled while the app wasn't following it - booked. "
+                                       "What is left to sell is decided afresh.")
+        return t, executions, ""
+
+    def _too_soon(self, t: Dict[str, Any], part: bool, reason: str, executions: Any) -> str:
+        """Why an exit must wait until it is sure which of the position's shares are still there, "" when it may go.
+        In the minute after a connect the broker's orders, executions and share count are still reloading: a fill
+        missing among them may have happened all the same, and an exit sent then sells on a guess. What waits:
+
+        * a ``part`` of the position (the first target) waits that minute out, whatever the lists show, and after it for
+          as long as the ``executions`` can't be read (None) and the account doesn't show every share on record. That
+          part may have gone already, and nothing caps a second one: it would take the shares that were to run on.
+          Only profit waits on it (a time exit due meanwhile goes for the whole: ExitManager._manage);
+        * a whole exit that isn't protective (a target, the end of the day, a close by hand) waits within that minute
+          when its stock has another record and the account shows fewer shares than the two hold: nothing says yet
+          whose were sold, and it could sell the other's. With one record there is nothing to guess: all that is left
+          of the position goes, whatever sold the rest.
+
+        A protective exit - the price is through the stop - never waits here: it goes for what the record holds, capped
+        by the shares the account shows. A stop missed is worse than a fill booked a minute late. (Nor does a pair's
+        leg wait: the pair desk closes both together, and rests no orders for them.)"""
+        reloading = self._broker_resyncing()
+        if t.get("pair_id") or (reason in PROTECTIVE and not part):
+            return ""
+        if part and reloading:
+            return ("The broker has only just connected and is still reloading its orders, fills and shares - this "
+                    "part waits to be sure it wasn't sold meanwhile.")
+        if part:
+            unsure = executions is None                  # (the minute is over)
+        else:
+            unsure = reloading and any(x["symbol"] == t["symbol"] and x["id"] != t["id"]
+                                       for x in self.repo.open_trades())
+        if unsure and not self._shares_all_there(t):
+            return ("The account shows fewer shares than are on record, and the broker's executions don't say yet "
+                    "which were sold - waiting to be sure they weren't this position's.")
+        return ""
+
+    def _shares_all_there(self, t: Dict[str, Any]) -> bool:
+        """Whether the account shows every share the stock's records on this side hold, but for those the trade's own
+        resting orders have filled while still working (they come off its record once the order is done)."""
+        beyond = self._beyond_the_account(t)
+        return beyond is not None and beyond <= (self.resting_filled(t["id"]) or 0.0) + 1e-9
+
+    def _beyond_the_account(self, t: Dict[str, Any]) -> Optional[float]:
+        """The shares that the stock's records on a trade's side hold beyond what the account shows (negative: it shows
+        more). None when the account can't be read."""
+        held = self._held_quantity(t["symbol"])
+        if held is None:
+            return None
+        recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self.repo.open_trades()
+                       if x["symbol"] == t["symbol"] and x["side"] == t["side"] and not x.get("other_account")
+                       and (x.get("broker") or "paper") == self.venue)
+        return recorded - max(0.0, held if t["side"] == "LONG" else -held)
+
     def _protect_positions(self) -> None:
         """Make the broker's resting orders match the trade records: place, resize, move, cancel."""
         if not self.native_stops_on() or getattr(self.broker, "is_connected", True) is False:
             return
-        trades = [t for t in self.repo.open_trades()
-                  if (t.get("broker") or "paper") == self.venue and not t.get("pair_id")]
-        open_ids = {t["id"] for t in trades}
+        # one opened in another account than the one connected now rests nothing here - and keeps what rests there: a
+        # stop of its that the broker lists without naming its account stays among the open trades' (open_ids). Nor is
+        # it weighed against the shares this account holds (_fit_to_shares)
+        records, away = self._open_by_account()
+        trades = [t for t in records if not t.get("pair_id")]
+        open_ids = {t["id"] for t in trades + away if not t.get("pair_id")}
+        self._cut &= open_ids
+        for tid in [k for k in self._cut_said if k not in open_ids]:
+            del self._cut_said[tid]
         for book in (self._stops, self._targets):
             for tid in [k for k in book if k not in open_ids]:
                 # the record closed some other way (by hand in TWS, by the position check): nothing may outlive it
@@ -410,11 +817,19 @@ class ProtectiveStops:
         # a trade whose exit is working, or whose orders an exit is standing down this moment - or asked the broker to
         # cancel on an earlier try, with its word on that still to come - is the exit's
         exiting = self.pending_exit_trade_ids() | self._claimed()
+        self._look_for_unknown_targets(open_ids - exiting)
         now, working, placed, unreadable = time.monotonic(), None, False, False
-        for t in trades:
+        self._fit_to_shares(trades, records, exiting, now)
+        # the records giving way to the shares held go first: another's pair placed afresh finds the room they leave
+        for t in sorted(trades, key=lambda t: t["id"] not in self._cut):
             tid, qty, price = t["id"], abs(float(t.get("quantity") or 0.0)), self._record_stop(t)
             if tid in exiting or qty <= 0 or not price or self._cancel_asked(tid) or self.fill_unbooked(tid):
                 continue                                 # (an order that filled is never moved or replaced unbooked)
+            if (tid in self._cut and tid in self._stops and tid not in self._targets
+                    and self._stops[tid].qty >= qty - 1e-9):
+                # the stop covers all the record holds again - it grew back, or the record was put right: the pair next
+                self._whole_again(tid)
+                self._target_retry.pop(tid, None)
             if tid in self._stops and self._pair_is_wrong(t, now):
                 # a pair is stood down only once the broker's orders have been read for its fresh one: never a stop
                 # cancelled that can't be placed afresh (the list is read again next pass)
@@ -423,11 +838,12 @@ class ProtectiveStops:
                     unreadable = working is None
                 if unreadable:
                     continue
-                if self._adopt_unknown_target(t, working):
-                    continue                             # the target that got no answer rests after all: followed
-                self._target_retry[tid] = now + self.TARGET_RETRY_S     # one try per while, whatever comes of it
-                placed = self._rebuild(t, working) or placed             # (it holds the trade's orders itself)
-                continue
+                if self._coverable(t, qty, working)[0] > 0:
+                    self._target_retry[tid] = now + self.TARGET_RETRY_S     # one try per while, whatever comes of it
+                    placed = self._rebuild(t, working) or placed         # (it holds the trade's orders itself)
+                    continue
+                # stood down now, no stop could be placed again (the account doesn't show the shares, or not for sure
+                # yet): what rests is left resting, its price still kept up below
             # the pass holds the trade's orders while it places or moves them: a manual close or a quit on another
             # thread waits meanwhile - and one that came and went since the pass began is seen here
             if not self._claim_resting(tid):
@@ -467,6 +883,148 @@ class ProtectiveStops:
             self._swept_at = now
             # a list read before this pass placed or cancelled anything is stale: read the broker's orders again
             self._sweep_stops(open_ids, working if working is not None and not placed else self._working_at_broker())
+
+    def _fit_to_shares(self, trades: List[Dict[str, Any]], records: List[Dict[str, Any]], exiting: set,
+                       now: float) -> None:
+        """Where the account holds fewer shares than a stock's records add up to - some sold in the broker's own
+        window, say - bring the stops resting for them down to the shares held: all of them triggering would sell more
+        than is there, and open a position the other way. A stop is only ever made smaller than its record here, never
+        bigger (_stop_size grows it back when the shares come back), and the shares still held keep theirs.
+
+        A shortfall counts once two passes in a row, SHORTFALL_S apart, have seen it (``_fewer``, which also lets
+        _place_stop rest a stop for the shares that are there): a fill reaches the account and its order's report at
+        slightly different moments, and a rising share count is an entry still landing. Nothing is concluded while the
+        positions can't be read or are reloading after a connect, while an entry or an exit of the app's is out for
+        the stock, once one of its stops has begun to fill, nor for a stock with records both ways, of which the
+        account shows only the difference. What a target has filled while it works on is out of the account before its
+        record hears of it: that is no shortfall.
+
+        The newest record gives way first, so the older one keeps its stop whole. A stop alone is cut in place. One
+        with a target beside it is only marked here (``_cut``), as the target could sell more than is there too: this
+        pass stands the pair down and rests a stop alone for the shares held (_rebuild)."""
+        self._fewer = {}
+        before, self._short_seen = self._short_seen, {}
+        if not trades or self._broker_resyncing():
+            return
+        try:
+            account = self.broker.get_account()
+        except Exception:  # noqa: BLE001 - the positions can't be read: nothing is known, so nothing changes
+            return
+        stocks: Dict[str, List[Dict[str, Any]]] = {}
+        for t in trades:
+            stocks.setdefault(t["symbol"], []).append(t)
+        flying = self.symbols_in_flight()
+        for symbol, mine in stocks.items():
+            position = account.position(symbol)
+            signed = float(position.quantity) if position is not None else 0.0
+            held = max(0.0, signed if mine[0]["side"] == "LONG" else -signed)
+            recorded = sum(abs(float(t.get("quantity") or 0.0)) for t in mine)
+            if (recorded <= held + 1e-9 or symbol in flying
+                    or len({r["side"] for r in records if r["symbol"] == symbol}) > 1
+                    or any(t["id"] in exiting or self._cancel_asked(t["id"]) or self.fill_unbooked(t["id"])
+                           for t in mine)):
+                continue
+            sold = self._targets_have_sold(mine)
+            if sold is None or recorded - sum(sold) <= held + 1e-9:
+                continue
+            state = tuple((t["id"], t.get("quantity"), part) for t, part in zip(mine, sold))
+            since, shares, was = before.get(symbol) or (now, held, None)
+            if was != state or held > shares + 1e-9:
+                since = now                              # the first look, or something landed since the last one
+            self._short_seen[symbol] = (since, held, state)
+            if was != state or held > shares + 1e-9 or now - since < self.SHORTFALL_S:
+                continue
+            self._fewer[symbol] = held
+            over = sum(self._stops[t["id"]].qty for t in mine if t["id"] in self._stops) - held
+            for t in sorted(mine, key=lambda t: (str(t.get("entry_time") or ""), t["id"]), reverse=True):
+                if over <= 1e-9:
+                    break
+                st = self._stops.get(t["id"])
+                if st is not None:
+                    left = float(int(max(0.0, st.qty - over) + 1e-9))     # whole shares, never more than are left
+                    over -= st.qty - left
+                    self._cut_stop(t, st, left)
+
+    def _targets_have_sold(self, trades: List[Dict[str, Any]]) -> Optional[List[float]]:
+        """For each of ``trades``, the shares its resting target has filled while still working. None when the broker
+        can't say, or a stop resting for one of them has begun to fill: its shares are leaving the account now."""
+        sold: List[float] = []
+        try:
+            for t in trades:
+                st, tg = self._stops.get(t["id"]), self._targets.get(t["id"])
+                if st is not None and float(self.broker.get_order(st.order_id).filled_qty or 0.0) > 0:
+                    return None
+                sold.append(float(self.broker.get_order(tg.order_id).filled_qty or 0.0) if tg is not None else 0.0)
+        except Exception:  # noqa: BLE001
+            return None
+        return sold
+
+    def _cut_stop(self, t: Dict[str, Any], st: _Stop, left: float) -> None:
+        """Bring one record's stop down to ``left`` shares, those the account still holds for it (_fit_to_shares): in
+        place when it rests alone, marked for the rebuild later in this pass when a target rests beside it - and
+        cancelled, with its target, when none are left for it."""
+        tid = t["id"]
+        if left > 0 and tid in self._targets:
+            self._cut.add(tid)
+            return
+        if not self._claim_resting(tid):
+            return                                       # an exit is standing them down this moment
+        try:
+            if left > 0:
+                done = self._move_stop(st, st.price, left)
+            else:
+                # the broker's word on the cancel is waited for, and one that filled meanwhile is booked instead
+                done = self._stand_down(tid, "the account no longer holds the shares it covered") == "cancelled"
+                if done:
+                    self._stop_retry[tid] = time.monotonic() + self.SHARES_RETRY_S
+            if done:
+                self._cut.add(tid)
+                self._say_cut(t, left)
+        finally:
+            self._release_resting(tid)
+
+    def _whole_again(self, trade_id: str) -> None:
+        """The stop for a trade covers all its record holds once more: its target may rest beside it again."""
+        self._cut.discard(trade_id)
+        self._cut_said.pop(trade_id, None)
+
+    def _covered(self, t: Dict[str, Any], qty: float, working: List[OrderResult]) -> float:
+        """The shares of a record's ``qty`` that its stop may cover: all of them, or the fewer the account holds for it
+        (less those the stock's other records' orders cover) - what a part exit leaves its stop comes off these. Asked
+        of the account each time: that a stop was cut to the shares held (``_cut``) is forgotten in a restart, and one
+        not cut yet covers too many. With no word on the shares held, no more than the stop rests for."""
+        st = self._stops.get(t["id"])
+        if st is None:
+            return qty
+        held, long = self._held_quantity(t["symbol"]), t["side"] == "LONG"
+        if held is None:
+            return min(qty, st.qty)
+        others = self._covered_for_others(t["id"], t["symbol"], t["side"], Side.SHORT if long else Side.LONG, working)
+        return max(0.0, min(qty, (held if long else -held) - others))
+
+    def _say_cut(self, t: Dict[str, Any], left: float) -> None:
+        """Say, once for each size, that a record's stop covers ``left`` shares because the account holds fewer than
+        its records (0: that it was cancelled)."""
+        tid, symbol, held = t["id"], t["symbol"], self._fewer.get(t["symbol"], 0.0)
+        if self._cut_said.get(tid) == left:
+            return
+        self._cut_said[tid] = left
+        qty = abs(float(t.get("quantity") or 0.0))
+        more = "buy back more than was sold short" if t.get("side") == "SHORT" else "sell more than is there"
+        if left > 0:
+            what = (f"the stop at the broker now covers {left:,.0f} of the {qty:,.0f} on this record, as a bigger one "
+                    f"could {more}. It grows again if the shares come back")
+        elif held > 0:
+            what = (f"the stop for one of its records ({qty:,.0f} shares) was cancelled - the stock's other stop "
+                    f"covers what is held, and the two together could {more}")
+        else:
+            what = (f"the stop for its record ({qty:,.0f} shares) was cancelled, as it could only have opened a "
+                    f"position the other way")
+        there = f"only {held:,.0f}" if held > 0 else "none"
+        reason = (f"{symbol}: the account holds {there} of the shares on record - {what}. Check the position at the "
+                  f"broker")
+        log.warning("STOP CUT TO THE SHARES HELD  %s", reason)
+        self.bus.publish("stop.cut", trade_id=tid, symbol=symbol, qty=left, recorded=qty, held=held, reason=reason)
 
     def _watch_unprotected(self, trades: List[Dict[str, Any]], exiting: set, now: float,
                            unreadable: bool = False) -> None:
@@ -521,8 +1079,11 @@ class ProtectiveStops:
     def _target_plan(self, t: Dict[str, Any]) -> Optional[Tuple[float, float]]:
         """The shares and the price of the target that should rest for a trade: the part that
         comes off at the first target when it scales out, all of it otherwise. None when no target
-        rests for it - none on the record, targets off, or a broker that refused the pair."""
-        if not self.native_targets_on() or t["id"] in self._plain or not t.get("target_price"):
+        rests for it - none on the record, targets off, a broker that refused the pair, an account that holds
+        fewer shares than the record (``_cut``: the app works the target itself, for the shares that are there), or
+        one that got no answer as it was placed and may rest there (``_targets_unknown``)."""
+        if (not self.native_targets_on() or t["id"] in self._plain or t["id"] in self._cut
+                or t["id"] in self._targets_unknown or not t.get("target_price")):
             return None
         qty = abs(float(t.get("quantity") or 0.0))
         if qty <= 0:
@@ -550,25 +1111,59 @@ class ProtectiveStops:
     # ------------------------------------------------------------------ #
     #  Placing, moving, losing                                           #
     # ------------------------------------------------------------------ #
+    def _coverable(self, t: Dict[str, Any], qty: float, working: List[OrderResult]) -> Tuple[float, str, bool]:
+        """The shares of a record's ``qty`` a stop may be placed for now: all of them when the account shows them,
+        those that are there once it has been found to hold fewer for good (_fit_to_shares), else none. With it, why
+        when it is none, and whether the account holds some (a fill may still be landing). An account that can't be
+        read doesn't hold a stop back."""
+        symbol, long = t["symbol"], t["side"] == "LONG"
+        exit_side = Side.SHORT if long else Side.LONG
+        held = self._held_quantity(symbol)
+        if held is None:
+            return qty, "", False
+        # shares other closing orders are selling this moment - the close of shares without a record, an exit of
+        # another record or one sent by hand - are no cover: a stop beside them could sell the same shares twice
+        selling = self._closing_quantity(symbol, exit_side, working)
+        # ...nor are the shares the stock's other records' resting orders already cover: each record is checked
+        # against the whole account, so two records could otherwise rest stops for more shares than it holds
+        others = self._covered_for_others(t["id"], symbol, t["side"], exit_side, working)
+        room = abs(held) - selling - others if (held > 0) == long else 0.0
+        if room >= qty - 1e-9:
+            return qty, "", True
+        there = float(int(max(0.0, room) + 1e-9))        # whole shares
+        if there > 0 and symbol in self._fewer:
+            return there, "", True
+        # never rest an order the account can't cover - triggered, it would open a position the other way
+        return 0.0, (f"{symbol}: no stop placed - the broker shows {held:,.0f} shares"
+                     + (f", {selling:,.0f} of them being sold by orders working there" if selling else "")
+                     + (f", {others:,.0f} of them covered by the orders resting for the stock's other "
+                        "record(s)" if others else "")
+                     + f", the record {qty:,.0f}"), (held > 0) == long and abs(held) > 0
+
     def _place_stop(self, t: Dict[str, Any], qty: float, price: float, working: List[OrderResult]) -> None:
-        """Rest the stop for a trade - and, in one one-cancels-all group with it, its target."""
+        """Rest the stop for a trade - and, in one one-cancels-all group with it, its target. A stop alone, for the
+        shares that are there, while the account holds fewer than the record (_coverable)."""
         tid, symbol = t["id"], t["symbol"]
         if self._follow_left(t, working, qty, price):    # an earlier run's orders: follow them, never double them
             return
-        held = self._held_quantity(symbol)
+        size, why, arriving = self._coverable(t, qty, working)
+        if size <= 0:
+            if tid in self._cut_said:
+                self._stop_notes[tid] = why              # the dashboard has heard that its stop was let go
+            else:
+                self._note_once(tid, why)
+            # a fill the account may only be about to show, whole or in pieces: look again soon
+            now = time.monotonic()
+            arriving = arriving or now - self._bare_since.get(tid, now) < self.SHARES_LAND_S
+            self._stop_retry[tid] = now + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
+            return
+        if size < qty - 1e-9:
+            self._cut.add(tid)
+        else:
+            self._whole_again(tid)
+        qty = size
         long = t["side"] == "LONG"
         exit_side = Side.SHORT if long else Side.LONG
-        # shares other closing orders are selling this moment - the close of shares without a record, an exit of
-        # another record or one sent by hand - are no cover: a stop beside them could sell the same shares twice
-        selling = self._closing_quantity(symbol, exit_side, working) if held is not None else 0.0
-        if held is not None and ((held > 0) != long or abs(held) - selling < qty - 1e-9):
-            # never rest an order the account can't cover - triggered, it would open a position the other way
-            self._note_once(tid, f"{symbol}: no stop placed - the broker shows {held:,.0f} shares"
-                                 + (f", {selling:,.0f} of them being sold by orders working there" if selling else "")
-                                 + f", the record {qty:,.0f}")
-            arriving = (held > 0) == long and abs(held) > 0            # a fill still landing in pieces: look again soon
-            self._stop_retry[tid] = time.monotonic() + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
-            return
         plan = self._target_plan(t)
         self._group_seq += 1                             # a group's name is never used twice: a finished one can't take orders
         group = f"oca:{tid}:{int(time.time())}:{self._group_seq}" if plan else ""
@@ -583,6 +1178,11 @@ class ProtectiveStops:
             # first looks for it among the broker's orders by its tag and takes it over (_follow_left), never doubles it
             self._audit("PLACE", req, {"error": str(e), "outcome": "not sent" if isinstance(e, OrderNotSent)
                                        else "unknown"}, ok=False, trade_id=tid, msg=str(e), ts=sent_at)
+            if not isinstance(e, OrderNotSent):
+                # ...nor does an exit go out beside it before the broker's orders have been read (_take_over_for_exit),
+                # or what it filled by then has been booked
+                self._left_looked.discard(tid)
+                self._look_again(tid)
             self._stop_retry[tid] = time.monotonic() + self.SHARES_RETRY_S
             log.warning("PROTECTIVE STOP  %s: the stop got no answer from the broker in time (%s) - looked for there "
                         "before another is placed", symbol, e)
@@ -600,16 +1200,82 @@ class ProtectiveStops:
         self._stop_notes.pop(tid, None)
         log.info("STOP AT BROKER  %s %s x%s @ %.2f (order %s)", symbol, "sell" if long else "buy", qty, price, res.order_id)
         self.bus.publish("stop.placed", trade_id=tid, symbol=symbol, qty=qty, stop_price=price, order_id=res.order_id)
+        if tid in self._cut:
+            self._say_cut(t, qty)
         if plan:
             self._place_target(tid, symbol, exit_side, min(plan[0], qty), plan[1], group)
 
+    def _covered_for_others(self, trade_id: str, symbol: str, side: str, exit_side: Side,
+                            working: Optional[List[OrderResult]] = None, unfilled: bool = False) -> float:
+        """Shares of ``symbol`` that the orders resting for the stock's *other* open records can still sell (or buy
+        back). A stop is placed, or grown, only for shares these leave: with two records in one stock and an
+        account holding fewer shares than the two add up to (some sold in the broker's own window, say), every
+        stop passed the check against the whole position, and both triggering would have left the account short.
+        An exit leaves them too (Executor._send_exit): ``unfilled`` counts those stops for what the broker holds them
+        for this moment, less what they have filled, as that is out of the account. A stop placed or grown counts them
+        whole: the account may hear of the fill a moment later, and the stop would get shares just being sold.
+
+        Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
+        the target fills, so the stop is what the pair can still close. A target with no stop beside it counts for
+        what it has left to fill. The orders this run follows are counted as it holds them (a size changed earlier in
+        this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders of other records
+        that this run doesn't follow - an earlier run's, not taken over yet. A record on the other side of the stock
+        is no claim on these shares, nor is one opened in another account (the broker's list leaves out that account's
+        orders, but for one that names no account); one that can't be read is counted, the cautious way."""
+        stops: Dict[str, float] = {}
+        targets: Dict[str, float] = {}
+
+        def left(o: _Stop) -> float:
+            """What an order this run follows has still to fill."""
+            try:
+                res = self.broker.get_order(o.order_id)
+            except Exception:  # noqa: BLE001 - the broker can't say: all of it, the cautious way
+                return float(o.qty or 0.0)
+            if res.status in DONE_STATUSES and not _unconfirmed_cancel(res):
+                return 0.0
+            return max(0.0, float(res.submitted_qty or o.qty or 0.0) - float(res.filled_qty or 0.0))
+
+        for other, st in list(self._stops.items()):
+            if other != trade_id and st.symbol == symbol:
+                stops[other] = left(st) if unfilled else float(st.qty or 0.0)
+        for other, tg in list(self._targets.items()):
+            if other != trade_id and tg.symbol == symbol and other not in stops:
+                targets[other] = left(tg)                # a target alone
+        followed = {o.order_id for book in (self._stops, self._targets) for o in list(book.values())}
+        for o in working or []:
+            tag = o.tag or ""
+            is_stop = tag.startswith(TAG)
+            other = tag[len(TAG):] if is_stop else tag[len(TARGET_TAG):] if tag.startswith(TARGET_TAG) else ""
+            if (not other or other == trade_id or o.symbol != symbol or o.status in DONE_STATUSES
+                    or o.order_id in followed or other in self._stops
+                    or (o.side is not None and o.side is not exit_side)):
+                continue
+            book = stops if is_stop else targets
+            book[other] = max(book.get(other, 0.0), float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
+        total = 0.0
+        for other in {*stops, *targets}:
+            shares = stops[other] if other in stops else targets[other]
+            if shares <= 0:
+                continue
+            try:
+                record = self.repo.get_trade(other)
+            except Exception:  # noqa: BLE001
+                record = None
+            if record and record.get("side") and record["side"] != side:
+                continue                                 # a record the other way: its orders close other shares
+            if record and record.get("other_account"):
+                continue                                 # opened in another account: they sell the shares held there
+            total += shares
+        return total
+
     def _follow_left(self, t: Dict[str, Any], working: List[OrderResult], qty: float, price: float,
-                     target_alone: bool = False) -> str:
+                     target_alone: bool = False, executions: Any = UNREAD) -> str:
         """Take over the stop - and the target - an earlier run left resting at the broker for a trade. Returns
         "followed" (they are this run's now), "booked" (one had filled while the app was off: what it filled is
         booked, and the pair is cancelled, to be placed afresh once the cancels have landed) or "" (nothing was
         left). With ``target_alone`` a target left without its stop is taken over too - for an exit about to go
-        out, which must stand it down; a pass that places stops leaves it to the sweep once the fresh pair rests."""
+        out, which must stand it down; a pass that places stops leaves it to the sweep once the fresh pair rests.
+        ``executions``: the broker's, when the caller has read them (None: they couldn't be)."""
         tid, symbol = t["id"], t["symbol"]
         left = [o for o in working if o.tag == stop_tag(tid)]
         targets = [o for o in working if o.tag == target_tag(tid)]
@@ -618,7 +1284,7 @@ class ProtectiveStops:
                 self._looked_for_left(tid)               # nothing an earlier run left rests for it
             return ""
         keep = left[0] if left else None
-        if self._book_filled_while_off(t, keep, targets[0] if targets else None):
+        if self._book_filled_while_off(t, keep, targets[0] if targets else None, executions):
             # one that has filled isn't followed - finishing, it would report the shares just booked again: the
             # pair is cancelled and, once the cancels have landed, placed afresh for what the record now holds
             self._left_looked.discard(tid)               # until the cancels show in a full list (see _drop_resting)
@@ -635,6 +1301,7 @@ class ProtectiveStops:
             first = targets[0]
             self._targets[tid] = _Stop(first.order_id, tid, symbol, float(first.submitted_qty or 0.0),
                                        float(first.limit_price or 0.0), group="adopted")
+            self._targets_unknown.pop(tid, None)
         kept = ({keep.order_id} if keep is not None else set()) | ({targets[0].order_id} if targets else set())
         extras = [o for o in left[1:] + targets[1:] if o.order_id not in kept]   # one listed twice is no second one
         for extra in extras:
@@ -652,7 +1319,8 @@ class ProtectiveStops:
         if not self._broker_resyncing():
             self._left_looked.add(trade_id)
 
-    def _take_over_for_exit(self, t: Dict[str, Any], working: Optional[List[OrderResult]]) -> str:
+    def _take_over_for_exit(self, t: Dict[str, Any], working: Optional[List[OrderResult]],
+                            executions: Any = UNREAD, reason: str = "") -> str:
         """Before the app's own exit for a trade this run follows no resting order for - the minute after a start,
         before the first pass has taken over what an earlier run left: a ``stop:``/``tgt:`` order for it in the
         broker's ``working`` orders is taken over, so the stand-down cancels it (and books any fill) like one of
@@ -662,13 +1330,25 @@ class ProtectiveStops:
         broker is still reloading it after a connect: never a market exit blind beside a stop that may rest. A list
         that can't be read no longer holds back the exit of a trade this run has looked for an earlier run's orders
         for already, or opened itself: whatever rests for it is this run's own (it goes out capped by the shares
-        held, as before there were resting orders)."""
+        held, as before there were resting orders). ``executions``: the broker's, as the exit has just read them.
+
+        A target of this run's own that got no answer as it was placed may rest there too (``_targets_unknown``), and
+        is taken over from the list the same way. While the list can't be read, or doesn't show it yet, the exit
+        waits, or both could sell the shares - unless its ``reason`` is the stop: a missed stop is worse, and the
+        target, on the other side of the price, is cancelled when it shows (_look_for_unknown_targets)."""
         tid = t["id"]
+        if tid in self._targets_unknown:
+            found = self._unknown_target_in(tid, working) if working is not None else None
+            if found is not None and tid in self._stops:
+                self._follow_unknown_target(tid, found)
+            elif tid in self._targets_unknown and reason not in PROTECTIVE:
+                return ("The target sent for this position got no answer from the broker in time - it is looked for "
+                        "there before the exit goes out.")
         if tid in self._stops or tid in self._targets:
             return ""                                    # this run's own: the stand-down sees to them
         if working is not None:
             qty, price = abs(float(t.get("quantity") or 0.0)), self._record_stop(t)
-            taken = self._follow_left(t, working, qty, price, target_alone=True)
+            taken = self._follow_left(t, working, qty, price, target_alone=True, executions=executions)
             if taken == "booked":
                 return ("An order resting at the broker for this position filled while the app was off - booked; "
                         "waiting for the broker to cancel the rest before sending the exit.")
@@ -693,13 +1373,14 @@ class ProtectiveStops:
         try:
             res = self.broker.place_order(req)
         except (OrderNotSent,) + OUTCOME_UNKNOWN as e:
-            # no refusal: it never went out, or may rest at the broker in the stop's group - the next pass looks for it
-            # there by its tag before the pair is placed afresh (_adopt_unknown_target)
+            # no refusal: it never went out, or may rest at the broker in the stop's group - the next passes look for it
+            # there by its tag before the pair is placed afresh (_look_for_unknown_targets)
             unknown = not isinstance(e, OrderNotSent)
             self._audit("PLACE", req, {"error": str(e), "outcome": "unknown" if unknown else "not sent"}, ok=False,
                         trade_id=tid, msg=str(e), ts=sent_at)
             if unknown:
-                self._targets_unknown[tid] = group
+                self._targets_unknown[tid] = _Stop("", tid, symbol, qty, price, moved_at=time.monotonic(), group=group)
+                self._look_again(tid)
             self._target_retry[tid] = time.monotonic() + self.SHARES_RETRY_S
             log.warning("TARGET AT BROKER  %s: the target got no answer from the broker in time (%s) - looked for "
                         "there before another is placed", symbol, e)
@@ -715,23 +1396,50 @@ class ProtectiveStops:
                  "sell" if exit_side is Side.SHORT else "buy", qty, price, res.order_id)
         self.bus.publish("target.placed", trade_id=tid, symbol=symbol, qty=qty, limit_price=price, order_id=res.order_id)
 
-    def _adopt_unknown_target(self, t: Dict[str, Any], working: List[OrderResult]) -> bool:
-        """A target whose placing got no answer in time (OrderOutcomeUnknown), found resting at the broker after all -
-        in the group of the stop it went out with, which still rests: followed from here, never doubled by a fresh
-        pair. Looked for once; not found, the pair is placed afresh as for any missing target."""
-        tid = t["id"]
-        group = self._targets_unknown.pop(tid, None)
-        st = self._stops.get(tid)
-        if group is None or st is None or not group or st.group != group or tid in self._targets:
-            return False
-        found = next((o for o in working if o.tag == target_tag(tid) and o.status not in DONE_STATUSES), None)
-        if found is None:
-            return False
-        self._targets[tid] = _Stop(found.order_id, tid, t["symbol"], float(found.submitted_qty or 0.0),
-                                   float(found.limit_price or 0.0), moved_at=time.monotonic(), group=group)
+    def _look_for_unknown_targets(self, free: set) -> None:
+        """Look for the targets whose placing got no answer in time (OrderOutcomeUnknown) among the broker's working
+        orders. One found in the group of the stop it went out with, which still rests, is followed from here, never
+        doubled by a fresh pair. One found with that stop gone, or for a trade not in ``free`` - closed since, or with
+        an exit out for it, as one at the stop doesn't wait for this look (_take_over_for_exit) - is cancelled, pass
+        after pass until the broker no longer lists it: nothing of its trade's is left for it to sell. Nothing is
+        decided while the orders can't be read, or are reloading after a connect."""
+        if not self._targets_unknown or self._broker_resyncing():
+            return
+        working = self._orders_for_certain()
+        if working is None:
+            return
+        for tid, sent in list(self._targets_unknown.items()):
+            found, st = self._unknown_target_in(tid, working), self._stops.get(tid)
+            if found is None:
+                continue
+            if tid in free and st is not None and st.group == sent.group:
+                self._follow_unknown_target(tid, found)
+            else:
+                sent.order_id = found.order_id           # (seen: it is gone once the list no longer shows it)
+                self._targets_unknown[tid] = sent
+                self._look_again(tid)                    # what it filled before the cancel lands is booked
+                self._cancel_quietly(found.order_id, "a target that got no answer as it was placed, no longer wanted",
+                                     found)
+
+    def _unknown_target_in(self, trade_id: str, working: List[OrderResult]) -> Optional[OrderResult]:
+        """The trade's target that got no answer as it was placed, when the broker's ``working`` orders show it: it is
+        looked for no longer, and the caller sees to it. None while they don't. One not among them UNKNOWN_GIVE_UP_S
+        after the call is taken as never sent, and the pair is placed afresh as for any missing target - or it is done,
+        and its executions tell what it filled (_book_unseen_fills). One seen there before is done at once."""
+        found = next((o for o in working if o.tag == target_tag(trade_id) and o.status not in DONE_STATUSES), None)
+        sent = self._targets_unknown[trade_id]
+        over = bool(sent.order_id) or time.monotonic() - sent.moved_at >= self.UNKNOWN_GIVE_UP_S
+        if found is not None or (over and not self._broker_resyncing()):
+            del self._targets_unknown[trade_id]
+        return found
+
+    def _follow_unknown_target(self, trade_id: str, found: OrderResult) -> None:
+        """Follow a target that got no answer as it was placed, now that the broker shows it resting."""
+        self._targets[trade_id] = _Stop(found.order_id, trade_id, found.symbol, float(found.submitted_qty or 0.0),
+                                        float(found.limit_price or 0.0), moved_at=time.monotonic(),
+                                        group=self._stops[trade_id].group)
         log.info("the target for %s that got no answer in time rests at the broker after all (order %s) - followed",
-                 tid, found.order_id)
-        return True
+                 trade_id, found.order_id)
 
     def _rebuild(self, t: Dict[str, Any], working: List[OrderResult]) -> bool:
         """Stand down what rests for a trade and place the pair afresh, in a new group - an order
@@ -806,9 +1514,11 @@ class ProtectiveStops:
         the stop brings ``st.qty`` in step with the broker. None when the broker can't say, or nothing would be
         left for the stop.
 
-        A stop is grown back past what the broker holds - one shrunk for a part exit that never went - only given
-        the trade's ``side``, with no target resting (its group may have cut the stop further than the target's
-        fill read here shows) and while the account shows the shares: never an order the account can't cover."""
+        A stop is grown back past what the broker holds - one shrunk for a part exit that never went, or cut to the
+        shares held (_fit_to_shares) - only given the trade's ``side``, with no target resting (its group may have cut
+        the stop further than the target's fill read here shows) and only as far as the account shows the shares, less
+        those the stock's other records' resting orders already cover (_covered_for_others) and those an exit of
+        another record is selling: never an order the account can't cover."""
         try:
             held = float(self.broker.get_order(st.order_id).submitted_qty or 0.0)
             tg = self._targets.get(st.trade_id)
@@ -819,15 +1529,22 @@ class ProtectiveStops:
         if held > 0:
             st.qty = held
             if size > held + 1e-9:
-                account = self._held_quantity(st.symbol) if side and tg is None else None
-                if account is None or (account > 0) != (side == "LONG") or abs(account) < size - 1e-9:
+                resting = tg is not None or st.trade_id in self._targets_unknown      # (one that may rest counts too)
+                account = self._held_quantity(st.symbol) if side and not resting else None
+                if account is None or (account > 0) != (side == "LONG"):
                     size = held
+                else:
+                    exit_side = Side.SHORT if side == "LONG" else Side.LONG
+                    room = (abs(account) - self._exits_left(st.symbol)
+                            - self._covered_for_others(st.trade_id, st.symbol, side, exit_side))
+                    size = max(held, min(size, float(int(max(0.0, room) + 1e-9))))
         return size if size > 1e-9 else None
 
     def _drop_resting(self, trade_id: str, why: str = "its position closed") -> None:
         """Cancel and forget whatever rests for a trade - until a full order list shows it gone, an exit that finds the
         list unreadable waits for it (_take_over_for_exit): the cancel may not land."""
         self._left_looked.discard(trade_id)
+        self._look_again(trade_id)
         for book in (self._targets, self._stops):
             o = book.pop(trade_id, None)
             if o is not None:
@@ -856,6 +1573,7 @@ class ProtectiveStops:
         target = self._targets.pop(tid, None)
         if target is not None:
             self._left_looked.discard(tid)               # its cancel may not land: see _drop_resting
+            self._look_again(tid)
             self._cancel_quietly(target.order_id, "the broker refused the stop-and-target pair", target)
         self._note_once(tid, f"{symbol}: the broker refused the stop-and-target pair ({why}) - resting a stop alone")
 
@@ -1068,10 +1786,10 @@ class ProtectiveStops:
     #  Booking what the broker filled                                    #
     # ------------------------------------------------------------------ #
     def _book_resting(self, book: Dict[str, _Stop], o: _Stop, *booking: Any, **paid: Any) -> None:
-        """Book what a resting order that is done filled (_book_exit with ``booking``, and ``paid``: its fees and order
-        id). A booking the database refuses puts the order back in its book, marked ``unbooked``, before BookingFailed
-        goes on: the next pass reads it again and books its fill then, and until it has, the trade is left as it is
-        (fill_unbooked)."""
+        """Book what a resting order that is done filled (_book_exit with ``booking``, and ``paid``: its fees, its order
+        id and when it filled). A booking the database refuses puts the order back in its book, marked ``unbooked``,
+        before BookingFailed goes on: the next pass reads it again and books its fill then, and until it has, the trade
+        is left as it is (fill_unbooked)."""
         try:
             self._book_exit(*booking, **paid)
         except BookingFailed:
@@ -1102,7 +1820,7 @@ class ProtectiveStops:
         log.warning("STOP AT BROKER FILLED  %s x%s @ %.4f (%s)", st.symbol, filled, price, reason)
         self._book_resting(self._stops, st, st.symbol, st.trade_id, price, filled, reason, partial,
                            {} if partial else None, st.price, commission=order_fees(res),
-                           order_id=res.order_id or st.order_id)
+                           order_id=res.order_id or st.order_id, exit_time=filled_at(res.fills, filled))
         if not partial:
             target = self._targets.pop(st.trade_id, None)       # the broker cancels it with the stop; make sure
             if target is not None:
@@ -1121,7 +1839,8 @@ class ProtectiveStops:
         partial = filled < abs(float(t["quantity"])) - 1e-9
         log.warning("TARGET AT BROKER FILLED  %s x%s @ %.4f (%s)", tg.symbol, filled, price,
                     "part of the position" if partial else "the whole position")
-        paid = {"commission": order_fees(res), "order_id": res.order_id or tg.order_id}
+        paid = {"commission": order_fees(res), "order_id": res.order_id or tg.order_id,
+                "exit_time": filled_at(res.fills, filled)}
         if partial:
             plan = scale_out_plan(t, getattr(self, "exit_cfg", None))
             self._book_resting(self._targets, tg, tg.symbol, tg.trade_id, price, filled, "target-1", True,
@@ -1140,20 +1859,23 @@ class ProtectiveStops:
             self._cancel_quietly(st.order_id, "the target filled", st)
 
     def _book_filled_while_off(self, t: Dict[str, Any], stop: Optional[OrderResult],
-                               target: Optional[OrderResult]) -> bool:
-        """Whether the stop or target an earlier run left at the broker has filled any shares. A resting order's
+                               target: Optional[OrderResult], executions: Any = UNREAD) -> bool:
+        """Whether the stop or target an earlier run left working at the broker has filled any shares (one that is
+        done is no longer working: _book_unseen_fills). A resting order's
         fills are booked once it is done, so what one still working has filled came while the app was off: it is
         booked here, before the orders are judged against the record - the target first, from IBKR's executions
         of each order (or the order's own count, where the executions don't reach back that far), and never more
         than the records hold beyond what the account shows, so nothing is booked twice. The record then matches
         the account. When the executions or the account can't be read nothing is booked and False is returned:
-        the orders are followed as before, and the share-count warning says what disagrees."""
+        the orders are followed as before, and the share-count warning says what disagrees.
+
+        One that has shares on the record already - booked on an earlier look, its cancel still to land, or
+        while the broker's list of orders didn't show it yet - is never followed either (True): done, it would report
+        those shares again. Only the rest of them is booked here."""
         tid, symbol = t["id"], t["symbol"]
-        get = getattr(self.broker, "get_fills", None)
-        try:
-            executions = list(get(symbol) or []) if callable(get) else []
-        except Exception:  # noqa: BLE001
-            log.debug("executions for %s unavailable", symbol, exc_info=True)
+        if executions is UNREAD:
+            executions = self._executions(symbol)
+        if executions is None:
             return False
         long = t["side"] == "LONG"
         exit_side = Side.SHORT if long else Side.LONG
@@ -1172,22 +1894,27 @@ class ProtectiveStops:
             else:
                 price = float(o.avg_fill_price or 0.0) or float(o.stop_price or o.limit_price or 0.0)
                 fee = order_fees(o)
-            found.append((o, tag, qty, price, fee))
+            found.append((o, tag, qty, price, fee, filled_at(mine, qty)))
         if not found:
             return False
+        booked: Dict[str, float] = {}                    # order id -> its shares on the record already
+        for b in self._record_of(t).get("fills") or []:
+            if b.get("leg") == "EXIT":
+                oid = str(b.get("broker_order_id") or "")
+                booked[oid] = booked.get(oid, 0.0) + float(b.get("quantity") or 0.0)
         held = self._held_quantity(symbol)
         if held is None or self._broker_resyncing():
-            return False                                 # nothing to check a booking against: change nothing
-        recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self.repo.open_trades()
-                       if x["symbol"] == symbol and x["side"] == t["side"]
-                       and (x.get("broker") or "paper") == self.venue)
+            # nothing to check a booking against: change nothing
+            return any(booked.get(str(o.order_id), 0.0) > 1e-9 for o, *_ in found)
+        recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self._open_here()
+                       if x["symbol"] == symbol and x["side"] == t["side"])
         over = recorded - max(0.0, held if long else -held)       # shares on record that the account no longer holds
-        for o, tag, qty, price, fee in found:
+        for o, tag, qty, price, fee, when in found:
             fresh = self.repo.get_trade(tid)
             if not fresh or fresh.get("status") == "CLOSED":
                 break
             on_record = abs(float(fresh.get("quantity") or 0.0))
-            take = min(qty, over, on_record)
+            take = min(qty - booked.get(str(o.order_id), 0.0), over, on_record)
             if take <= 1e-9:
                 continue
             partial = take < on_record - 1e-9
@@ -1201,6 +1928,6 @@ class ProtectiveStops:
                         "STOP" if tag == stop_tag(tid) else "TARGET", symbol, take, price, reason)
             # the order's fees on the shares booked from it
             self._book_exit(symbol, tid, price, take, reason, partial, after if partial else None, decision,
-                            commission=fee * take / qty, order_id=o.order_id)
+                            commission=fee * take / qty, order_id=o.order_id, exit_time=when)
             over -= take
         return True

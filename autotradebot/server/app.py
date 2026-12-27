@@ -19,7 +19,7 @@ import hashlib
 import logging
 import mimetypes
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
@@ -79,6 +79,30 @@ class _FreshStaticFiles(StaticFiles):
 
 def _result(res: Dict[str, Any]) -> JSONResponse:
     return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+def _read(body: Optional[dict], key: str, kind: Callable[[Any], Any], what: str) -> Any:
+    """One value of a request's body as ``kind`` reads it, None when it isn't there. A value of another kind - only a
+    script can send one, the page's forms can't - is refused before the engine is asked, saying ``what`` it must be."""
+    value = (body or {}).get(key)
+    if value is None:
+        return None
+    try:
+        return kind(value)
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(400, f"{key} must be {what}")
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError("not text")
+    return value
+
+
+def _words(value: Any) -> List[str]:
+    if not isinstance(value, list):
+        raise TypeError("not a list")
+    return [_text(v) for v in value]
 
 
 def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngine) -> FastAPI:
@@ -164,8 +188,10 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
         return eng().assess_play(play_id)
 
     @app.post("/api/plays/{play_id}/approve")
-    def approve(play_id: str):
-        return _result(eng().approve_play(play_id))
+    def approve(play_id: str, body: Optional[dict] = None):
+        # the order as the panel drew it: the engine refuses when it has changed since. A script may send none
+        shown = {k: _read(body, k, float, "a number") for k in ("entry", "stop", "target", "qty") if k in (body or {})}
+        return _result(eng().approve_play(play_id, shown=shown or None))
 
     @app.get("/api/plays/{play_id}/chart")
     def play_chart(play_id: str):
@@ -179,7 +205,7 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     @app.get("/api/trades")
     def trades(status: Optional[str] = None, limit: int = 100):
         e = eng()
-        return {"trades": e.open_positions() if status == "OPEN" else e.repo.recent_trades(limit)}
+        return {"trades": e.open_positions() if status == "OPEN" else e.repo.recent_trades(max(1, min(5000, limit)))}
 
     @app.get("/api/orders")
     def orders(fresh: bool = False):
@@ -224,9 +250,20 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     def set_managed(trade_id: str, body: dict):
         return _result(eng().set_trade_managed(trade_id, bool((body or {}).get("on", True))))
 
+    # the record's "left out of statistics" switch: the record stays, and counts toward no record or average
+    @app.post("/api/trades/{trade_id}/statistics")
+    def set_trade_statistics(trade_id: str, body: dict):
+        b = body or {}
+        return _result(eng().set_trade_excluded(trade_id, bool(b.get("left_out")), str(b.get("note") or "")))
+
     @app.get("/api/pnl")
     def pnl():
         return eng().pnl_summary()
+
+    # ---- results: each account's sessions, after commissions ------------------ #
+    @app.get("/api/results")
+    def results(left_out: bool = False):
+        return eng().results(include_left_out=left_out)
 
     # ---- account and routing -------------------------------------------- #
     @app.post("/api/account/refresh")
@@ -235,12 +272,11 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
 
     @app.post("/api/mode")
     def set_mode(body: dict):
-        return _result(eng().set_mode((body or {}).get("mode", "")))
+        return _result(eng().set_mode(_read(body, "mode", _text, "paper or live") or ""))
 
     @app.post("/api/paper/reset")
     def paper_reset(body: dict):
-        cash = (body or {}).get("cash")
-        return _result(eng().reset_paper(float(cash) if cash is not None else None))
+        return _result(eng().reset_paper((body or {}).get("cash")))
 
     @app.get("/api/capital")
     def capital():
@@ -287,11 +323,11 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
 
     @app.post("/api/setup/paper-platform", dependencies=LOCAL_ONLY)
     def setup_paper_platform(body: dict):
-        return _result(eng().set_paper_platform((body or {}).get("paper_platform")))
+        return _result(eng().set_paper_platform(_read(body, "paper_platform", _text, "a platform's name")))
 
     @app.post("/api/setup/secrets", dependencies=LOCAL_ONLY)
     def setup_secrets(body: dict):
-        return _result(eng().save_secrets((body or {}).get("values") or {}))
+        return _result(eng().save_secrets(_read(body, "values", dict, "the settings and their new values") or {}))
 
     # a probe that finds nothing listening is an answer, not a bad request - 200 + ok flag
     @app.post("/api/setup/reconnect", dependencies=LOCAL_ONLY)
@@ -310,9 +346,8 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
 
     @app.post("/api/filters")
     def set_filters(body: dict):
-        b = body or {}
-        return _result(eng().set_filters(sides=b.get("sides"), timeframes=b.get("timeframes"),
-                                         sectors=b.get("sectors")))
+        return _result(eng().set_filters(**{k: _read(body, k, _words, "a list of names")
+                                            for k in ("sides", "timeframes", "sectors")}))
 
     @app.get("/api/strategies")
     def strategies():
@@ -330,6 +365,10 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
     @app.post("/api/autopilot")
     def set_autopilot(body: dict):
         return _result(eng().set_autopilot(**(body or {})))
+
+    @app.post("/api/autopilot/rearm")
+    def rearm_autopilot():
+        return _result(eng().rearm_autopilot())
 
     @app.get("/api/signals")
     def signals_state():
@@ -385,7 +424,7 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
         session = (body or {}).get("session")
         try:
             day = dt.date.fromisoformat(session) if session else None
-        except ValueError:
+        except (TypeError, ValueError):                       # a number, say, is no date either
             return _result({"ok": False, "reason": "the session must be a date like 2026-09-15"})
         return _result(eng().review_session(day))
 

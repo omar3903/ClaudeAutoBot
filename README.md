@@ -74,7 +74,8 @@ more books of setups, **Grimes, *The Art and Science of Technical Analysis*** an
   stands, kept live while it's open; a crosshair reads the price under the
   mouse, and a drag across candles measures the move as this position's gain or
   loss. An open-trade record whose position no longer exists at the broker is
-  deleted automatically.
+  closed automatically at what its shares went for (or an estimate, which it says),
+  and deleted only when nothing shows it was ever a position there.
 - **Trading capital** — tell the bot to use only part of the account.
 - **A report on every session** — after the close: the market's biggest movers,
   why each one moved (earnings, filings, analyst actions, news, its sector) and
@@ -290,7 +291,37 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   exit manager only manages trades on the active venue, a manual **Exit** is
   refused for a position held elsewhere, and a platform or Paper/Live switch is
   refused while positions are open on the current venue — so an exit can never
-  be sent to an account that doesn't hold the shares.
+  be sent to an account that doesn't hold the shares — or while an entry order
+  still works there, which nothing would follow any more (wait for it, or cancel it).
+  The first minute after a connect counts too, while an entry sent before it is looked for.
+  Saving another `IBKR_ACCOUNT_ID`, host or port for the IBKR account orders go to
+  is refused the same way.
+- An IBKR trade also keeps **which account it was opened in** (the whole id stays
+  in the database on this computer; everywhere else only its last four characters
+  show). When another account turns out to be connected all the same - the Gateway
+  logged in to another paper user, then **Reconnect** or a restart - that says
+  nothing about the first one's positions, so nothing is booked, sold or deleted
+  for them and a quit doesn't wait for them: a banner names them and both accounts
+  until the first is connected again. Their shares and their orders aren't counted
+  as the connected account's either: a position it holds in the same stock keeps
+  its own record, stop and exit, and Autopilot's limits count only the positions
+  in the connected account. IBKR lists the working orders of every account of the
+  login, each with its account, and the app looks only at the connected one's: an
+  order of another account, one you placed there by hand included, isn't in Active
+  orders, isn't cancelled, and is never taken for an exit or an entry of this one.
+  An entry still working there is followed again once that account is connected;
+  one that filled meanwhile gets its record and its stop then, if it filled that
+  day (IBKR lists only the current day's executions) - later, its shares show as
+  held without a record. A **Reconnect** that leaves one behind that way says so.
+  A record from before the account was kept gets it as soon as the connected
+  account is seen to hold its shares, or one of its own orders is seen working in
+  another account of the login; until then it is taken for the connected one's,
+  unless other open records are another account's: then it waits with those, and
+  once the connected account is seen not to hold its shares a quit doesn't wait
+  for it either (its dialog lists it as not touched).
+- From a switch, or a **Reconnect**, until the new account has answered, no play
+  and no pair can be entered: its equity isn't known yet, and the one shown is
+  the account's before. The reason says so, and it clears by itself.
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the
@@ -620,8 +651,9 @@ The app is built to be left running:
   reconnect, positions aren't compared with the trade records and working orders aren't given up on,
   so nothing is deleted because an answer came back half-loaded. An order that finished while the
   connection was down comes back from IBKR without its order id; the app finds it by IBKR's permId or
-  its executions and books it as if it had heard it live. An entry, stop or target IBKR no longer knows
-  at all is looked for in IBKR's executions before it is given up, so what it filled is booked.
+  its executions and books it as if it had heard it live. An order IBKR no longer knows at all - an
+  entry, a stop, a target or an exit - is looked for in IBKR's executions before anything more is sold
+  for its position, so what it filled is booked.
 * **IBKR's nightly maintenance** (about 11:45 PM-12:45 AM ET). When the Gateway stays up but loses
   IBKR's servers, the app waits on the same connection for IBKR's all-clear; if that hasn't come after
   10 minutes it starts the connection afresh.
@@ -649,9 +681,14 @@ The app is built to be left running:
   executions show it filled, and taken as never sent only once IBKR shows it neither, half a minute on.
   Nothing goes out in its place meanwhile: an entry's play stays sent and Autopilot keeps its slot
   (handed back if the order never went out), a position's exit waits, and a stop or target found resting
-  is taken over rather than placed twice. The dashboard hears of an unanswered exit at once - its stop at
-  the broker may already be cancelled for it - and of any order still not found a minute and a half on,
-  again every five minutes, even while IBKR's orders can't be read or the Gateway is down.
+  is taken over rather than placed twice. An unanswered *target* holds the position's own exit back as well,
+  since both could sell the shares: found resting, it is cancelled along with the stop before the exit goes,
+  and the exit waits while IBKR's orders can't be read or don't show it yet (half a minute at most once they
+  can be). Only an exit at the stop never waits for it: the target is cancelled as soon as it shows. The
+  dashboard hears of an unanswered exit at once - its stop at the broker may already be cancelled for it -
+  and of any order still not found a minute and a half on (but for such a target: the stop protects the
+  position meanwhile), again every five minutes, even while IBKR's orders can't be read or the Gateway is
+  down. An unanswered *stop* holds every exit back until IBKR's orders can be read: it is most likely resting there.
 * **A fill the trade log can't save is saved on the next pass, never lost.** A busy database is waited
   on first: SQLite waits up to 30 s for another writer to finish (sqlite3 alone waits 5), and a trade's
   opening, close, part taken off or stop move it still turns away as locked is tried twice more, a moment
@@ -684,8 +721,18 @@ The app is built to be left running:
   positions and their resting stop and target orders are found again from the trade records and the
   order tags. An entry sent before the restart that filled while the app was off (its play still
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
-  read of them that fails is tried again), and gets its stop. A replay the restart cut short resumes
-  from its last finished job (see *The replay*).
+  read of them that fails is tried again), and gets its stop - a pair's leg goes back to its pair instead
+  (see [Pairs trading](#pairs-trading)). It is given only shares the account holds beyond the stock's
+  other records. A record whose own stop, target or exit has sold shares by then, as the executions
+  show, counts without them, though that sale may not be booked yet; and while an exit of such a record
+  got no answer from IBKR, an entry short of shares waits until the exit is found, or is taken as never
+  sent half a minute later. Its record, like that of an entry still
+  working that the app takes over, says what it was taken on and who took it, from the play log: one
+  Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. An entry, and
+  what a resting stop or target filled meanwhile, are booked at the time they filled at IBKR, however
+  late the app hears of it: an entry that filled hours before the start has its time stop counted from
+  then - it may be due at once - and counts as that session's trade. A replay the restart cut short
+  resumes from its last finished job (see *The replay*).
 * **An open dashboard tab updates itself.** After the app is updated and restarted, a tab that was already
   open reconnects - and would go on running the scripts it loaded before. The server stamps the dashboard's
   files in its first message; a tab that started on another stamp reloads (or, with a dialog open, asks you to).
@@ -709,7 +756,7 @@ positions:
 |---|---|
 | **Paper** | working entry orders are cancelled, every open paper position is closed at the market, the simulator is reset to `account.paper_start_cash` (when trading on it), and the app shuts down |
 | **Live, positions open** | a dialog lists them: **Exit all & quit** closes every one and shuts down once they're out; **Cancel** keeps them open and the app running, so their exits stay managed |
-| **Live, nothing open** | the app shuts down |
+| **Live, nothing open** | the app shuts down - but asks first while an entry order is still working, or one sent before the app last connected is still being looked for |
 | **IBKR (paper or live), swing positions with a stop at the broker** | the dialog also offers **Keep them open & quit**: those positions stay open, protected by their stop orders resting at IBKR, and the app picks them up again when it starts; day trades, pair legs and any position without a resting stop are closed first. Targets and trailing are not worked while the app is off |
 
 **After hours** an exit can't fill, so the app never sends one into a closed exchange - and never takes a
@@ -717,22 +764,40 @@ position's stop off the broker for an exit that can't go out. An automatic exit 
 the open (the dashboard says so once) without counting as a failed try, and the first pass of the regular session
 starts every exit's retries afresh, so each goes at the open rather than minutes into it. **Close all & quit**
 is refused while the market is closed; **Keep them open & quit** then keeps every position. A quit that can't
-finish can be stopped from the banner (**Stop quitting**): the positions still open stay open and managed, and
+finish can be stopped from the banner (**Stop quitting**; quitting again with positions kept waits until a stop it
+had begun to cancel is placed again): the positions still open stay open and managed, and
 the app unlocks.
 
-The Active orders tab has **Cancel working orders**: every working entry, exit and stray order is cancelled;
+**On IBKR a quit also waits for the entry orders it cancels.** An entry may have filled in part, or fill before
+the cancel arrives, so the app follows each one until IBKR says how it ended: shares it bought get their record and
+are closed like any other position. Right after a start or a **Reconnect** it waits for the entries sent before that
+as well: one may have filled while nothing followed it, and IBKR's lists take a minute to reload, so its shares have no
+record yet. The quit dialog says the app is still looking for it, and the quit goes on once it has looked: one still
+working is cancelled, and what one bought is booked and closed. With no such entry in the play log it waits for nothing,
+nor does a quit on the simulator. The banner names the stocks it waits for. When IBKR hasn't answered 90 seconds
+after the last position is out (IB Gateway is down, say), the app shuts down with a warning that names the order: it
+may still be live at the broker, or have bought shares with no record and no stop, so check it in TWS or IBKR Mobile
+and cancel it there.
+
+The Active orders tab has **Cancel working orders**: every working entry, exit and stray order in the account
+orders go to is cancelled;
 the stops protecting open positions stay (close the position and its stop goes with it).
 
 While it closes out, a red banner shows what's left and the app is **locked**:
 routing, filters, strategies, scan settings, Autopilot, scanning and new entries
 are refused (the API says why) — only exits go through. Closes that haven't
-filled are re-sent every 30 s. If the app is stopped mid-quit, the quit resumes
-on the next start. Ctrl+C in live mode asks in the dashboard; press it again
-within 10 s to force-quit (positions then stay open and **unmanaged**).
+filled are re-sent every 30 s. Open positions, or entries sent before, that can't be
+read (the database is busy, say) are never taken for none: a quit is refused, or looks
+again a few seconds later. If the app is stopped mid-quit, the quit resumes
+on the next start - the entries it had cancelled are looked up at IBKR first, too.
+Ctrl+C in live mode asks in the dashboard; press it again within 10 s to
+force-quit (positions, and entry orders still working, are then left **unmanaged**).
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
-the market at any time, including while quitting.
+the market at any time, including while quitting. When Exit all can't send every
+exit, the message says how many it sent and why each of the others didn't go;
+**Exit pair** says which leg didn't, and why.
 
 ## Trade records
 
@@ -783,14 +848,41 @@ filled as the app stopped is `quit`, not a close outside the app). Fills the
 record has booked already — a part taken off earlier, known by its order id —
 are skipped, and only those
 fills' fees come off. Shares no fill accounts for are priced as the fills found
-were, and the record's notes say they are an estimate. When the broker reports no
-such fill (IBKR keeps only the current session's) the record is **deleted**
-instead, as after **Reset paper** — but only once the broker has answered: when
-its fills can't be read (the connection dropped, no answer in time) the record is
-kept and looked at again on a later check, never deleted for a fill the app
-couldn't see. A record with a part already booked off (an exit capped at the
-shares held, a target's part) is never deleted: it keeps that part, and the rest
-is closed at the price of its last exit booked, noted as an estimate. The check
+were - or at the target, when they went at it on an earlier day (below) - and the
+record's notes say they are an estimate.
+
+IBKR lists only the current day's fills, so a stop that filled on a day the app
+was off shows none. Such a record — entered on an earlier day, with an order the
+broker is known to have taken — is **closed on an estimate**, which its notes say,
+and counts in the results like any other trade: at the price its stop rested at
+once that order is no longer working at IBKR, or its target's when the candles
+since show the target was reached first; the exit time is the candle's that
+reached it. A target that rested for only a part of the shares (the half taken
+off at the first of two) sold only that part: the rest is priced at the stop, and
+the record's exit price is the average of the two by their shares, its reason the
+stop's; once that half is booked, what is left is the stop's. The same goes for a
+half the target sold on an earlier day when the stop sold the rest today, a fill
+IBKR still lists: with a target on the audit for the missing shares that no longer
+rests, and candles that show it was reached, those shares alone are priced at it.
+
+When the candles decide between the two prices and IBKR can't give them just then
+(no answer in time, the login is in use elsewhere, or any error but its word that
+it has none for the stock), the record is kept and they are asked for again on the
+next checks; after ten minutes without them it is closed without the target - at
+its stop, or as today's fills were - and the notes say the candles couldn't be
+read. A check asks for the candles of all such records in one request, so while
+IBKR doesn't answer, the account figures wait for it once a check (half a minute),
+however many positions went. When neither order can have closed it (sold by hand in
+TWS, say), it is closed at the price of its last exit booked — a part taken off
+earlier — or, with none, of its entry. An estimate leaves out the exit's fee, and
+what a gap through the stop cost.
+
+A record is **deleted** only where that can't have happened: one entered today
+whose fills show no exit, one with no sign that the broker ever had an order of
+it, and the simulator's, as after **Reset paper** — and never with a part already
+booked off. And only once the broker has answered: when its fills or orders can't
+be read (the connection dropped, no answer in time) the record is kept and looked
+at again on a later check, never settled for a fill the app couldn't see. The check
 decides and books under the order sync's lock, and leaves to the sync a trade
 whose exit is still working or whose stop or target fill it is about to book; a
 booking the database refuses is said on the dashboard and tried again on the next
@@ -825,7 +917,84 @@ The header's **P/L today** and the **P/L summary**'s *Realized today* and
 *Realized week* add up the trades closed this session and in the last five, by
 when they closed — a swing trade entered last week and closed today is today's —
 on the account orders go to now (the simulator, the IBKR paper account or the
-live one). The summary's other figures cover every closed trade.
+live one). The summary's other figures — the closed trades by type and the
+records left out of statistics among them — are that account's own trades too,
+with the other accounts listed beside it: the simulator's trades and a broker's
+were never the same money, so they are never added together. Nor are those of two
+IBKR accounts of one kind: the figures are the connected one's (a trade with no
+account on record counts as its own), and the other is listed by its last four
+characters. The day-trade count and Autopilot's loss stops leave its trades out
+the same way.
+
+### Results — what the trading really made
+
+**Results** (top bar) is the honest ledger. For each account by itself it lists
+one row for every session a trade closed in:
+
+| Column | What it is |
+|---|---|
+| Trades | how many closed that session |
+| Gross | what they made before any commission |
+| Commissions | the ones on record, and an estimate for the missing ones (see below) |
+| Net | gross less the commissions |
+| % of account | net against what the account was worth when the session opened |
+| R | the trades' result in R, after the same commissions |
+| Running total | net, added up from the first session to this one |
+
+Two IBKR accounts of one kind — two paper accounts, say — each get their own
+list, named by the account's last four characters. A trade with no account on
+record goes with the connected one.
+
+* **Missing commissions.** Some orders at a broker have no commission on record:
+  those of the trades booked before the app recorded commissions, or the exit of
+  shares found gone on a later session. A broker keeps a fill's commission report
+  for the day only, so one the app didn't record at the time can't be fetched later.
+  For each such order the page shows an **estimate** at IBKR's fixed rate — the
+  rate the replay assumes (`replay.commission_per_share`, `commission_min`,
+  `commission_max_pct`: $0.005 a share, at least $1 an order, at most 1% of its
+  value) — marked **est.**, with a *commission missing* badge on the session
+  and a leading **≈** on every figure the estimate went into. It is an
+  estimate, never what the account paid. The simulator's trades are never
+  estimated: they paid what it charges.
+* **Against the market.** From the session of the first closed trade to the last
+  one's, on the same starting capital, two yardsticks: holding SPY (the S&P 500
+  fund), and SPY bought at each open and sold at each close — the only part of
+  the market's move a bot that is flat by every close could have had. They count
+  every session in between, also those the account closed no trade in; the page
+  says in how many it did. Price only, from the fund's daily candles on disk. The
+  same two lines are on each session's report and on the replay's report in the
+  Strategies panel.
+* **By setup.** Each setup's trades at the account: their average R, and beside
+  it the **R per dollar risked** (the total made over the total put at risk)
+  and the **dollars a session**. An average R counts every trade alike; when
+  the size differs from trade to trade the two can point opposite ways, and the
+  R per dollar risked is the one the account felt. The dollars a session are
+  over the sessions that had one of the setup's trades closing, here, in the
+  session's report and in the replay's line in the Strategies panel alike.
+* The account's value is the app's own reading of it. An account kept in
+  another currency moves with the exchange rate too, so it is the base for the
+  percentage and not a check on the trades' P/L.
+
+### Leaving a record out of statistics
+
+A trade record has a **Statistics** switch (open it from Trade history):
+**Leave out**, with an optional reason, and **Count it again**. It is your call,
+record by record — nothing in the app sets it. Use it for a record that doesn't
+show how a setup trades: one made by a fault in the order handling, say, or a
+test. The record stays as it is, with its fills and orders, and stays in every
+list with a *left out* badge. A pair trade counts as one trade, so the switch on
+either of its legs sets or lifts the mark on both. It stops counting toward:
+
+* the P/L summary's statistics and the Results page (both say how many records
+  they leave out and what those came to; Results can count them again);
+* its setup's real-trade record, and so the evidence weight, the odds the
+  setup's plays state, its half-Kelly size and the "losing in real trades" check;
+* the session's report — a report written before the mark is counted again as it
+  is read, and says so — and the model's training set.
+
+Today's and the week's P/L, the daily loss limit, the cooling off after a loss
+and the day-trade count still count every trade: they are the account's money
+and its rules, not statistics.
 
 The reverse case is shown too: **shares without a record** — held at the broker
 beyond what the open-trade records cover, because they were bought or sold
@@ -921,7 +1090,8 @@ use — click it to choose:
 
 - **Whole account (margin)** - the default. New positions may use the account's
   **buying power**, as IBKR reports it: what's left after the open positions, with
-  the margin the broker allows already in it.
+  the margin the broker allows already in it. At 0 or below nothing new is entered;
+  only when the broker reports none at all is the account's value used instead.
 - **Cash only** - the bot's positions, long and short together, never hold more
   than the account is worth, so nothing is borrowed.
 - **A set amount** - only that much of the account's money, no margin.
@@ -937,12 +1107,14 @@ Either way:
   untracked) use the same money. The day / swing split counts the bot's own trades.
 - The open-risk ceiling (`risk.max_open_risk_pct`, 4%) counts the risk already at
   work on the account: each open trade from its entry to the stop it opened with,
-  times its shares, plus the entries still working (pair legs aside) at the price
+  times its shares, plus the entries still working at the price
   each was sized at when it was sent - one whose fill is being saved counts as
-  working until its record is there. A new position is sized with only what's
-  left under it - and is refused when that isn't enough for one share (Autopilot
-  asks again on its next pass: room frees as trades close). While the open trades
-  can't be read, nothing is sized.
+  working until its record is there. A pair counts once, for the risk it was sized
+  at, until both its legs are closed (the legs have no stop of their own to measure
+  from). What is held in another account doesn't count, pairs included. A new
+  position, a pair too, is sized with only what's left under it - and is refused
+  when that isn't enough for one share (Autopilot asks again on its next pass: room
+  frees as trades close). While the open trades can't be read, nothing is sized.
 - Two sliders over the plays tune position size for you and Autopilot alike:
   the **Position Size factor** (0-5, every new position's risk times this) and
   **Max % per position** (1-100, the most one position may hold, as a share of
@@ -991,7 +1163,8 @@ shown so you can see where live would stop you.
 
 - **Equity floor** — if account equity `< min_start_equity` ($2,000), *no new
   entries*. The dashboard shows a red banner with the reason; the engine checks
-  again on a start, a switch of account or **↻ Refresh**.
+  again on a start, a switch of account or **↻ Refresh** — when the account
+  doesn't answer just then, as soon as it does.
 - **PDT** — FINRA flags a *pattern day trader* at **4 day trades in 5 business
   days** on a **margin** account; flagged accounts must hold **$25,000**. Below
   that line you get **3 day trades per rolling 5 sessions**. The guard counts
@@ -1011,7 +1184,7 @@ shown so you can see where live would stop you.
 ## Market sessions, order types & holidays
 
 `autotradebot/util/clock.py` knows the four sessions and the NYSE calendar
-(full-day holidays **and** 1:00 pm half-days) through 2028.
+(full-day holidays **and** 1:00 pm half-days) from 2023 through 2028.
 
 * **Regular hours** → the order type from `execution.default_order_type`
   (`LIMIT` / `MARKET` / `STOP_LIMIT`). A `STOP_LIMIT` entry rests at IBKR as a
@@ -1019,7 +1192,11 @@ shown so you can see where live would stop you.
   than its limit. An order type the IBKR adapter can't send is refused, never
   sent as some other order.
 * **Pre-market / after-hours** → **limit only**, and only for setups flagged
-  extended-hours-eligible (all swing/valuation setups, plus `gap_and_go`).
+  extended-hours-eligible (all swing/valuation setups, plus `gap_and_go`). On IBKR
+  no stop acts there: its own stop orders and the app's exits both wait for 09:30, so
+  a price that goes through the stop before then is held until the open, however far
+  it goes. The order card says so, a click can still send the order, and Autopilot
+  waits for the regular session. The simulator works its stops in any session.
 * **Closed** (overnight / weekend / holiday) → execution is blocked; the
   dashboard shows the reason and when the market next opens.
 
@@ -1031,13 +1208,24 @@ checked against the play: once the price has run past the entry by more than
 `execution.max_chase_r` (0.25) of the distance to the stop, the reward:risk the
 play was judged on is gone and the entry is refused. Within that, a limit entry
 is priced off the quote so it fills now instead of waiting for the price to come
-back through the entry — which is the move failing — and is judged again at that
-price: it is re-sized there (the risk budget over the wider distance to the stop,
-the per-position cap at the price paid), so the shares that go out can be fewer
-than the order card's - never more - and it is refused when that comes to nothing
-or when its reward:risk to the first target falls under the floor —
-`risk.min_reward_risk` for a click, the higher of that and Autopilot's
-`min_reward_risk` for its entries. A price
+back through the entry — which is the move failing. On live quotes the price
+that counts is the one the entry pays - **the ask for a buy, the bid for a
+short** - whenever the quote has both sides: the last trade can sit anywhere inside the spread, and a
+limit priced off it often rests there, fills in part and leaves the shares it
+bought waiting for their stop. So the run is measured at the ask (the bid), and
+the limit goes `limit_offset_bps` (5) beyond it, rounded to the cent away from
+it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
+live ask (for a short, no bid) - the offers are gone, or its quote was refused and
+only a candle's price is left - the entry is refused: nothing says what it would
+pay, or how wide the spread is. A quote with only the other side missing, and any
+quote on delayed data, is priced off its last trade as before, and no further
+beyond the entry than that either. The entry is then
+judged again: it is re-sized at that limit, the most it can cost (the risk budget
+over the wider distance to the stop, the per-position cap at the dearer price), so
+the shares that go out can be fewer than the order card's - never more - and it is
+refused when that comes to nothing or when its reward:risk to the first target, at
+the ask (the bid) it pays, falls under the floor — `risk.min_reward_risk` for a
+click, the higher of that and Autopilot's `min_reward_risk` for its entries. A price
 already at or through the play's stop refuses the entry outright: the setup is
 void. A day-trade entry still
 working after `execution.entry_timeout_min` (10) minutes is cancelled for the
@@ -1065,8 +1253,12 @@ Who decided and when are kept. The log keeps only the plays the board holds: a
 setup already acted on this session isn't offered again, so it isn't logged
 again, and a scan never overwrites a play that has been sent, filled or
 dismissed. A play dismissed before any scan logged it is logged when dismissed,
-and a play whose order has gone out can't be dismissed. Rows from before this
-change: `python scripts/repair_play_log.py` says which sent plays never filled
+and a play whose order has gone out, or is going out this moment, can't be
+dismissed. A play makes one trade: Execute refuses one that already has a trade
+record, or whose order the play log says is still out, whatever the table still
+shows. When the play can't be saved before its order (the database is busy, say),
+no order is sent: it stays on offer, and the click says why. Rows from before what became of a play was saved:
+`python scripts/repair_play_log.py` says which sent plays never filled
 (`--apply` marks them CANCELED; an entry that filled while the app was off would
 match too, so check the untracked shares first).
 
@@ -1138,16 +1330,44 @@ Two rules keep it safe:
   connection down too: no list is no empty list), or is still reloading after a connect,
   the exit waits rather than go out beside one - and goes within seconds once it may.
   Once a full list has shown nothing of an earlier run's for a position (or the app
-  opened it itself), a list that can't be read no longer holds its exit back. An exit still
+  opened it itself), a list that can't be read no longer holds its exit back - unless its
+  target got no answer from IBKR as it was placed (see *Running 24/7*).
+  What a position's own stop, target or exit filled while the app was off is booked before
+  anything else is sold for it, from IBKR's executions: such an order is done, so it is no longer
+  among the working ones, and the record would still hold - and sell again - the shares it sold.
+  IBKR lists only today's executions: a first target that filled on an earlier day (the app was off,
+  or the Gateway was down over the change of day) shows in its stop, which the group cut below the
+  size the app last gave it, and is booked at the target's price. It isn't recognised while the
+  account also holds shares of the stock that no record covers.
+  In the minute after a connect IBKR's lists are still reloading, so a fill missing from them
+  proves nothing: the first target's part waits that minute out (and longer, while the executions
+  can't be read and the account shows fewer shares than are on record), and so does a whole exit
+  when the stock has two records and shares of theirs are missing from the account, unless the price
+  is through the stop: a missed stop is worse. Any other goes for the shares held - a day trade's
+  flatten or time stop too, however long its first target's part has been waiting. With two records in one
+  stock and fewer shares held than the two add up to, an exit of one leaves the shares the stop
+  resting for the other covers: that stop hasn't sold them, and would sell them again. An exit still
   waiting after a minute and a half - however far apart its tries - is reported on the
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
 * **Never a stop without a position.** A stop is placed only while the account shows
-  the shares and the broker's orders could be read; a stop whose trade is no longer
-  open is cancelled; a stop an earlier run left is followed, never doubled. If it (or
-  its target) filled while the app was off, what it filled is booked first, from
-  IBKR's executions of that order and never more than the record holds beyond the
-  account, and the pair is placed afresh for the shares the record then holds.
+  the shares and the broker's orders could be read (IBKR may show them a few seconds
+  after the fill: for the first minute it is asked every five) - the shares left once the orders
+  resting for the stock's other records are counted: with two records in one stock
+  and an account holding fewer shares than the two add up to, the stops together
+  never cover more than it holds (a record left without one is reported, and the
+  app's own exit manager still watches it). When shares leave without the app - some
+  sold by hand in TWS, say - the stops already resting are brought down to the shares
+  held once two passes in a row have seen it: a single record's stop is made smaller,
+  with several records the newest one's is shrunk or cancelled first, and the dashboard
+  says so. Such a stop rests alone, the app working the target itself, and it grows back
+  when the shares do - never past its record. Nothing is changed while the positions
+  can't be read, while an entry or exit of the app's works in that stock, or while a fill
+  is still landing; a stop whose trade is no longer open is cancelled; a stop an earlier
+  run left is followed, never doubled. If it (or its target) filled in part while the app was
+  off and still works, what it filled is booked first, from IBKR's executions of that order and never
+  more than the record holds beyond the account, and the pair is placed afresh for the shares the record
+  then holds. One that is done is booked from its executions too, each fill once, by its order.
 
 **And a target, in one group with it.** Beside the stop rests a good-till-cancelled
 **limit order at the target** (`execution.native_target`, on by default): for the part
@@ -1169,8 +1389,9 @@ pair, the trade gets a stop alone and the app works its target itself, as before
 
 **A position without a stop at the broker is never silent.** A stop is only ever rested for shares
 the broker shows - triggered, one for shares it doesn't hold would open a position the other way - so
-during a fill landing in pieces it waits a few seconds, and if the broker's count and the record
-disagree (part sold by hand in TWS, say) it waits for them to agree. Meanwhile the app's exit
+during a fill landing in pieces it waits a few seconds, and if the broker holds fewer shares than the
+record for good (part sold by hand in TWS, say) the stop covers the ones that are there; none held, or all
+of them covered by the stock's other records, means no stop. Meanwhile the app's exit
 manager still watches the price and sends the exit itself - unless IBKR's orders can't be read for a
 position never looked for in a full list, when its exit waits too (and the report says so); what
 nothing covers is the app being off.
@@ -1277,11 +1498,11 @@ day / day+swing**, plus ⚙). Defaults live in `config/config.yaml → autopilot
 |---|---|---|
 | master switch | off | `enabled` (UI toggle) |
 | **route real orders** | **off** | `allow_live` — *config-file only*; with it off, Autopilot is armed for **paper only** even in Live mode (or whenever orders go to the live account), and says so |
-| which trade types it may take | the **Intraday** / **Swing** boxes over the plays say what is scanned and shown; Autopilot's own **day / swing / pairs** boxes (⚙) say what it may take of that - untick day trades to keep day plays on the board for the review without trading them | `trade_types` |
+| which trade types it may take | the **Intraday** / **Swing** boxes over the plays say what is scanned and shown; Autopilot's own **day / swing / pairs** boxes (⚙) say what it may take of that - untick day trades to keep day plays on the board for the review without trading them. At least one has to stay ticked: to take none, turn Autopilot off | `trade_types` |
 | which setups it may take | **Only these setups** (⚙): tick the ones Autopilot may take - none ticked means every setup; the others stay on the board for you to click (the Strategies panel switches a setup off everywhere) | `strategies` |
 | minimum strategy confidence, day trades | 0.5 | `min_confidence` (the replay found higher stated confidence went with worse trades) |
 | minimum strategy confidence, swing trades | 0.5 | `min_swing_confidence` (the swing setups state flat 0.55–0.58 confidences; the replay's proof is their real gate) |
-| minimum reward : risk | 2.0 | `min_reward_risk` (Aziz Rule 5) |
+| minimum reward : risk | 2.0 | `min_reward_risk` (Aziz Rule 5; 1 to 10) |
 | concurrent open auto positions | 2 | `max_auto_positions` - divided between day and swing trades by the day / swing split of the trading capital; Autopilot counts the positions it opened before a restart too |
 | auto trades per session | 3 | `max_auto_trades_per_day` - an entry that ends with nothing bought (timed out, cancelled, refused) hands its slot back, once; one the broker lost keeps it, as it may have filled, and so does one IBKR didn't answer in time until IBKR shows it never went out. The setup itself isn't offered again that day. No more than twice this many entry orders go out in a day, whatever happened to them (the play's bar turns amber and says so; the Autopilot button's tooltip shows the orders sent) |
 | aggregate open auto $-risk | 4 % of equity | `max_open_risk_pct` |
@@ -1292,9 +1513,12 @@ day / day+swing**, plus ⚙). Defaults live in `config/config.yaml → autopilot
 | **cool off** a ticker after it stops out today | on | `cooldown_after_loss` (goes by the day the trade closed, so a position held overnight and stopped out today counts) |
 | **proof is not luck**: the replayed edge, net of the stocks' own drift, survives a reality check across every setup tried, and costs take no more than a third of it | p ≤ 0.10 | `proof_p_value` (Aronson; Carver's speed limit; 0 = the luck test off) |
 | **the learned model** | shadow | `model_mode`: `shadow` logs its odds, `gate` refuses plays under `model_min_p`, `size` also scales the risk - only while the model is usable |
-| **stop for the day** once today's closed trades have lost this % of equity | 2 % | `max_daily_loss_pct` (Aziz's daily maximum loss; every trade closed today counts, swing trades too; 0 = off) |
-| **stop for the day** once the day trades' realized gain has given back this % of its best | 30 % | `max_giveback_pct` (Aziz: never lose more than 30 % of what the morning made; only day trades count, so a swing closed at a profit doesn't make a peak one day-trade loss gives back; `giveback_floor_pct` 0.25 % of equity is the smallest gain that counts; 0 = off). Either stop holds for the rest of the session, even if a later trade brings the P/L back, and through a restart; only changing one of the two limits lifts it |
+| **stop for the day** once today's closed trades, and what the open positions have lost today, come to a loss of this % of equity | 2 % | `max_daily_loss_pct` (Aziz's daily maximum loss; every trade closed today counts whole, swing trades too; 0 = off). `daily_loss_counts_open` (on) adds the open losses, in the regular session at the broker's price: from the previous close for a position carried over, from its own entry for one opened since, a pair's two legs together, and open gains don't offset - a loss still open is a loss, but one made last week isn't today's. When a carried position's previous close isn't known, all it has lost since entry counts, and the reason and the settings dialog name it - as they do a position the account shows no price for, which can't be counted |
+| **stop for the day** once the day trades' realized gain has given back this % of its best | 30 % | `max_giveback_pct` (Aziz: never lose more than 30 % of what the morning made; only day trades count, so a swing closed at a profit doesn't make a peak one day-trade loss gives back; the best is kept for each account apart, through a switch and a restart; `giveback_floor_pct` 0.25 % of equity is the smallest gain that counts; 0 = off). Either stop holds for the rest of the session, even if a later trade brings the P/L back, and through a restart. Changing a limit lifts nothing the same day: the next session is judged by the new one |
+| **stop until re-armed** once the trades closed over the last sessions have lost this % of equity | 1.5 % over 5 sessions | `rolling_loss_pct`, `rolling_loss_sessions` (today's session included; closed trades only; 0 = off). The daily stop starts every session clean, so a run of losing days would never stop anything. This one holds across sessions and restarts until you press **Re-arm** on Autopilot's strip; re-armed on the day it stopped, entries resume with the next session, and the stop then counts afresh from there; re-armed on a later day, they resume at once and it counts only what closes after you pressed it, so a loss closed earlier that day can't stop it again (the stop for the day still counts that one). At these defaults it is tighter than the 2 % daily stop, so one day down 1.5 % already needs a re-arm. Both stops hold Autopilot's pair entries back as well. All three are judged on the account orders go to: after a switch, or a restart with another account connected, at once on that account's own closed trades, best gain and equity - until the new account has been read Autopilot judges nothing and enters nothing - while a stop already reached stands |
+| **the limits have ceilings** the dashboard can't pass | 10 positions, 20 entries a day, 10 per setup, 10 per cycle, 5 % daily stop, 5 % over 20 sessions | `autopilot.ceilings` in `config.yaml` only. The server holds every save to its range whatever the form sends, a saved value above a ceiling is brought down to it at the start (the log says so, and so do the dashboard when it opens and the settings dialog, until you save that limit again), and with a ceiling a loss stop can't be switched off from the dashboard (a ceiling of 0 lifts that). A limit's own value in `config.yaml` is always allowed |
 | **no new day trades** in the last minutes of the session | 30 | `min_minutes_to_close` (Aziz keeps the last half hour for closing; the exit manager flattens day trades 10 minutes before the bell; 0 = off) |
+| **nothing outside the regular session on IBKR**, swing trades included | always | no stop can act there before 09:30 (see *Market sessions* above), so a play that passes every other check waits for the open; the simulator works its stops in any session, so Autopilot still enters swing trades there |
 | require a catalyst / dry-run | off | `require_catalyst`, `dry_run` |
 
 The filters and the Strategies panel apply to Autopilot too, and it takes no
@@ -1304,7 +1528,8 @@ are never auto-traded. Eligible plays get a **🤖** marker and a coloured bar a
 the left of the row: **green** — Autopilot would take it on its next pass (it
 passes every check and a cap has room); **amber** — it passes the checks but a
 cap is full (the day's entries, the open positions, the day / swing slots, or
-the setup's own), and hovering the robot says which. A dim robot means it has
+the setup's own) or, on IBKR, the regular session isn't open, and hovering the
+robot says which. A dim robot means it has
 already acted on the play; on one still on offer hovering it says why. While
 Autopilot is on, a play it won't take gets a faded grey robot: hovering it gives
 the first check the play fails, in the words the entry gate itself uses (the
@@ -1314,14 +1539,33 @@ assessment (say as too thin to trade), the last look at the quote (the spread, a
 chase) or the broker - gets the faded robot with the refusal, and a note in
 **Autopilot notes**; it isn't tried again that day unless a setting changes (one
 refused only for want of room under the open-risk ceiling is tried on each pass
-until room frees). The
+until room frees, and so is one that met an unread account, a missing exchange
+rate or IB Gateway gone for a moment). The
 refusal is logged too, and kept on the play's row (`evidence.autopilot_refused`)
 with the play's confidence, reward:risk, confirmations and noise flags then.
+
+**Every play keeps its first refusal.** The first time in a session Autopilot
+passes a play over - whatever the reason: one of its own checks, a cap that is
+full, the pacing, a loss stop - the play's row keeps it
+(`evidence.autopilot_first_refusal`): a short gate key (`confidence`,
+`reward_risk`, `noise`, `unconfirmed`, `session`, `unproven`, `replay_loser`,
+`setup_not_ticked`, `trade_type_off`, `late`, `model`, `already_held`,
+`cooloff`, `pacing`, `day_cap`, `sent_ceiling`, `positions_full`, `kind_full`,
+`setup_cap`, `open_risk`, `exposure`, `assessment`, `last_look`, `daily_stop`,
+`rolling_stop`, `blind`, `unread`), the reason in words, the time, and the
+play's confidence, reward:risk, confirmations and noise flags then. A play that
+arrives while Autopilot is pausing (a stop, the pacing, no prices) is noted for
+the check of its own it fails, if it fails one. Every day trade starts out short
+of its confirmations, so `unconfirmed` is only a waiting mark: the first refusal
+by anything else takes its place, and it stays only on a play that never got
+past it. `session` - a play waiting for the regular session on IBKR - gives way
+the same. So the plays each gate turned away can be counted, and set beside what
+they went on to do.
 
 **The strip under the header** says what Autopilot is doing now and why, in one
 line: off, paper-only, no prices, stopped for the day, done (the day's entries
 used, and how many more bought nothing), the orders-sent ceiling, every position
-taken, then per kind - day trades waiting for the open or in the last minutes
+taken, then per kind - trades waiting for the open or day trades in the last minutes
 before the close, a kind holding its share of the day / swing split - and while
 a kind has room, pacing (with a countdown to the next entry) or taking, with how
 many plays pass every check. It adds when unproven setups trade at practice
@@ -1329,7 +1573,8 @@ size and which replay losers are skipped, and ends with today's closed trades by
 setup - a chip per setup with won / closed and the R they made (pair legs aren't
 counted). Green is taking, amber waiting, red stopped or blind, grey off. When
 the daily loss limit or the give-back rule stops it, a red banner says so as
-well, with the reason, until it's dismissed or the stop is lifted.
+well, with the reason, until it's dismissed or the stop is lifted. When the
+several-session loss stop stops it, the strip says so with a **Re-arm** button.
 
 **Proof, noise and size.** A day-trade setup must show up `min_confirmations`
 (2) times in a row, and plays carrying a flag in `skip_noise` are skipped. With
@@ -1350,7 +1595,8 @@ there. The statistical noise checks (`not_trending`, `not_mean_reverting`,
 `move_without_news`) are skipped by themselves once the replay shows real
 evidence that the trades they remove are worse: over every session they averaged
 at least 0.05R a trade below the ones kept, two standard errors or more apart
-(Welch's t of -2 or lower), and they did worse on the held-out sessions too. A
+(Welch's t of -2 or lower), and they did worse on the held-out sessions too - among
+the day trades and among the swing trades, each on its own. A
 gap of a few hundredths of an R, or one inside the noise, would flip the skip on
 and off from one replay to the next. Each
 entry risks no more than `risk.max_risk_per_trade_pct`, lowered to **half-Kelly**
@@ -1361,9 +1607,14 @@ in force whatever the setting says - the box in the Autopilot dialog is locked o
 On **paper** it is your choice: untick it and Autopilot practises the unproven
 setups too, which is how the records and the learned model get their real
 trades. Either way a strategy the replay hasn't proven is sized at **practice
-size - a quarter of the usual risk** - however good its record looks: an edge
+size - a quarter of the usual risk, and a position of at most a quarter of the
+per-position cap** (`risk.practice_position_pct`, 25; 100 = the usual cap) -
+however good its record looks: an edge
 that can't be told from luck is no reason to size up (Tharp, Aronson), and a
-setup never replayed is no reason to risk the full amount. Every trade keeps the
+setup never replayed is no reason to risk the full amount. The position part
+matters for day trades: their stops are tight, so the per-position cap, not the
+risk, decides most of their sizes - on risk alone an unproven setup's position
+came out as large as a proven one's. Every trade keeps the
 settings it was taken on (`proof_required`, the floors, the caps) and whether
 its strategy was unproven, so practice trades are never mistaken for proven ones.
 
@@ -1535,8 +1786,11 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   while it stays open and the tab is in view.
 * **Replay record** (plays table, beside the setup) — the setup's replayed average R a trade and how many
   trades, over the ones Autopilot would take: green proven, amber not proven yet, red losing, grey no replayed
-  trades. The tooltip adds the held-out sessions and why it isn't proven. The play's detail panel sets what the
-  replayed wins average beside the play's expected R (which counts a win at the full target), and **Switch
+  trades. The tooltip adds the held-out sessions and why it isn't proven. The line under a play's name states the setup's
+  **measured record** — "this setup has averaged -0.10R over 357 replayed trades", every replayed trade of it,
+  entered on sight and after costs — where it used to state the play's expected R. The expected R counts every
+  win at the full target, so it says what the play would make if it worked, not how the setup has done; it still
+  ranks the plays, and the detail panel says what it assumes beside what the replayed wins average. **Switch
   this setup off** is the Strategies switch: the setup stays off, through a restart, until it's switched back on.
 * **R now** and **Protection** (Open positions) — where each trade stands at its Mark in R, against the risk it
   was opened with (entry to the original stop), as the exit manager measures it; and what stands ready to close
@@ -1546,13 +1800,22 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
 * **Execute ✓ Yes** / **Dismiss** (a play's detail panel) — the click shows at once: the row says *sending…*,
   or leaves the table, and a refusal puts it back as it was, with the app's reason. The answer comes as soon
   as the order is out; the account is read and sent a moment later. The panel follows its play: once
-  Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when.
+  Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when, and when a
+  scan changes its entry, stop or target the panel is drawn again with the new order, and says so. Execute sends
+  the order on the screen along: if the stop or the target is no longer the one shown, or the order would now
+  risk over a tenth more than shown or be for over a tenth more shares, nothing is sent and the panel shows the
+  new order to look at again. That is checked before the last look at the live price: when the price has run
+  past the entry by no more than `execution.max_chase_r` (0.25) of the distance to the stop, the order still goes
+  out, priced and sized at where the price is now, and can risk up to that much more, on top of that tenth. The
+  message after the click gives the shares that were sent and what they risk.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
-* **Reset paper** (simulator only) — reset the balance.
+* **Reset paper** (simulator only) — start again from a balance of $1,000 to $100,000,000.
 * **Exit** / **Exit all** — close one position, or all of them, at the market. A position's Exit says
   *Sending…* and stays off until the app answers.
 * **Quit** — close out, then shut down.
+* **Results** — each account's closed trades session by session, after commissions, with the running total
+  and the market yardsticks (see *Results* under Trade records).
 * Bottom tabs: **Open positions**, **Active orders**, **Trade history**, **P/L summary**, **Watchlist**, **Pairs**.
 
 ---
@@ -1665,8 +1928,9 @@ new sessions; `day_stocks: 0` brings the old way back. IBKR answers a request fo
 far more slowly than one for the latest - measured at seconds each, with some timing out, against
 a dozen a second - so one replay downloads for at most `replay.day_download_minutes` (20), the
 latest sessions first, replays the stock-days it has, and says how many requests are left; the
-next replays go on from there until the sixty sessions are covered. A request that timed out is
-asked again; a session IBKR really has nothing for is remembered and isn't.
+next replays go on from there until the sixty sessions are covered. A request that timed out, or
+that IBKR answered with an error (asked too fast, the login in use elsewhere), is asked again; a
+session IBKR says it has nothing for is remembered and isn't.
 
 Every day setup is followed twice: **entered on sight** (the record of all trades) and **entered
 after it has shown two bars in a row**, one bar later - which is how Autopilot enters when it asks a
@@ -1701,8 +1965,10 @@ follows every play the way the automatic exits would. Its settings are in
   (`risk.min_reward_risk`) is never on the board, so the replay never trades it; and a strategy's
   Autopilot record counts only the trades Autopilot would take - its skipped flags, its confirmations,
   its own reward:risk floor and its confidence floors, read off the features kept on each replayed
-  trade. The replayed plays also state the same calibrated odds as live, from the strategy records
-  the replay is handed.
+  trade. The replayed plays state the setups' own odds. The live board's odds lean on the strategy's
+  record, but that record is made from the replay itself: handed back to it, each trade was judged by
+  what came after it, and a setup's plays could be flagged as low value one day and not the next with
+  no change in the market.
 * **Which stocks.** Day-trade setups replay on the hot list and the kept buffer names (their 5-minute
   candles cost IBKR requests). Swing setups replay on every watchlist stock **and on the full scan's
   400 leaders** (`replay.swing_stocks`; 0 = the watchlist only) - their daily candles are already on
@@ -1733,11 +1999,76 @@ follows every play the way the automatic exits would. Its settings are in
 * Every run is summarised in `data/research/replay_runs.jsonl`, so the records
   can be followed from one run to the next.
 
+### The event-study bench and the ledger of tests
+
+The replay can only re-test the chart setups. A question of another kind - *what does a stock do
+over the days after something became known?* - goes to `research/event_study.py`. It takes a table
+of events (a stock, the moment the information was public, a side, a tag) and treats every one alike:
+
+* **Entry** at the open of the first session that opens after the information was public, never the
+  session it came out in. The bench goes by the time it is given: one that is too late puts an event
+  on a later day, but one that is too early lets a test trade before the market knew. SEC's list
+  shows new filings four or five hours early: read filing times through `signals/accepted.py`, or
+  set `lead_minutes` to the most they can be early by. SPY's candles are the calendar and have to
+  begin before the first event: older news is left out, not entered on the first day on file.
+* **Exit** at the close of the 1st, 3rd and 5th session, the entry session being the 1st. A stock
+  that is halted over an exit is left at its next close, and one that never trades again at its
+  last. The result counts these, and the events that could not be entered, for each group.
+* **The market taken out**: SPY's move over the same sessions is subtracted, on either side.
+* **Costs**: half a spread (7 bps) and IBKR's commission, each way, as settings. The candles are on
+  today's split scale, so a stock that has since put many shares into one looks dearer than it was:
+  a `price_then` column with the price of the day gives the right commission, and a rule with a
+  price floor needs that price too.
+* **Ranges from runs of whole weeks**: events bunch in earnings seasons and on days the whole
+  market moves, and a trade held five sessions is mostly still open the week after. So every range
+  and chance of luck comes from resampling runs of four calendar weeks in a row, not single trades
+  or single weeks, which would make the ranges too narrow.
+
+A test passes four marks or it doesn't: its group beats the control by more than luck; the group
+itself makes money after costs; the gap survives dealing the tags out again within the same week
+and stratum (so the tag isn't standing in for, say, a bigger move); and it is still above zero
+without its best stock and its best week. Too few events (300 in a group unless the test says
+otherwise), or events in too few weeks (40), is "cannot say".
+
+Nothing runs unless it was written down first. `research/ledger.py` keeps
+`data/research/ledger.jsonl`, a file that only grows: a line when a rule is written down (the
+question in plain words, a hash of the rule's code and settings, the sessions and stocks, a hash of
+the events and prices it will be run on, and how many tests those sessions have carried so far) and
+a line with the result once it has run. `event_study.register` is given the same events and candles
+as the run. Before it writes anything it tries the rule from end to end on made-up prices, so a slip
+that would stop the run, or a test that could only answer "cannot say", is found before it counts
+as a test. `event_study.run` refuses a rule the ledger has not seen - a changed comma in the code or
+the settings is a new rule - a rule that already has its result, and events or prices other than
+the registered ones.
+
+A first test may have a 5% chance of luck, and the k-th on the same sessions 5% divided by k,
+because the more rules are tried the luckier the best one looks. That is each test's own bar, not
+one 5% for all of them together: the chance that at least one of ten worthless rules gets past this
+mark is still 14%. A bar too low for any result to meet is "cannot say", never a fail.
+
+Each line carries the hash of the line before, and `ledger.head` beside the file says how many lines
+there are and holds the hash of the last. An edited or deleted line, the newest included, or an older
+copy put back stops the ledger until someone has looked. This catches accidents, not someone set on
+changing both files. Keep the two together when you copy them.
+
+```python
+from autotradebot.research import event_study as es
+from autotradebot.research.ledger import Ledger
+
+test = es.EventTest(question="Do stocks keep going for five sessions after ...?",
+                    sources=("path/to/the_rule.py",), first_session=first, last_session=last,
+                    stocks=tuple(symbols), decides=es.Decides("news", "control", horizon=5))
+es.register(test, Ledger(), events, candles, spy)               # write the rule down; no result is worked out
+line, outcomes = es.run(test, Ledger(), events, candles, spy)   # once
+```
+
 ## Reports — every session, the market and the bot
 
 At `journal.review_at` (16:15 ET) the bot writes a report on the session, kept in
 the database (`daily_reviews`) and in `data/journal/`. **Reports** in the header opens
-it — the newest first, every earlier one a click away.
+it — the newest first, every earlier one a click away. A trade booked on a weekend or a
+holiday belongs to the session before it, here as on the Results page and in the P/L
+summary; one booked after its session's report was written is in it once it is rebuilt.
 
 ### The market's movers
 
@@ -1828,7 +2159,8 @@ ranking of the previous day's candles can't see them, and the report says so.
   feeling. The review measures entries on fills within 60 s; a limit entry that rested longer was
   waiting for its price, and is counted apart. Every exit counts, however slow - the app sends
   exits at market - and the ones over 60 s are counted. A stop or target resting at the broker has
-  no such time, nor an entry taken back after a restart (when it really went out isn't known);
+  no such time; an entry taken back after a restart is timed from the decision to take it, a moment
+  before it went out;
 * **lessons**, in plain sentences. **Rebuild the last session** writes it again on demand,
   the movers too: after a restart it first downloads the session's daily candles again - only
   while the market is closed, since the download shares IB Gateway with the orders. When it
@@ -1862,15 +2194,34 @@ exits are decided in the last 30 minutes of the session, the way the replay read
 a pair that has lost twice its planned risk is closed at once, any time of day.
 
 **Size** - the first stock's dollars are the risk per trade (half-Kelly when the pairs' record
-calls for less) over the z distance to the stop times the spread's standard deviation; the
-second leg is the hedge ratio times that. Each leg stays within `max_position_pct_of_equity`,
-both together within the buying power and the trading capital.
+calls for less, practice size until it is proven, times the Position Size factor - 0 enters none)
+over the z distance to the stop times the spread's standard deviation; the second leg is the hedge
+ratio times that. The risk is never more than the open-risk ceiling leaves once the open trades and
+the pairs already on are counted, and what a pair risks is taken off what the next trade of any kind
+may. Each leg stays within
+`max_position_pct_of_equity` (`risk.practice_position_pct` of it at practice size), both together
+within the buying power and the trading capital.
 
 **Safety** - both legs are market orders in the regular session. If the second can't be sent,
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
-half on. The legs carry no stop or target of their own, so the regular exit manager leaves them
+half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
+report comes, and closed then. A pair the app was still entering when it stopped is settled at the next
+start, with pairs switched off (`pairs.enabled: false`) too, once its orders have been looked for at IBKR - about a
+minute after the connect, longer while IBKR's orders or executions can't be read. Until then nothing of it is closed.
+A leg that filled meanwhile is booked as a leg of the pair; one still working is followed, and has two minutes more to
+fill. The pair is on when both legs filled, else what still works is called off and what filled is closed - tried
+again every 30 seconds while that is refused, before the open say, pairs switched off or not. Its risk counts toward
+the open risk until nothing of it is held. A connection made afresh while a pair is being entered is handled the same
+way. IBKR lists only the day's executions, so a leg that filled just after the app stopped can't be booked at a start
+on a later day: while the account holds its shares with no record, the other leg isn't closed, as the two still hedge
+each other - exit them under **Shares without a record** and it is closed within a minute.
+With pairs switched off, a pair that is on is left as it is: no rule closes it, the emergency loss included. One you
+exit, or that has lost a leg, is still finished. A leg's exit waits while the account can't be read.
+The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
-the other is closed too. Live pairs need $25,000+ in a margin account.
+the other is closed too. A pair opened in another IBKR account than the one connected - or half entered there, one leg
+booked - waits as it is for that account and doesn't count against `pairs.max_open_pairs`. Live pairs need $25,000+ in
+a margin account.
 
 **The Pairs tab** - the pair trades on (both legs, z at entry and now, open P/L and R, sessions
 held, **Exit pair**); the pairs being watched (hedge ratio, half-life, band and stop, where the
@@ -1962,7 +2313,7 @@ taking precedence, cached for a week. Companies that don't file US-GAAP figures
 | exchange rates | IB Gateway, else ECB reference rates | memory (6 hours) |
 | the day's hot list, buffers, decisions | the full scan and cycles | `data/watchlists/` (last 5 days) |
 | the day so far: the board's plays, settled setups, the gap check's levels, the last scans | the scans | `data/day_state.bin` (the current session) |
-| your dashboard choices | you | `data/runtime.json` |
+| your dashboard choices | you | `data/runtime.json` (and a copy, `runtime.json.bak`: read if the first is damaged; delete the first to start over, with Autopilot off) |
 | the simulator's balance and positions | the simulator | `data/paper_state.json` |
 
 `data/` is git-ignored. Deleting any of it is safe; it's rebuilt on the next scan.
@@ -2019,7 +2370,9 @@ autotradebot/
   strategies/              base (shared indicators, Douglas-framed explanations) + registry + technical + fundamental
                            + insider + statistical (Chan's gap and earnings setups)
   quant/                   the books' models in numpy: stationarity, cointegration, volatility, regime, sizing, bands, readings
-  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report
+  research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report,
+                           results.py: the Results page's arithmetic (commissions, estimates, yardsticks), and
+                           the event-study bench on daily candles and the ledger of tests
   signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, the signal book
   pairs/                   pairs trading: the model, the finder, the backtest and the desk that trades both legs
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans

@@ -30,6 +30,30 @@ def test_expected_exit_times_recorded(repo):
     assert t["held_label"]
 
 
+def test_a_trade_booked_late_carries_the_times_of_its_fills(repo):
+    """Entered on one session and heard of on a later one: its session, its clock and its exit's are the fills'."""
+    import datetime as dt
+
+    entered = dt.datetime(2026, 3, 3, 15, 0, tzinfo=dt.timezone.utc)            # 10:00 in New York
+    p = _play(symbol="T21")
+    repo.record_play(p)
+    tid = repo.open_trade(p, 100.0, 10, "ibkr-paper", submitted_at=entered - dt.timedelta(seconds=4),
+                          entry_time=entered)
+    t = repo.get_trade(tid)
+    assert (t["entry_time"], t["session_date"]) == ("2026-03-03T15:00:00", "2026-03-03")
+    assert (t["expected_exit_at"], t["overwatch_at"]) == ("2026-03-03T16:00:00", "2026-03-03T17:00:00")
+    assert t["entry_latency_s"] == 4.0 and t["time_status"] == "overdue"
+    assert [x["id"] for x in repo.trades_opened_between(dt.date(2026, 3, 3), dt.date(2026, 3, 3))] == [tid]
+
+    out = repo.reduce_trade(tid, 4, 104.0, exit_time=entered + dt.timedelta(minutes=20))
+    assert out["is_day_trade"] is True                      # sold on the session it was entered, booked on another
+    out = repo.reduce_trade(tid, 6, 105.0, exit_reason="target", exit_time=entered + dt.timedelta(minutes=30))
+    assert (out["status"], out["exit_time"]) == ("CLOSED", "2026-03-03T15:30:00")
+    assert [f["ts"] for f in repo.trade_record(tid)["fills"]] == [
+        "2026-03-03T15:00:00", "2026-03-03T15:20:00", "2026-03-03T15:30:00"]
+    repo.delete_trade(tid)
+
+
 def test_trade_lifecycle_and_pnl(repo):
     before = repo.pnl_summary()                      # other tests share this database: count what this one adds
     p = _play()
@@ -67,6 +91,60 @@ def test_a_refusal_noted_on_a_play_row_outlasts_the_scans_and_the_approval_that_
     unlogged = _play(symbol="RFB")                                          # no scan logged it: the row is written
     repo.note_refusal(unlogged, note)
     assert repo.get_play(unlogged.id)["evidence"]["autopilot_refused"] == note
+
+
+def test_the_first_refusal_of_a_session_is_kept_on_the_play_row_and_the_first_stands(repo):
+    import dataclasses
+
+    from autotradebot.scanner.scanner import ScanResult
+
+    p, unlogged = _play(symbol="RFC"), _play(symbol="RFD")
+    repo.record_play(p)
+    first = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "confidence",
+             "reason": "confidence 0.55 < 0.60", "confidence": 0.55, "reward_risk": 2.0, "confirmations": 1, "noise": []}
+    assert repo.note_first_refusals({p.id: first, unlogged.id: first}) == [p.id]    # only a row a scan has logged
+    assert repo.get_play(unlogged.id) is None                                   # nothing is added to the log for it
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    later = {**first, "at": "2026-03-02T10:15:00-05:00", "gate": "day_cap", "reason": "daily auto-trade cap (3) reached"}
+    assert repo.note_first_refusals({p.id: later}) == [p.id]                    # settled: the session's first stands
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"] == first
+
+    again = dataclasses.replace(p, confirmations=2, evidence={})                # the next scan writes the row again
+    repo.record_scan(ScanResult(kind="cycle", plays=[again]), plays=[again])
+    row = repo.get_play(p.id)
+    assert row["evidence"]["autopilot_first_refusal"] == first and row["confirmations"] == 2
+    repo.note_refusal(p, {"stage": "last look", "reason": "the spread is too dear to cross"})
+    row = repo.get_play(p.id)["evidence"]                                       # the two notes sit side by side
+    assert row["autopilot_first_refusal"] == first and row["autopilot_refused"]["stage"] == "last look"
+
+    next_session = {**first, "session": "2026-03-03", "gate": "unproven"}       # a play still on offer the next session
+    assert repo.note_first_refusals({p.id: next_session}) == [p.id]
+    assert repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]["gate"] == "unproven"
+    assert repo.note_first_refusals({}) == []
+
+
+def test_a_saved_first_refusal_of_a_play_that_was_only_waiting_gives_way_to_the_first_verdict(repo):
+    p = _play(symbol="RFE")
+    repo.record_play(p)
+    waiting = {"at": "2026-03-02T09:45:00-05:00", "session": "2026-03-02", "gate": "unconfirmed",
+               "reason": "not confirmed yet - seen on 1 of 2 five-minute candles in a row", "confirmations": 1}
+    full = {**waiting, "at": "2026-03-02T09:50:00-05:00", "gate": "positions_full", "confirmations": 2,
+            "reason": "max concurrent auto positions (2) reached"}
+    kept = lambda: repo.get_play(p.id)["evidence"]["autopilot_first_refusal"]  # noqa: E731
+    assert repo.note_first_refusals({p.id: waiting}) == [p.id] and kept() == waiting
+    again = {**waiting, "at": "2026-03-02T09:46:00-05:00"}                      # still waiting (after a restart, say)
+    assert repo.note_first_refusals({p.id: again}) == [p.id] and kept() == waiting
+    assert repo.note_first_refusals({p.id: full}) == [p.id] and kept() == full
+    for later in (waiting, {**full, "gate": "day_cap"}):                        # the first verdict stands
+        assert repo.note_first_refusals({p.id: later}) == [p.id] and kept() == full
+
+    swing = _play(symbol="RFS")                                                 # one that waited for the open instead
+    repo.record_play(swing)
+    closed = {**waiting, "at": "2026-03-02T08:45:00-05:00", "gate": "session"}
+    for note, stands in ((closed, closed), (waiting, closed), (full, full), (closed, full)):
+        repo.note_first_refusals({swing.id: note})
+        assert repo.get_play(swing.id)["evidence"]["autopilot_first_refusal"] == stands
 
 
 def test_closed_trades_are_counted_by_type_as_a_profit_a_loss_or_even(repo):
@@ -190,6 +268,10 @@ def test_the_plays_sent_whose_ending_was_never_heard_are_listed_for_the_start(re
     until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=1)
     found = {r["id"]: r for r in repo.submitted_plays(start, until)}
     assert sent.id in found and filled.id not in found and cancelled.id not in found
+    unsaid = _play(symbol="T94")                                       # it went out, and the word of it wasn't saved
+    repo.record_play(unsaid)
+    repo.set_play_status(unsaid.id, "ACCEPTED", "autopilot")
+    assert unsaid.id in {r["id"] for r in repo.submitted_plays(start, until)}
     assert (found[sent.id]["symbol"], found[sent.id]["status"]) == ("T90", "SUBMITTED")
     assert sent.id not in {r["id"] for r in repo.submitted_plays(start - dt.timedelta(days=1), start)}
 
@@ -310,12 +392,26 @@ def test_day_trades_are_counted_for_the_venue_asked_for(repo):
     assert added == {"paper": 1, "ibkr-paper": 1, "ibkr-live": 2, None: 4}
 
     # the account snapshot keeps its own venue's count
-    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")
+    repo.snapshot_account(Account(account_id="t", equity=5000.0), "ibkr-live")            # (no buying power reported)
     with session_scope() as s:
         row = s.execute(select(AccountSnapshot).where(AccountSnapshot.broker == "ibkr-live")
                         .order_by(AccountSnapshot.id.desc())).scalars().first()
         assert row.day_trades_5d == repo.count_day_trades(5, venue="ibkr-live")
         assert row.day_trades_5d != repo.count_day_trades(5)
+
+
+def test_an_account_snapshot_counts_no_loss_for_a_position_without_a_price(repo):
+    from sqlalchemy import select
+
+    from autotradebot.core.models import Account, Position
+    from autotradebot.persistence.db import session_scope
+    from autotradebot.persistence.models_orm import AccountSnapshot
+
+    held = [Position("T08", 10, 50.0, market_price=51.0), Position("AAA", 1000, 50.0, market_price=0.0)]
+    repo.snapshot_account(Account(account_id="t", equity=5000.0, positions=held), "ibkr-live")
+    with session_scope() as s:
+        row = s.execute(select(AccountSnapshot).order_by(AccountSnapshot.id.desc())).scalars().first()
+        assert (row.open_positions, float(row.unrealized_pl)) == (2, 10.0)
 
 
 def test_todays_and_the_weeks_pl_are_the_trades_closed_then_on_the_venue_asked_for(repo):
@@ -616,3 +712,31 @@ def test_a_write_still_locked_after_the_retries_or_refused_for_another_reason_is
     with pytest.raises(OperationalError, match="disk I/O error"):
         repo.close_trade(tid, 103.0, exit_reason="target")
     assert tries == ["COMMIT"]
+
+
+def test_every_connection_checks_what_a_row_refers_to_the_first_one_too(tmp_path):
+    from autotradebot.persistence.db import DB
+
+    url = DB.url
+    try:
+        engine = DB.init(url=f"sqlite:///{(tmp_path / 'first.sqlite').as_posix()}")
+        first, second = engine.connect(), engine.connect()
+        assert [c.exec_driver_sql("PRAGMA foreign_keys").scalar() for c in (first, second)] == [1, 1]
+        first.close(), second.close()
+        engine.dispose()
+    finally:
+        DB.init(url=url)
+
+
+def test_a_play_whose_scan_was_never_saved_can_still_be_approved_and_booked(repo):
+    """A busy database refuses a scan's save, and the pass goes on: a click on one of its plays must not fail on it,
+    and shares bought must get their record whether or not the play has a row."""
+    from autotradebot.core.enums import PlayStatus
+
+    clicked, unsaved = _play(symbol="NSA"), _play(symbol="NSB")
+    clicked.scan_run_id = unsaved.scan_run_id = "scan_that_failed"
+    clicked.status = PlayStatus.ACCEPTED
+    repo.record_play(clicked)
+    assert repo.get_play(clicked.id)["status"] == "ACCEPTED" and repo.get_play(clicked.id)["scan_run_id"] is None
+    tid = repo.open_trade(unsaved, 100.0, 5, "paper")
+    assert repo.get_trade(tid)["quantity"] == 5 and repo.get_play(unsaved.id)["status"] == "FILLED"

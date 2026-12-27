@@ -102,6 +102,10 @@ class _FakeEvent:
         self.handlers.append(handler)
         return self
 
+    def __isub__(self, handler):
+        self.handlers.remove(handler)
+        return self
+
     def emit(self, *args):
         for handler in self.handlers:
             handler(*args)
@@ -127,6 +131,9 @@ class FakeIB:
     # connection
     def isConnected(self):
         return self._connected
+
+    def fills(self):
+        return []                                  # the executions of this connection, as ib_async keeps them
 
     async def connectAsync(self, host, port, clientId, timeout, readonly):
         self._connected = True
@@ -547,7 +554,16 @@ def test_a_slow_answer_raises_instead_of_reading_as_an_empty_account(broker):
 def test_quote_falls_back_to_close_when_last_is_nan(broker):
     q = broker.get_quote("AAPL")
     assert q.last == pytest.approx(99.9)              # last was NaN -> close
-    assert q.bid == 100.0 and q.ask == 100.1 and q.source == "snapshot"
+    assert q.bid == 100.0 and q.ask == 100.1 and q.source == "snapshot" and q.made_up == ()
+
+
+@pytest.mark.parametrize("bid, ask, made_up", [(100.4, float("nan"), ("ask",)), (-1.0, 100.6, ("bid",)),
+                                               (float("nan"), -1.0, ("bid", "ask")), (100.4, 100.6, ())])
+def test_a_side_ibkr_gives_no_price_for_is_marked_as_made_up(bid, ask, made_up):
+    from autotradebot.brokers.ibkr_adapter import _quote_from_ticker
+
+    q = _quote_from_ticker("AAPL", SimpleNamespace(bid=bid, ask=ask, last=100.5, close=99.0, volume=1.0), "snapshot")
+    assert q.made_up == made_up and 0 < q.bid < 100.5 < q.ask              # something to show, all the same
 
 
 def test_history_for_many_symbols_at_once(broker):
@@ -578,6 +594,40 @@ def test_a_request_that_times_out_counts_as_failed_and_an_empty_answer_doesnt(br
     slow = broker.history_many({"AAPL": ("5 mins", "5 D")}, timeout=0.2)
     assert slow == {} and slow.failed == {"AAPL"}                 # took the whole timeout: it timed out
     assert broker.history_many({}).failed == set()
+
+
+HMDS = "Historical Market Data Service error message:"
+
+
+@pytest.mark.parametrize("code, text, has_none", [
+    (162, HMDS + "HMDS query returned no data: AAA@SMART Trades", True),
+    (162, HMDS + "No data of type EODChart is available for the exchange 'BEST' and the security type 'Stock'", True),
+    (200, "No security definition has been found for the request", True),
+    (162, HMDS + "Historical data request pacing violation", False),
+    (162, HMDS + "HMDS query timed out", False),
+    (162, HMDS + "Trading TWS session is connected from a different IP address", False),
+    (162, HMDS + "No market data permissions for AMEX STK", False),
+    (322, "Error processing request. - Max number of historical data requests has been reached", False),
+    (2174, "Warning: the request's date-time has no explicit time zone", True)])      # no answer yet: the empty one is
+def test_a_request_ibkr_answers_with_an_error_counts_as_failed_unless_it_says_it_has_none(broker, code, text, has_none):
+    """ib_async raises nothing for one: the error goes to errorEvent and the request ends at once, with no candles."""
+    from ib_async import BarDataList
+
+    ib, asked = broker._session.ib, []
+
+    async def answered(c, **kw):
+        bars = BarDataList()
+        bars.reqId = 40 + len(asked)
+        asked.append(c.symbol)
+        if c.symbol == "AAA":
+            ib.errorEvent.emit(bars.reqId, code, text, c)
+        return bars
+
+    ib.reqHistoricalDataAsync = answered
+    listening = len(ib.errorEvent.handlers)
+    got = broker.history_many({"AAA": ("5 mins", "5 D"), "BBB": ("5 mins", "5 D")})
+    assert got == {} and got.failed == (set() if has_none else {"AAA"})       # BBB's answer had no error: none for it
+    assert len(ib.errorEvent.handlers) == listening
 
 
 def test_contract_details_tell_stocks_from_unknown_symbols(broker):
@@ -720,6 +770,22 @@ def test_an_account_in_another_currency_is_sized_in_usd(broker):
     assert acc.base_currency == "CAD" and acc.usd_per_base == pytest.approx(0.72)
     assert acc.equity == pytest.approx(720_000.0) and acc.buying_power == pytest.approx(2_400_000.0)
     assert acc.raw["base"]["equity"] == pytest.approx(1_000_000.0) and not acc.raw["fx_missing"]
+
+
+def test_a_buying_power_of_0_is_read_as_0_and_one_not_reported_as_unknown(broker):
+    from autotradebot.engine.capital import in_account_currency
+
+    ib = broker._session.ib
+    others = [row for row in ib.account_values if row[0] not in ("BuyingPower", "AvailableFunds", "ExcessLiquidity")]
+    ib.account_values = others + [("BuyingPower", "USD", "0.00"), ("AvailableFunds", "USD", "0.00")]
+    assert broker.get_account().buying_power == 0.0
+    ib.account_values = others + [("BuyingPower", "USD", "0.00"), ("AvailableFunds", "USD", "-1200.50")]
+    assert broker.get_account().buying_power == 0.0
+    ib.account_values = others + [("AvailableFunds", "USD", "-1200.50")]
+    assert broker.get_account().buying_power == pytest.approx(-1200.5)
+    ib.account_values = others
+    acc = broker.get_account()
+    assert acc.buying_power is None and acc.equity > 0 and in_account_currency(acc)["buying_power"] is None
 
 
 def test_ibkrs_own_exchange_rate_is_used_when_it_sends_one(broker):
@@ -866,6 +932,26 @@ def test_each_fill_carries_the_tag_of_the_order_it_filled(broker):
     for unset in (1.7976931348623157e308, float("nan"), None):                # IBKR's "unset" number, NaN, none
         item.commissionReport = SimpleNamespace(commission=unset)
         assert broker.get_fills("AAPL")[0].commission == 0.0
+
+
+def test_a_fee_reported_late_is_read_from_the_copy_of_the_execution_ib_async_puts_it_on(broker):
+    """ib_async answers every request for the executions with copies that have no fee, and puts IBKR's commission
+    report, when it comes, on the one it made when it first heard of the execution."""
+    from ib_async import CommissionReport, Contract, Execution, Fill as IbFill
+
+    def copy(exec_id, fee=0.0):
+        when = dt.datetime(2026, 9, 3, 15, 0, tzinfo=dt.timezone.utc)
+        return IbFill(Contract(symbol="AAPL"),
+                      Execution(execId=exec_id, orderId=7, side="BOT", shares=10.0, price=12.5, time=when),
+                      CommissionReport(execId=exec_id, commission=fee), when)
+
+    async def executions(wanted):
+        return [copy("x.1"), copy("x.2"), copy("x.3", fee=0.5)]
+
+    ib = broker._session.ib
+    ib.reqExecutionsAsync = executions
+    ib.fills = lambda: [copy("x.1", fee=1.25), copy("x.2")]                    # the second one's hasn't come yet
+    assert [f.commission for f in broker.get_fills("AAPL")] == [1.25, 0.0, 0.5]
 
 
 def test_executions_that_cant_be_read_raise_rather_than_read_as_none(broker):
@@ -1027,6 +1113,22 @@ class IbOrders:
         self._log(trade, status)
 
 
+def test_the_orders_of_the_logins_other_accounts_are_left_out(broker):
+    orders = IbOrders(broker._session.ib)
+    for symbol in ("AAA", "BBB", "CCC"):
+        broker.place_order(OrderRequest(symbol=symbol, side=Side.LONG, quantity=5, order_type=OrderType.LIMIT,
+                                        limit_price=10.0))
+    assert [t.order.account for t in orders.book.values()] == ["DU111111"] * 3
+    orders.book[2].order.account, orders.book[3].order.account = "DU222222", ""
+    for status in ("WORKING", None):
+        assert [o.symbol for o in broker.list_orders(status)] == ["AAA", "CCC"]     # one that names none is kept
+    for oid in (1, 2, 3):
+        orders.status(oid, "Filled", 5, 10.0)
+    assert [o.symbol for o in broker.list_orders("FILLED")] == ["AAA", "CCC"]
+    broker.account_id = ""                                                      # not known which one is connected
+    assert [o.symbol for o in broker.list_orders("FILLED")] == ["AAA", "BBB", "CCC"]
+
+
 def _resting_stop(broker, qty=10, price=98.5):
     return broker.place_order(OrderRequest(symbol="AAA", side=Side.SHORT, quantity=qty, order_type=OrderType.STOP,
                                            stop_price=price, tif=TimeInForce.GTC, is_entry=False,
@@ -1081,6 +1183,24 @@ def test_an_orders_fills_carry_the_commission_ibkr_reported_and_the_order_their_
     assert broker.get_order(res.order_id).commission == pytest.approx(1.0)
     del first.commissionReport, second.commissionReport                        # none yet: no fee, not an error
     assert broker.get_order(res.order_id).commission == 0.0
+
+
+def test_an_orders_fills_carry_the_time_they_were_made(broker):
+    orders = IbOrders(broker._session.ib)
+    res = _resting_stop(broker)
+    made = dt.datetime(2026, 9, 3, 15, 0, 7, tzinfo=dt.timezone.utc)
+    for _ in range(3):
+        orders.fill(1, 2.0, 98.4)
+    heard_live, heard_late, asked_for = orders.book[1].fills
+    for f in (heard_live, heard_late, asked_for):
+        f.execution.time = made                                                # IBKR's own, in whole seconds
+    heard_live.time = made + dt.timedelta(seconds=0.4)                         # ib_async's: when the report came in
+    heard_late.time = made + dt.timedelta(hours=2)                             # the Gateway was cut off meanwhile
+    asked_for.time = made
+    orders.fill(1, 4.0, 98.4)                                                  # one that says neither: read just now
+    got = [f.ts for f in broker.get_order(res.order_id).fills]
+    assert got[:3] == [heard_live.time, made, made]
+    assert (dt.datetime.now(dt.timezone.utc) - got[3]).total_seconds() < 60
 
 
 def test_a_refusal_naming_no_state_is_no_cancel_but_ibkrs_202_is(broker):

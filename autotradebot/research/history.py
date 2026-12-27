@@ -76,7 +76,7 @@ class IntradayHistory:
         only what isn't on disk. One request brings a session and the four before it, so a stock
         in play on scattered days costs about a request a day, and a run of days far fewer.
         A session IBKR had nothing for is asked for once and remembered, not on every replay -
-        but a request that timed out is asked again next time.
+        but a request that timed out, or that IBKR refused, is asked again next time.
 
         IBKR answers a request for past candles far more slowly than one for the latest (measured:
         seconds each, and some time out), so ``budget_s`` caps how long one call downloads, the

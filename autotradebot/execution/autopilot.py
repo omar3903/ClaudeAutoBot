@@ -23,13 +23,16 @@ It holds no broker or DB handles of its own; it drives the engine.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import math
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from .. import secrets_store
 from ..core.eventbus import BUS
+from ..persistence.repository import SESSION_WAIT, UNCONFIRMED, WAITING_GATES
 from ..scanner.noise import LABELS as NOISE_LABELS
 from ..research.journal import DRIFT_R, MIN_LIVE
 from ..research.significance import SPEED_LIMIT
@@ -74,6 +77,70 @@ def _loser_scope(value: Any) -> str:
     return value if value in LOSER_SCOPES else "day"
 
 
+#: the limits the dashboard may set as whole numbers, each with the least it may be. The most comes from
+#: config.yaml (autopilot.ceilings, or the limit's own value there when that is higher) - never from the dashboard
+WHOLE_LIMITS = {"max_auto_positions": 0, "max_auto_trades_per_day": 0, "max_per_strategy": 1, "max_new_per_cycle": 1,
+                "rolling_loss_sessions": 1}
+#: the loss stops, in % of equity: with a ceiling the dashboard can't raise one past it or switch it off (0)
+LOSS_LIMITS = ("max_daily_loss_pct", "rolling_loss_pct")
+#: the ceilings when the config names none (config.py AutopilotCeilings says the same)
+CEILINGS = {"max_auto_positions": 10, "max_auto_trades_per_day": 20, "max_per_strategy": 10, "max_new_per_cycle": 10,
+            "max_daily_loss_pct": 5.0, "rolling_loss_pct": 5.0, "rolling_loss_sessions": 20}
+#: the widest a loss stop may be with no ceiling (autopilot.ceilings.<name>: 0), in % of equity; 0 = off then
+LOSS_PCT_MAX = 50.0
+#: the limits by the names the dashboard shows, for the note a value out of range gets
+LIMIT_NAMES = {"max_auto_positions": "open positions", "max_auto_trades_per_day": "entries a day",
+               "max_per_strategy": "positions per setup", "max_new_per_cycle": "new entries per scan cycle",
+               "rolling_loss_sessions": "sessions the several-session stop looks back over",
+               "max_daily_loss_pct": "the daily loss stop", "rolling_loss_pct": "the several-session loss stop"}
+#: the other numbers a save may name: the least and the most each may be, and what it is called in a note
+NUMBERS = {"min_confidence": (0.0, 1.0, "minimum confidence for day trades"),
+           "min_swing_confidence": (0.0, 1.0, "minimum confidence for swing trades"),
+           "min_reward_risk": (1.0, 10.0, "minimum reward:risk"),
+           "max_gross_exposure_pct": (10.0, 100.0, "largest % of the trading capital in positions"),
+           "max_giveback_pct": (0.0, 100.0, "% of the day trades' gain that may be given back"),
+           "replay_loser_r": (0.0, 1.0, "average loss that marks a setup as losing in the replay"),
+           "model_min_p": (0.5, 0.9, "least odds the learned model must give a play")}
+
+
+def _whole(value: Any) -> Optional[int]:
+    """A whole number as the dashboard or a saved file gives it - 3, or 3.0 - or None: true / false, a
+    fraction, text and nothing at all are not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf")) or value != int(value)):
+        return None
+    return int(value)
+
+
+def _number(value: Any) -> Optional[float]:
+    """A finite number, or None (true / false are not numbers here)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:                       # a whole number with more digits than a float can hold
+        return None
+    return value if value == value and value not in (float("inf"), float("-inf")) else None
+
+
+def _iso_day(value: Any) -> str:
+    """A saved session date, as YYYY-MM-DD - "" when it isn't one."""
+    try:
+        return dt.date.fromisoformat(str(value)).isoformat() if value else ""
+    except ValueError:
+        return ""
+
+
+def _moment(value: Any) -> Optional[dt.datetime]:
+    """A saved or recorded time (ISO text; naive = UTC, as the database keeps it), aware - None when it isn't one."""
+    try:
+        at = dt.datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+    return at.replace(tzinfo=dt.timezone.utc) if at is not None and at.tzinfo is None else at
+
+
 def _setup_list(value: Any) -> List[str]:
     """The setups Autopilot may take, by strategy key, each once; not a list = none named (every setup)."""
     if not isinstance(value, (list, tuple)):
@@ -102,6 +169,9 @@ class AutoPilot:
         self.max_new_per_cycle: int = max(1, int(getattr(cfg, "max_new_per_cycle", 1)))   # as configure() allows
         self.cooldown_after_loss: bool = bool(getattr(cfg, "cooldown_after_loss", True))
         self.max_daily_loss_pct: float = float(getattr(cfg, "max_daily_loss_pct", 2.0))
+        self.daily_loss_counts_open: bool = bool(getattr(cfg, "daily_loss_counts_open", True))
+        self.rolling_loss_pct: float = float(getattr(cfg, "rolling_loss_pct", 0.0))
+        self.rolling_loss_sessions: int = max(1, int(getattr(cfg, "rolling_loss_sessions", 5)))
         self.max_giveback_pct: float = float(getattr(cfg, "max_giveback_pct", 30.0))
         self.giveback_floor_pct: float = float(getattr(cfg, "giveback_floor_pct", 0.25))
         self.max_gross_exposure_pct: float = _exposure_pct(getattr(cfg, "max_gross_exposure_pct", 100.0))
@@ -135,14 +205,55 @@ class AutoPilot:
         self._count_today: int = 0
         self._last_reason: Dict[str, str] = {}  # play_id -> why skipped (for the UI)
         self._blocked_note: str = ""
-        self._unread: bool = False              # its open trades couldn't be read on the last try (_skip_pass)
+        self._unread: str = ""                  # what couldn't be read on the last try, in words (_skip_pass)
         self._loss_stop_day: str = ""           # the session the daily loss limit was reached on
         self._loss_stop_reason: str = ""        # ...and why, in the words of daily_loss_reason, for the status strip
-        self._peak_realized: float = 0.0        # the best the day trades' realized P/L has been today
+        #: the several-session stop: the session it was reached on ("" = not stopped) and why. It holds across
+        #: sessions and restarts until the owner re-arms Autopilot (rearm)
+        self._rolling_stop_day: str = ""
+        self._rolling_stop_reason: str = ""
+        #: the first session the several-session stop counts, set by a re-arm ("" = as far back as it looks): the
+        #: losses that stopped it are not counted against it again. A re-arm on the day it stopped sets the next
+        #: session - no entries before then
+        self._rolling_from: str = ""
+        #: ...and the moment of a re-arm made on a later day: entries resume at once, so what closed before the click,
+        #: that morning's losses too, is part of what the owner has just accepted. None = that whole session counts
+        self._rolling_since: Optional[dt.datetime] = None
+        self._rolling: tuple = (float("-inf"), 0.0)    # (monotonic time read, realized P/L over the sessions counted)
+        self._open_loss: tuple = (float("-inf"), 0.0)  # (monotonic time read, what the open positions lost today)
+        #: what that reading couldn't measure as it should, in words (engine.open_losses_note), since when it has said
+        #: so (monotonic), and the last one logged
+        self._open_loss_note: str = ""
+        self._open_loss_seen: tuple = ("", 0.0)
+        self._open_loss_said: str = ""
+        #: what the last save's limits were brought to, and why - for its answer (engine.set_autopilot) and the
+        #: dashboard (status) - and what saved limits were brought to at the start, by limit: those numbers were the
+        #: owner's own, so each stays, through restarts too, until the owner saves that limit again
+        self._limit_notes: List[str] = []
+        self._start_notes: Dict[str, str] = {}
+        #: the first refusal of each play this session (gate key, reason, how the play stood), waiting to be saved
+        #: on its play row, and the plays whose first refusal is saved or noted already (_note_first)
+        self._first_pending: Dict[str, Dict[str, Any]] = {}
+        self._first_tries: Dict[str, int] = {}
+        self._first_noted: set[str] = set()
+        #: the plays noted only as not confirmed yet, or as waiting for the regular session: the first other refusal
+        #: takes the place
+        self._first_waiting: set[str] = set()
+        #: the best the day trades' realized P/L has been today, by the account it was made in (_account_key) - and one
+        #: an older version saved without its account, until today's trades say whether it is this one's (_claim_peak)
+        self._peaks: Dict[str, float] = {}
+        self._peak_unowned: float = 0.0
         self._realized: tuple = (float("-inf"), 0.0)   # (monotonic time read, realized P/L today)
         self._realized_day: float = 0.0         # ...the day trades' part of it, read with it (the give-back rule's)
         #: today's closed trades by setup, read with the realized P/L above (_realized_today)
         self._tally: List[Dict[str, Any]] = []
+        #: whose figures all of these are - the venue orders went to and the account connected there, noted with the
+        #: first read (_follow_account). The lock: the scan thread's pass and the dashboard's reads each may be the
+        #: first to find the account changed, or be reading the trades of the one before as it does
+        self._figures_of: Optional[tuple] = None
+        self._figures_lock = threading.Lock()
+        #: the account the entry being sent was judged for (still_judged_for), while it is
+        self._sending_for: Optional[tuple] = None
         self._entries_at: List[float] = []      # monotonic times of the latest entries, for the per-cycle cap
         #: (monotonic time read, {strategy: replayed record}) - the dashboard's rows share one read (_board_record)
         self._record_cache: Optional[tuple] = None
@@ -166,9 +277,19 @@ class AutoPilot:
             "max_new_per_cycle": self.max_new_per_cycle,
             "cooldown_after_loss": self.cooldown_after_loss,
             "max_daily_loss_pct": self.max_daily_loss_pct,
+            "daily_loss_counts_open": self.daily_loss_counts_open,
+            "rolling_loss_pct": self.rolling_loss_pct,
+            "rolling_loss_sessions": self.rolling_loss_sessions,
+            "limit_notes": dict(self._start_notes),
+            "rolling_stop_day": self._rolling_stop_day,
+            "rolling_stop_reason": self._rolling_stop_reason,
+            "rolling_from": self._rolling_from,
+            "rolling_since": self._rolling_since.isoformat() if self._rolling_since else "",
             "max_giveback_pct": self.max_giveback_pct,
-            # the day trades' peak - under a key of its own: a peak saved as "peak_realized" counted swing trades too
-            "peak_day_realized": self._peak_realized,
+            # the day trades' peak of each account orders went to today - "peak_day_realized" was the key while it was
+            # kept without its account: only one of those still waiting to be told whose it is goes back under it
+            "day_peaks": dict(self._peaks),
+            "peak_day_realized": self._peak_unowned,
             "loss_stop_day": self._loss_stop_day,
             "loss_stop_reason": self._loss_stop_reason,
             "max_gross_exposure_pct": self.max_gross_exposure_pct,
@@ -201,15 +322,37 @@ class AutoPilot:
         if isinstance(d.get("strategies"), list):
             self.strategies = _setup_list(d["strategies"])
         for k in ("min_confidence", "min_swing_confidence", "min_reward_risk", "max_gross_exposure_pct",
-                  "max_daily_loss_pct", "max_giveback_pct"):
-            if isinstance(d.get(k), (int, float)):
+                  "max_giveback_pct"):
+            if _number(d.get(k)) is not None:
                 setattr(self, k, float(d[k]))
+        self.min_confidence = max(0.0, min(1.0, self.min_confidence))
+        self.min_swing_confidence = max(0.0, min(1.0, self.min_swing_confidence))
+        self.min_reward_risk = max(1.0, self.min_reward_risk)
+        self.max_giveback_pct = max(0.0, min(100.0, self.max_giveback_pct))
         self.max_gross_exposure_pct = _exposure_pct(self.max_gross_exposure_pct)
-        for k in ("max_auto_positions", "max_auto_trades_per_day",
-                  "max_per_strategy", "max_new_per_cycle", "min_confirmations", "min_minutes_to_close"):
-            if isinstance(d.get(k), int):
-                setattr(self, k, int(d[k]))
-        self.max_new_per_cycle = max(1, self.max_new_per_cycle)          # as configure() allows
+        for k in ("min_confirmations", "min_minutes_to_close"):
+            if _whole(d.get(k)) is not None:
+                setattr(self, k, _whole(d[k]))
+        self.min_confirmations = max(1, min(10, self.min_confirmations))
+        self.min_minutes_to_close = max(0, min(120, self.min_minutes_to_close))
+        # the limits, held to their ranges: a saved value past its ceiling is brought to it, and said - in the log
+        # here, and on the dashboard (status: limit_notes) - rather than trusted because a file holds it. The next
+        # save of anything writes the lowered value, so what an earlier start said comes back from the file with it
+        said, lowered = d.get("limit_notes"), self._set_limits(d, saved=True)
+        said = {k: str(v) for k, v in said.items() if k in LIMIT_NAMES} if isinstance(said, dict) else {}
+        self._start_notes = {**said, **lowered}
+        for note in lowered.values():
+            log.warning("autopilot: %s", note)
+        if "daily_loss_counts_open" in d:
+            self.daily_loss_counts_open = bool(d["daily_loss_counts_open"])
+        # the several-session stop holds across sessions and restarts, until it is re-armed
+        # (a saved value that isn't a date: the stop still holds - from today, so it can be re-armed - and a
+        # "counts from" that can't be read is dropped rather than left to block entries for good)
+        stopped_on = str(d.get("rolling_stop_day") or "")
+        self._rolling_stop_day = stopped_on and (_iso_day(stopped_on) or clock.session_date().isoformat())
+        self._rolling_stop_reason = str(d.get("rolling_stop_reason") or "") if self._rolling_stop_day else ""
+        self._rolling_from = _iso_day(d.get("rolling_from"))
+        self._rolling_since = _moment(d.get("rolling_since"))
         if isinstance(d.get("skip_noise"), list):
             self.skip_noise = [str(n) for n in d["skip_noise"] if str(n) in NOISE_LABELS]
         if "cooldown_after_loss" in d:
@@ -239,7 +382,10 @@ class AutoPilot:
                              if isinstance(counted, dict) else {})
             sent = d.get("sent_today")
             self._sent_today = int(sent) if isinstance(sent, int) else self._count_today
-            self._peak_realized = float(d.get("peak_day_realized", 0.0) or 0.0)
+            peaks = d.get("day_peaks")
+            self._peaks = ({str(k): float(v) for k, v in peaks.items() if _number(v) is not None}
+                           if isinstance(peaks, dict) else {})
+            self._peak_unowned = _number(d.get("peak_day_realized")) or 0.0
             # stopped for the day stays stopped through a restart
             if d.get("loss_stop_day") == self._day:
                 self._loss_stop_day = self._day
@@ -247,61 +393,43 @@ class AutoPilot:
 
     # ------------------------------------------------------------------ #
     def configure(self, **kw: Any) -> Dict[str, Any]:
-        """Update the live knobs from the UI. Unknown keys are ignored."""
+        """Update the live knobs from the UI. Unknown keys are ignored. A save that leaves no kind of trade to take
+        is refused (ValueError, in words for the owner) before anything changes: keeping the kinds it had would go
+        on taking what the owner has just unticked."""
+        tt = kw.get("trade_types")
+        if tt is not None:
+            clean = [str(x).upper() for x in tt if str(x).upper() in TRADE_TYPES] if isinstance(tt, list) else []
+            if not clean:
+                raise ValueError("Autopilot needs at least one kind of trade to take - day trades, swing trades or "
+                                 "pairs. Nothing was changed. To take none, turn Autopilot off.")
+            self.trade_types = clean
         if "enabled" in kw:
             self.enabled = bool(kw["enabled"])
         if "dry_run" in kw:
             self.dry_run = bool(kw["dry_run"])
-        tt = kw.get("trade_types")
-        if isinstance(tt, list):
-            clean = [str(x).upper() for x in tt if str(x).upper() in TRADE_TYPES]
-            if clean:
-                self.trade_types = clean
         if isinstance(kw.get("strategies"), list):
             self.strategies = _setup_list(kw["strategies"])
-        if isinstance(kw.get("min_confidence"), (int, float)):
-            self.min_confidence = max(0.0, min(1.0, float(kw["min_confidence"])))
-        if isinstance(kw.get("min_swing_confidence"), (int, float)):
-            self.min_swing_confidence = max(0.0, min(1.0, float(kw["min_swing_confidence"])))
-        if isinstance(kw.get("min_reward_risk"), (int, float)):
-            self.min_reward_risk = max(1.0, float(kw["min_reward_risk"]))
-        if isinstance(kw.get("max_auto_positions"), int):
-            self.max_auto_positions = max(0, int(kw["max_auto_positions"]))
-        if isinstance(kw.get("max_auto_trades_per_day"), int):
-            self.max_auto_trades_per_day = max(0, int(kw["max_auto_trades_per_day"]))
-        if isinstance(kw.get("max_per_strategy"), int):
-            self.max_per_strategy = max(1, int(kw["max_per_strategy"]))
-        if isinstance(kw.get("max_new_per_cycle"), int):
-            self.max_new_per_cycle = max(1, int(kw["max_new_per_cycle"]))
+        # the limits, held to their ranges - the ceilings are config.yaml's, never the dashboard's (_set_limits)
+        self._limit_notes = list(self._set_limits(kw).values()) + self._set_numbers(kw)
+        self._start_notes = {k: v for k, v in self._start_notes.items() if kw.get(k) is None}   # not saved again yet
+        if "daily_loss_counts_open" in kw:
+            self.daily_loss_counts_open = bool(kw["daily_loss_counts_open"])
         if "cooldown_after_loss" in kw:
             self.cooldown_after_loss = bool(kw["cooldown_after_loss"])
         if "require_proven" in kw:
             self.require_proven = bool(kw["require_proven"])
-        if isinstance(kw.get("max_gross_exposure_pct"), (int, float)):
-            self.max_gross_exposure_pct = _exposure_pct(kw["max_gross_exposure_pct"])
-        limits = (self.max_daily_loss_pct, self.max_giveback_pct)
-        if isinstance(kw.get("max_daily_loss_pct"), (int, float)):
-            self.max_daily_loss_pct = max(0.0, min(50.0, float(kw["max_daily_loss_pct"])))
-        if isinstance(kw.get("max_giveback_pct"), (int, float)):
-            self.max_giveback_pct = max(0.0, min(100.0, float(kw["max_giveback_pct"])))
-        if (self.max_daily_loss_pct, self.max_giveback_pct) != limits:
-            # the one thing that lifts a stop before the next session: the owner moving a limit. The next pass
-            # judges the day by the limits as they are now, and stops it again if they still hold
-            self._loss_stop_day = self._loss_stop_reason = ""
+        # (moving a loss limit lifts no stop already reached: the session it stopped stays stopped, and the new
+        # limit is what the next session is judged by - a stop that a click lifts in the heat of a bad day is none)
         if isinstance(kw.get("min_confirmations"), int):
             self.min_confirmations = max(1, min(10, int(kw["min_confirmations"])))
         if "confirm_on_new_candle" in kw:
             self.confirm_on_new_candle = bool(kw["confirm_on_new_candle"])
         if "skip_replay_losers" in kw:
             self.skip_replay_losers = _loser_scope(kw["skip_replay_losers"])
-        if isinstance(kw.get("replay_loser_r"), (int, float)):
-            self.replay_loser_r = max(0.0, min(1.0, float(kw["replay_loser_r"])))
         if isinstance(kw.get("min_minutes_to_close"), int):
             self.min_minutes_to_close = max(0, min(120, int(kw["min_minutes_to_close"])))
         if "model_mode" in kw:
             self.model_mode = _mode(kw["model_mode"])
-        if isinstance(kw.get("model_min_p"), (int, float)):
-            self.model_min_p = min(0.9, max(0.5, float(kw["model_min_p"])))
         if isinstance(kw.get("skip_noise"), list):
             self.skip_noise = [str(n) for n in kw["skip_noise"] if str(n) in NOISE_LABELS]
         self._record_cache = self._pass_cache = None   # the records are over the trades these settings would take
@@ -309,6 +437,149 @@ class AutoPilot:
         self.bus.publish("autopilot.config", **self.status())
         log.info("autopilot reconfigured: %s", self.status())
         return self.status()
+
+    # ---- the limits' ranges ------------------------------------------------ #
+    def _ceiling(self, name: str) -> float:
+        """The most a limit may be set to from the dashboard or a saved file: autopilot.ceilings in config.yaml - or
+        the limit's own value there when that is higher, the file being the owner's word either way. For a loss
+        stop, 0 = no ceiling (the stop may be widened to LOSS_PCT_MAX or switched off): the ceiling set to 0, or
+        the stop itself off in config.yaml."""
+        ceiling = float(getattr(getattr(self.cfg, "ceilings", None), name, CEILINGS[name]) or 0.0)
+        own = float(getattr(self.cfg, name, 0.0) or 0.0)
+        if name in LOSS_LIMITS and (ceiling <= 0 or (hasattr(self.cfg, name) and own <= 0)):
+            return 0.0
+        return max(ceiling, own)
+
+    def limit_ranges(self) -> Dict[str, Dict[str, float]]:
+        """Each limit's least and most, for the dashboard's form - the server holds every save to them whatever the
+        form allows."""
+        out: Dict[str, Dict[str, float]] = {}
+        for name, least in WHOLE_LIMITS.items():
+            out[name] = {"min": least, "max": int(self._ceiling(name))}
+        for name in LOSS_LIMITS:
+            most = self._ceiling(name)
+            out[name] = {"min": 0.05 if most > 0 else 0.0, "max": most or LOSS_PCT_MAX}
+        return out
+
+    def _set_limits(self, given: Dict[str, Any], saved: bool = False) -> Dict[str, str]:
+        """Take the limits named in ``given`` (a save from the dashboard, or - ``saved`` - the runtime file), each
+        held to its range. Returns what was changed on the way and why, in plain words by limit: a value that isn't a
+        number is left out, one out of range is brought to the nearest the range allows - for a loss stop asked to be
+        off (0) under a ceiling, the ceiling: the loosest it may be."""
+        notes: Dict[str, str] = {}
+        where = "config.yaml (autopilot.ceilings.{})"
+        whose = "The saved" if saved else "The"
+        for name, least in WHOLE_LIMITS.items():
+            if name not in given or given[name] is None:
+                continue
+            value, most = _whole(given[name]), int(self._ceiling(name))
+            if value is None:
+                notes[name] = (f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a whole number - "
+                               f"it stays {getattr(self, name)}")
+                continue
+            kept = max(least, min(most, value))
+            if kept != value:
+                notes[name] = (f"{whose} {LIMIT_NAMES[name]} of {value} is outside {least}-{most} - set to {kept}. "
+                               f"The most comes from {where.format(name)}, not from the dashboard")
+            setattr(self, name, kept)
+        for name in LOSS_LIMITS:
+            if name not in given or given[name] is None:
+                continue
+            value, most = _number(given[name]), self._ceiling(name)
+            if value is None:
+                notes[name] = (f"{whose} value for {LIMIT_NAMES[name]} ({given[name]!r}) isn't a number - "
+                               f"it stays {getattr(self, name):g}%")
+                continue
+            if most <= 0:                       # no ceiling: as wide as LOSS_PCT_MAX, and 0 switches it off
+                kept = max(0.0, min(LOSS_PCT_MAX, value))
+            elif value <= 0:
+                kept = most
+                notes[name] = (f"{LIMIT_NAMES[name][0].upper() + LIMIT_NAMES[name][1:]} can't be switched off from "
+                               f"the dashboard - set to {most:g}% of equity, the widest {where.format(name)} allows "
+                               "(0 there lifts the ceiling)")
+            else:
+                kept = max(0.05, min(most, value))
+                if kept != value:
+                    notes[name] = (f"{whose} {LIMIT_NAMES[name]} of {value:g}% is outside 0.05-{most:g}% - set to "
+                                   f"{kept:g}%. The most comes from {where.format(name)}, not from the dashboard")
+            setattr(self, name, kept)
+        return notes
+
+    def _set_numbers(self, given: Dict[str, Any]) -> List[str]:
+        """Take the NUMBERS named in a save, each held to its range. Returns what was changed on the way, in plain
+        words. A value that isn't a finite number is left out: saved, an infinite one would leave the dashboard's
+        state and its live feed impossible to write."""
+        notes = []
+        for name, (least, most, called) in NUMBERS.items():
+            if given.get(name) is None:
+                continue
+            value = _number(given[name])
+            if value is None:
+                notes.append(f"The value for the {called} ({given[name]!r}) isn't a number - "
+                             f"it stays {getattr(self, name):g}")
+                continue
+            kept = max(least, min(most, value))
+            if kept != value:
+                notes.append(f"The {called} can't be {value:g} - set to {kept:g} (its range is {least:g}-{most:g})")
+            setattr(self, name, kept)
+        return notes
+
+    # ---- the several-session stop: re-armed by the owner -------------------- #
+    def rearm(self) -> Dict[str, Any]:
+        """The owner's word that Autopilot may take entries again after the several-session loss stop. The losses
+        that stopped it are not counted against it again. Re-armed on the day it stopped, entries resume with the
+        next session - like the daily stop, it is not lifted the same day - and the stop counts from there; re-armed
+        on a later day, at once, and the stop counts what closes after the click: a loss closed earlier that day
+        would otherwise stop it again on the next pass, or use up part of the new allowance."""
+        self._roll_day()
+        if not self._rolling_stop_day:
+            return {"ok": False, "reason": "Autopilot isn't stopped by the several-session loss stop - "
+                                           "there is nothing to re-arm."}
+        today = clock.session_date()
+        same_day = self._rolling_stop_day >= today.isoformat()
+        start = clock.next_trading_day(today) if same_day else today
+        self._rolling_from = start.isoformat()
+        self._rolling_since = None if same_day else clock.now_ny()
+        self._rolling_stop_day = self._rolling_stop_reason = ""
+        self._rolling = (float("-inf"), 0.0)
+        self._persist()
+        self.publish_status()
+        log.warning("autopilot re-armed by the owner after the several-session loss stop - it counts from %s",
+                    self._rolling_since or self._rolling_from)
+        if same_day:
+            note = (f"It stopped today, so entries resume with the next session ({start.isoformat()}); the "
+                    f"several-session loss stop counts afresh from {start.isoformat()}.")
+        else:
+            # today's losses can be past the daily limit as well - a stop of its own, which this doesn't lift
+            held = self._loss_stop_reason if self.stopped_for_the_day else self.daily_loss_reason(self._equity())
+            note = (("Entries resume now" if not held else
+                     f"The stop for the day still holds - {held} - so entries resume with the next session")
+                    + "; the several-session loss stop counts only what closes from now on.")
+        note = "Autopilot is re-armed. " + note
+        return {"ok": True, "note": note}
+
+    @property
+    def rolling_stopped(self) -> bool:
+        return bool(self._rolling_stop_day)
+
+    def entries_stopped(self) -> str:
+        """Why Autopilot takes no entries right now, if a loss stop holds: the several-session stop (until it is
+        re-armed, or until the session a same-day re-arm resumes in) or the stop for the day. "" when none does.
+        The stops are judged in consider(), after each scan; this only reads where they stand - for whatever
+        else enters on Autopilot's behalf (the pair desk)."""
+        self._roll_day()
+        if self.rolling_stopped:
+            return self._rolling_stop_reason or "the several-session loss stop was reached"
+        if self.stopped_for_the_day:
+            return self._loss_stop_reason or "the daily loss limit or the give-back rule was reached"
+        return self._rearm_wait()
+
+    def _rearm_wait(self) -> str:
+        """Why no entries yet after a re-arm made on the day the stop was reached, if that still holds."""
+        if self._rolling_from and clock.session_date().isoformat() < self._rolling_from:
+            return (f"re-armed after the several-session loss stop on the day it was reached - entries resume "
+                    f"with the session of {self._rolling_from}")
+        return ""
 
     # ------------------------------------------------------------------ #
     def _roll_day(self) -> None:
@@ -322,16 +593,22 @@ class AutoPilot:
                 self._count_by_kind = {}
                 self._counted = {}
                 self._sent_today = 0
-            self._peak_realized = 0.0
+            self._peaks, self._peak_unowned = {}, 0.0
             # yesterday's figures aren't today's: a read of today's trades that fails keeps the last figures read
             # (_realized_today), and yesterday's loss would stop the new session. The time first: a reader on
             # another thread that finds it reads afresh
             self._realized = (float("-inf"), 0.0)
             self._realized_day, self._tally = 0.0, []
             self._loss_stop_day = self._loss_stop_reason = ""   # a new session starts unstopped
+            self._open_loss, self._open_loss_note, self._open_loss_said = (float("-inf"), 0.0), "", ""
             self._acted.clear()
             self._refused.clear()
             self._last_reason.clear()
+            # a new session: every play's first refusal is noted afresh
+            self._first_noted.clear()
+            self._first_waiting.clear()
+            self._first_pending.clear()
+            self._first_tries.clear()
 
     def settings_changed(self) -> None:
         """Something changed while the app runs - the day/swing split, the trading capital, the filters,
@@ -343,6 +620,62 @@ class AutoPilot:
         self._refused.clear()
         self._last_reason.clear()
         self._record_cache = self._pass_cache = None   # the rows read the records afresh too - a new replay lands here
+
+    def _follow_account(self) -> tuple:
+        """The loss stops are judged on the closed trades of the account orders go to, against its equity, and the
+        figures read are kept for up to a minute: orders sent to another account since, they are the money of the
+        one before, and are dropped, so the new account's are read. Asked before each of them is, so it doesn't matter
+        who asks first after a switch - or in the middle of one. The day's best gain, which the give-back rule
+        measures against, is kept by its account (_peaks). A stop already reached stands: it is the owner's to re-arm,
+        or the next session's to lift. Returns the account the figures are of now."""
+        with self._figures_lock:
+            was, here = self._figures_of, self._trading_account()
+            if was != here:
+                self._figures_of = here
+                if was is not None:
+                    self._rolling = self._realized = self._open_loss = (float("-inf"), 0.0)
+                    self._realized_day, self._tally = 0.0, []
+                    self._open_loss_note = self._open_loss_said = ""
+            return here
+
+    def _trading_account(self) -> tuple:
+        """The venue orders go to, and the account connected there (None: none known yet, or none to tell apart)."""
+        venue = getattr(self.engine, "_venue", None)
+        return venue, (getattr(getattr(self.engine, "repo", None), "accounts", None) or {}).get(venue)
+
+    def _account_read(self) -> Optional[tuple]:
+        """The account orders go to (_trading_account), once the engine's account snapshot is of it. None from a
+        switch until the new account has been read: its trades would be judged against the equity of the one before."""
+        current = getattr(self.engine, "account_is_current", None)
+        return None if callable(current) and not current() else self._trading_account()
+
+    def still_judged_for(self) -> bool:
+        """Whether orders still go to the account Autopilot judged the entry it is sending for. The entry waits for a
+        switch under way (engine.approve_play), and what it passed - the loss stops, the caps - was the other's."""
+        return self._sending_for in (None, self._account_read())
+
+    @staticmethod
+    def _account_key(of: tuple) -> str:
+        """The name the day's best gain of an account is kept under, in the runtime file too: its venue, and the end
+        of its number where one is known."""
+        return f"{of[0] or ''} {secrets_store.mask(of[1])}".strip()
+
+    def _best_today(self) -> float:
+        """The best the day trades' realized P/L has been today in the account orders go to."""
+        return self._peaks.get(self._account_key(self._trading_account()), 0.0)
+
+    def _claim_peak(self, ours: bool) -> None:
+        """Settle a best gain saved without its account, once today's closed trades have been read: when they were
+        all closed in this account (``ours``) it was made here; otherwise there is no telling whose it is, and it is
+        dropped - measured against another account's best, trades that lost nothing would read as giving it back. An
+        IBKR account not known yet leaves it waiting."""
+        venue, account = here = self._trading_account()
+        if not self._peak_unowned or (account is None and str(venue or "").startswith("ibkr")):
+            return
+        if ours:
+            key = self._account_key(here)
+            self._peaks[key] = max(self._peaks.get(key, 0.0), self._peak_unowned)
+        self._peak_unowned = 0.0
 
     def publish_status(self) -> None:
         """Tell the dashboard what Autopilot is set to and holds - without saving or logging anything."""
@@ -455,10 +788,24 @@ class AutoPilot:
             "max_new_per_cycle": self.max_new_per_cycle,
             "cooldown_after_loss": self.cooldown_after_loss,
             "max_daily_loss_pct": round(self.max_daily_loss_pct, 2),
+            "daily_loss_counts_open": self.daily_loss_counts_open,
+            "open_losses": round(self._open_losses(), 2),
+            "open_losses_note": self._open_loss_note,                # read by the line above
+            "rolling_loss_pct": round(self.rolling_loss_pct, 2),
+            "rolling_loss_sessions": self.rolling_loss_sessions,
+            "rolling_stop": self.rolling_stopped,
+            "rolling_stop_reason": self._rolling_stop_reason if self.rolling_stopped else "",
+            "rolling_stop_day": self._rolling_stop_day,
+            "rolling_from": self._rolling_from,
+            "rearm_wait": self._rearm_wait(),
+            "limit_ranges": self.limit_ranges(),
+            "limit_notes": [*self._start_notes.values(), *self._limit_notes],
+            "start_notes": list(self._start_notes.values()),
+            "practice_note": self._practice_note(),
             "max_giveback_pct": round(self.max_giveback_pct, 1),
             "realized_today": round(self._realized_today(), 2),
             "realized_day_trades": round(self._realized_day, 2),      # read by the line above
-            "peak_realized": round(self._peak_realized, 2),           # the day trades' best today
+            "peak_realized": round(self._best_today(), 2),            # the day trades' best today
             "daily_loss_stop": self.stopped_for_the_day,
             "daily_loss_reason": self._loss_stop_reason if self.stopped_for_the_day else "",
             "max_gross_exposure_pct": round(self.max_gross_exposure_pct, 1),
@@ -501,8 +848,9 @@ class AutoPilot:
         """What Autopilot is doing right now and why, in one line. The first state that holds wins: off;
         blocked (paper-only in Live); blind (no prices); stopped (the daily loss or give-back rule); done
         (the day's entries used); ceiling (the orders sent); full (every position taken); then, for each
-        kind of trade it takes, closed (day trades wait for the open), kind-full (the kind's share of the
-        day / swing split) or late (the last minutes before the close) - and while a kind is free, pacing
+        kind of trade it takes, closed (day trades wait for the open; on IBKR swing trades do too), kind-full
+        (the kind's share of the day / swing split) or late (the last minutes before the close) - and while a
+        kind is free, pacing
         (the per-cycle cap, with the seconds to the next entry) or taking. It only reads: status() runs on
         the web threads as well as the scan thread, which writes the counts and the entry times."""
         practice = not self.proof_required
@@ -511,7 +859,7 @@ class AutoPilot:
         def line(state: str, text: str, wait: float = 0.0) -> Dict[str, Any]:
             if state in self.RESUMING:
                 text += " · dry run: it places nothing" if self.dry_run else ""
-                text += " · unproven setups at practice size (a quarter of the risk)" if practice else ""
+                text += f" · unproven setups at practice size ({self._practice_note()})" if practice else ""
                 text += (" · skipping the replay losers: " + ", ".join(skipping)) if skipping else ""
             return {"state": state, "text": text, "next_entry_in_s": math.ceil(wait), "practice": practice,
                     "skipping": skipping}
@@ -524,9 +872,15 @@ class AutoPilot:
         blind = refused() if callable(refused) else ""
         if blind:
             return line("blind", "No entries: prices can't be read - " + blind)
+        if self.rolling_stopped:
+            return line("rolling-stop", "Stopped until you re-arm it: " + (
+                self._rolling_stop_reason or "the several-session loss stop was reached"))
         if self.stopped_for_the_day:
             return line("stopped", "Stopped for the day: " + (self._loss_stop_reason or "the daily loss limit or "
                                                                "the give-back rule was reached"))
+        waiting_on = self._rearm_wait()
+        if waiting_on:
+            return line("stopped", waiting_on[:1].upper() + waiting_on[1:])
         cap = self.max_auto_trades_per_day
         if self._count_today >= cap:
             back = self._sent_today - self._count_today
@@ -543,6 +897,8 @@ class AutoPilot:
             full = self._kind_full(tf, opens)
             if tf == DAY and not clock.is_market_open():
                 waiting.append(("closed", "day trades wait for the open"))
+            elif self._session_wait():
+                waiting.append(("closed", "swing trades wait for the open - on IBKR no stop can act before it"))
             elif full:
                 waiting.append(("kind-full", full))
             elif tf == DAY and self.min_minutes_to_close > 0 and clock.minutes_to_close() < self.min_minutes_to_close:
@@ -565,8 +921,16 @@ class AutoPilot:
         return line("taking", f"Taking {kinds} trades - {len(opens)} of {self.max_auto_positions} positions, "
                     f"{self._count_today} of {cap} entries today{rest}")
 
+    def _practice_note(self) -> str:
+        """What practice size comes to, in the engine's words (ResearchOps.practice_note)."""
+        note = getattr(self.engine, "practice_note", None)
+        try:
+            return str(note()) if callable(note) else "a quarter of the usual risk"
+        except Exception:  # noqa: BLE001
+            return "a quarter of the usual risk"
+
     def _today_by_setup(self) -> List[Dict[str, Any]]:
-        """Today's closed trades on the venue Autopilot trades on, by setup - taken by hand or by
+        """Today's closed trades on the account Autopilot trades on, by setup - taken by hand or by
         Autopilot: how many closed, how many won, their R and their P/L. Read with the realized P/L of the
         day, so once every REALIZED_CACHE_S."""
         self._realized_today()
@@ -574,11 +938,13 @@ class AutoPilot:
 
     # ------------------------------------------------------------------ #
     def _open_auto_trades(self) -> Optional[List[Dict[str, Any]]]:
-        """The open trades Autopilot entered, on the account orders go to. The ids it remembers cover
-        this run; after a restart the trade's own record says who took it (``entry_context.by``) -
-        otherwise every cap would start from nothing with its positions still open. Pair legs are the
-        pair desk's. None when the trades can't be read: an empty list would count no positions and let
-        every cap through, so consider() skips the pass instead (the status strip shows none)."""
+        """The open trades Autopilot entered, on the account orders go to: one opened in another IBKR account
+        than the one connected (``other_account``) can't be closed from here, so it would hold its place for as
+        long as that account is away. The ids it remembers cover this run; after a restart the trade's own
+        record says who took it (``entry_context.by``) - otherwise every cap would start from nothing with its
+        positions still open. Pair legs are the pair desk's. None when the trades can't be read: an empty list
+        would count no positions and let every cap through, so consider() skips the pass instead (the status
+        strip shows none)."""
         try:
             opens = self.engine.repo.open_trades()
         except Exception:  # noqa: BLE001
@@ -587,7 +953,8 @@ class AutoPilot:
         venue = getattr(self.engine, "_venue", None)
         mine = []
         for t in opens:
-            if t.get("pair_id") or (venue is not None and (t.get("broker") or "paper") != venue):
+            if (t.get("pair_id") or t.get("other_account")
+                    or (venue is not None and (t.get("broker") or "paper") != venue)):
                 continue
             taken_by = (t.get("entry_context") or {}).get("by") if isinstance(t.get("entry_context"), dict) else None
             if t["id"] in self._auto_trade_ids or t.get("play_id") in self._auto_play_ids or taken_by == "autopilot":
@@ -663,20 +1030,22 @@ class AutoPilot:
                 total += abs(entry - stp) * qty
         return total
 
-    #: why a pass took nothing when Autopilot's open trades couldn't be read
+    #: why a pass took nothing when Autopilot's open trades couldn't be read, and while orders go to another account
+    #: than the one read last
     UNREAD_POSITIONS = "positions could not be read - no entries until they can"
+    UNREAD_ACCOUNT = "the account orders go to now hasn't been read yet - no entries until it has"
 
     def _skip_pass(self, plays: Iterable[Any], why: str) -> None:
         """Autopilot's own state couldn't be read: the rest of the pass is skipped rather than judged on
         nothing, and the plays not yet handled say why. Nothing is marked handled - the next pass tries again.
         The log warns once, when the reads start failing, not on every pass (a scan and every 15 s) while they
         go on failing; consider() logs when they work again."""
-        if not self._unread:
-            self._unread = True
+        if self._unread != why:
+            self._unread = why
             log.warning("autopilot skipped the pass: %s", why)
         for p in plays:
             if p.id not in self._acted:
-                self._last_reason[p.id] = why
+                self._refuse(p, "unread", why, passwide=True)
 
     def _note_refusal(self, p: Any, stage: str, reason: str) -> None:
         """A play that passed Autopilot's own checks and was refused at the engine's assessment or at the last look
@@ -715,42 +1084,70 @@ class AutoPilot:
                 self.bus.publish("autopilot.blocked", reason="No entries while prices can't be read: " + blind)
             for p in plays.values():
                 if p.id not in self._acted:
-                    self._last_reason[p.id] = "no entries while prices can't be read - " + blind
+                    self._refuse(p, "blind", "no entries while prices can't be read - " + blind, passwide=True)
+            self._save_first_refusals()
             return []
         self._blocked_note = ""
 
+        # nothing is judged on another account's figures: from here on the pass is this one's, and it ends the moment
+        # orders go to another (a switch runs on a web thread, beside it)
+        here = self._account_read()
+        if here is None:
+            self._skip_pass(plays.values(), self.UNREAD_ACCOUNT)
+            self._save_first_refusals()
+            return []
         # the account as sizing sees it - a trading-capital limit shrinks it
-        sizing = getattr(self.engine, "sizing_account", None)
-        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
-        equity = float(getattr(acct, "equity", 0.0) or 0.0)
+        equity = self._equity()
         actions: List[Dict[str, Any]] = []
         taken = 0                              # new entries opened this cycle
 
-        # once stopped, stopped until the next session: a later win - a swing closed at a profit, a trade booked
-        # late - doesn't reopen the day. Only moving a limit (configure) lifts it
-        if self.stopped_for_the_day:
-            stopped = self._loss_stop_reason or "the daily loss limit or the give-back rule was reached"
+        # the several-session stop first: once reached it holds - across sessions and restarts - until the owner
+        # re-arms Autopilot (rearm); nothing the results do afterwards lifts it
+        gate = "rolling_stop"
+        if self.rolling_stopped:
+            stopped = self._rolling_stop_reason or "the several-session loss stop was reached"
         else:
-            stopped = self.daily_loss_reason(equity)
-            if stopped:
-                self._loss_stop_reason = stopped    # the reason first: the strip, on a web thread, reads the day
-                self._loss_stop_day = self._day
+            stopped = self._rearm_wait() or self.rolling_loss_reason(equity)
+            if stopped and not self._rearm_wait() and self._account_read() == here:
+                self._rolling_stop_reason = stopped
+                self._rolling_stop_day = self._day
                 self._persist()                    # a restart keeps it
-                log.warning("autopilot stopped for the day: %s", stopped)
-                self.bus.publish("autopilot.daily_loss", reason=stopped, day=self._day)
+                log.warning("autopilot stopped until it is re-armed: %s", stopped)
+                self.bus.publish("autopilot.rolling_loss", reason=stopped, day=self._day)
+        # once stopped for the day, stopped until the next session: a later win - a swing closed at a profit, a
+        # trade booked late - doesn't reopen the day, and neither does moving a limit (configure)
+        if not stopped:
+            gate = "daily_stop"
+            if self.stopped_for_the_day:
+                stopped = self._loss_stop_reason or "the daily loss limit or the give-back rule was reached"
+            else:
+                stopped = self.daily_loss_reason(equity)
+                if stopped and self._account_read() == here:
+                    self._loss_stop_reason = stopped    # the reason first: the strip, on a web thread, reads the day
+                    self._loss_stop_day = self._day
+                    self._persist()                    # a restart keeps it
+                    log.warning("autopilot stopped for the day: %s", stopped)
+                    self.bus.publish("autopilot.daily_loss", reason=stopped, day=self._day)
+        if self._account_read() != here:
+            self._skip_pass(plays.values(), self.UNREAD_ACCOUNT)
+            self._save_first_refusals()
+            return []
         if stopped:
             for p in plays.values():
                 if p.id not in self._acted:
-                    self._last_reason[p.id] = stopped
+                    self._refuse(p, gate, stopped, passwide=True)
+            self._save_first_refusals()
             return []
         # the caps count what Autopilot holds: with its open trades unreadable they would count nothing and let
         # every entry through, so the pass is skipped - the next one reads them again
         if self._open_auto_trades() is None:
             self._skip_pass(plays.values(), self.UNREAD_POSITIONS)
+            self._save_first_refusals()
             return []
         if self._unread:
-            self._unread = False
-            log.info("autopilot can read its open trades again - entries resume")
+            log.info("autopilot %s - entries resume", "can read its open trades again"
+                     if self._unread == self.UNREAD_POSITIONS else "has read the account orders go to now")
+            self._unread = ""
 
         # highest-conviction first; the records the checks read are read once for the pass
         self._pass_cache = (time.monotonic(), {}, [])
@@ -758,23 +1155,27 @@ class AutoPilot:
         for i, p in enumerate(ordered):
             if p.id in self._acted:
                 continue
+            if self._account_read() != here:
+                self._skip_pass(ordered[i:], self.UNREAD_ACCOUNT)
+                break
             wait = self._pace_wait(p.timeframe.value, taken)
             if wait is not None:
-                self._last_reason[p.id] = (f"{self.max_new_per_cycle} new entr{'y' if self.max_new_per_cycle == 1 else 'ies'} "
-                                           "per scan cycle" + (f" - the next in {wait:.0f}s" if wait > 0 else ""))
+                self._refuse(p, "pacing", (f"{self.max_new_per_cycle} new entr{'y' if self.max_new_per_cycle == 1 else 'ies'} "
+                                           "per scan cycle" + (f" - the next in {wait:.0f}s" if wait > 0 else "")),
+                             passwide=True)
                 continue
-            gate = self._pre_gate(p, equity)
-            if gate is not None:
-                self._last_reason[p.id] = gate
+            failed = self._gate(p, equity)
+            if failed is not None:
+                self._refuse(p, *failed)
                 continue
 
             # per-day + concurrency caps (re-checked every pass)
             if self._count_today >= self.max_auto_trades_per_day:
-                self._last_reason[p.id] = f"daily auto-trade cap ({self.max_auto_trades_per_day}) reached"
+                self._refuse(p, "day_cap", f"daily auto-trade cap ({self.max_auto_trades_per_day}) reached")
                 continue
             if self._sent_today >= self.SENT_CEILING * self.max_auto_trades_per_day:
-                self._last_reason[p.id] = (f"{self._sent_today} entry orders sent today - {self.SENT_CEILING} times "
-                                           "the daily cap, counting the ones that bought nothing; no more today")
+                self._refuse(p, "sent_ceiling", (f"{self._sent_today} entry orders sent today - {self.SENT_CEILING} times "
+                                                 "the daily cap, counting the ones that bought nothing; no more today"))
                 continue
             # orders still working count too - read before the trades, so an entry the order sync books in between
             # counts twice rather than not at all
@@ -785,29 +1186,29 @@ class AutoPilot:
                 break
             opens = mine + working
             if len(opens) >= self.max_auto_positions:
-                self._last_reason[p.id] = f"max concurrent auto positions ({self.max_auto_positions}) reached"
+                self._refuse(p, "positions_full", f"max concurrent auto positions ({self.max_auto_positions}) reached")
                 continue
             full = self._kind_full(p.timeframe.value, opens)
             if full:
-                self._last_reason[p.id] = full
+                self._refuse(p, "kind_full", full)
                 continue
             same_strat = sum(1 for t in opens if t.get("strategy") == p.strategy)
             if same_strat >= self.max_per_strategy:
-                self._last_reason[p.id] = (f"already holding {same_strat} auto "
-                                           f"'{p.strategy}' (max_per_strategy={self.max_per_strategy})")
+                self._refuse(p, "setup_cap", (f"already holding {same_strat} auto "
+                                              f"'{p.strategy}' (max_per_strategy={self.max_per_strategy})"))
                 continue
 
             # full engine assessment (session validity, PDT, sizing, arm, RR)
             try:
                 pre = self.engine.assess_play(p.id)
             except Exception as e:  # noqa: BLE001
-                self._last_reason[p.id] = f"assess failed: {e}"
+                self._refuse(p, "assessment", f"assess failed: {e}")
                 continue
             if not pre.get("ok") or not pre.get("can_execute"):
                 reason = "; ".join(pre.get("reasons", [])) or pre.get("reason") or "not executable"
-                self._last_reason[p.id] = reason
+                self._refuse(p, "open_risk" if pre.get("transient") else "assessment", reason)
                 if pre.get("transient"):
-                    # refused for nothing but a full open-risk ceiling (or open trades it couldn't read): room frees
+                    # refused for nothing but a full open-risk ceiling, or something it couldn't read yet: room frees
                     # as trades close, so it is asked again on the next pass, like the open-risk check below
                     continue
                 self._note_refusal(p, "assessment", reason)
@@ -820,13 +1221,13 @@ class AutoPilot:
             est_risk = float(pre["order_preview"].get("est_risk", 0.0) or 0.0)
             if equity and self._open_risk_dollars(mine, working) + est_risk > \
                     equity * float(self.cfg.max_open_risk_pct) / 100.0:
-                self._last_reason[p.id] = (f"would exceed {self.cfg.max_open_risk_pct:.0f}% aggregate open "
-                                           f"auto-risk")
+                self._refuse(p, "open_risk", (f"would exceed {self.cfg.max_open_risk_pct:.0f}% aggregate open "
+                                              f"auto-risk"))
                 continue
             est_cost = float(pre["order_preview"].get("est_cost", 0.0) or 0.0)
             if equity and self.engine.gross_exposure() + est_cost > self.exposure_ceiling(equity):
-                self._last_reason[p.id] = (f"would put more than {self.max_gross_exposure_pct:.0f}% of the trading "
-                                           "capital into positions")
+                self._refuse(p, "exposure", (f"would put more than {self.max_gross_exposure_pct:.0f}% of the trading "
+                                             "capital into positions"))
                 continue
 
             self._acted.add(p.id)
@@ -847,6 +1248,7 @@ class AutoPilot:
             # slot back - before approve_play returns. Saved first, so a crash errs on a slot taken
             self._reserve(p.id, kind_of(p.timeframe.value))
             self._persist()
+            self._sending_for = here
             try:
                 out = self.engine.approve_play(p.id, operator="autopilot")
             except Exception:
@@ -855,6 +1257,14 @@ class AutoPilot:
                 self._auto_play_ids.add(p.id)
                 self._persist()
                 raise
+            finally:
+                self._sending_for = None
+            if out.get("account_changed"):
+                self._release(p.id)                   # nothing went out, and nothing was decided for this account
+                self._persist()
+                self._acted.discard(p.id)
+                self._skip_pass(ordered[i:], self.UNREAD_ACCOUNT)
+                break
             # an entry the broker didn't answer in time (sent_unknown) may be working: counted like one sent, its slot
             # kept - the order syncs look for it, and hand the slot back if it never went out (entry_unfilled)
             if out.get("ok") or out.get("sent_unknown"):
@@ -883,14 +1293,82 @@ class AutoPilot:
             else:
                 self._release(p.id)                   # nothing went out
                 self._persist()
+                self._refuse(p, "last_look", out.get("reason", "execution failed"))
+                if out.get("transient"):
+                    self._acted.discard(p.id)         # the broker was gone for a moment: asked again on the next pass
+                    continue
                 self._refused.add(p.id)
-                self._last_reason[p.id] = out.get("reason", "execution failed")
                 self._note_refusal(p, "last look", self._last_reason[p.id])
                 self.bus.publish("autopilot.skipped", play_id=p.id, symbol=p.symbol,
                                  strategy=p.strategy, reason=self._last_reason[p.id])
 
         self._pass_cache = None
+        self._save_first_refusals()
         return actions
+
+    # ---- the first refusal of each play, each session ----------------------- #
+    #: how long refusals wait before they are saved together when a pass brought no new one, and how many saves a
+    #: play row that isn't in the log gets before its note is dropped (a play only the quick re-check saw)
+    FIRST_SAVE_S, FIRST_TRIES = 60.0, 5
+
+    def _refuse(self, p: Any, gate: str, reason: str, passwide: bool = False) -> None:
+        """Autopilot isn't taking ``p`` on this pass: ``reason`` is what the dashboard shows for it (the last
+        pass's), and the first refusal the play meets in a session is kept for its play row - a short ``gate``
+        key, the reason and how the play stood - so every cap and check can be studied afterwards, not only the
+        two stages _note_refusal keeps. ``passwide``: the refusal is the pass's, not the play's (a stop, the
+        pacing, no prices) - the play's own checks are asked first, so a play that fails one is noted for that
+        and not for a pause it happened to arrive in. A day trade not seen often enough in a row yet is waiting,
+        not turned away - every one of them starts there - so its note stands only until another check, cap or stop
+        refuses it; the note of a play that waits for the regular session (_session_wait) gives way the same."""
+        self._last_reason[p.id] = reason
+        if p.id in self._first_noted:
+            return
+        self._first_noted.add(p.id)
+        try:
+            if passwide:
+                failed = self._play_gate(*self._facts(p), board=True)
+                if failed is not None:
+                    gate, reason = failed
+            if gate in WAITING_GATES:
+                self._first_noted.discard(p.id)            # the first refusal by anything else is still to be noted
+                if p.id in self._first_waiting:
+                    return
+                self._first_waiting.add(p.id)
+            self._first_tries.pop(p.id, None)              # a note of its own, with saves of its own
+            self._first_pending[p.id] = {
+                "at": clock.now_ny().isoformat(timespec="seconds"), "session": self._day, "gate": gate,
+                "reason": reason, "confidence": round(float(p.confidence), 3),
+                "reward_risk": round(float(p.reward_risk), 2), "confirmations": int(p.confirmations),
+                "noise": list(p.noise or [])}
+        except Exception:  # noqa: BLE001 - a note must never cost a pass
+            log.debug("could not note the first refusal of %s", p.id, exc_info=True)
+
+    def _save_first_refusals(self, force: bool = False) -> None:
+        """Write the first refusals noted since the last save onto their play rows, together (one write for a
+        pass, not one per play). A play no scan has logged yet has no row: its note waits, and is tried again
+        for a few saves."""
+        pending = self._first_pending
+        save = getattr(getattr(self.engine, "repo", None), "note_first_refusals", None)
+        if not pending or not callable(save):
+            pending.clear()
+            return
+        now = time.monotonic()
+        fresh = any(pid not in self._first_tries for pid in pending)
+        if not (fresh or force) and now - getattr(self, "_first_saved_at", 0.0) < self.FIRST_SAVE_S:
+            return
+        self._first_saved_at = now
+        try:
+            saved = set(save(dict(pending)))
+        except Exception:  # noqa: BLE001
+            log.debug("could not save the first refusals", exc_info=True)
+            saved = set()
+        for pid in list(pending):
+            tries = self._first_tries.get(pid, 0) + 1
+            if pid in saved or tries >= self.FIRST_TRIES:
+                pending.pop(pid, None)
+                self._first_tries.pop(pid, None)
+            else:
+                self._first_tries[pid] = tries
 
     def _kind_full(self, timeframe: str, opens: List[Dict[str, Any]]) -> Optional[str]:
         """Why this kind of trade has no slot left under the day/swing split, if it hasn't: its share of
@@ -947,65 +1425,188 @@ class AutoPilot:
     REALIZED_CACHE_S = 20.0
 
     def _realized_today(self) -> float:
-        """Realized P/L of the trades closed this session on the venue Autopilot trades on, by
-        hand or by Autopilot - they drain the same account. The same read tallies them by setup for
-        the status strip (_today_by_setup); a pair's legs count in the P/L but not in the tally, where
-        two legs with no stop of their own would read as two trades without an R. The day trades' part
-        of the P/L is kept beside it (_realized_day), for the give-back rule."""
-        mono = time.monotonic()
+        """Realized P/L of the trades closed this session on the account Autopilot trades on, by hand or by Autopilot -
+        they drain the same account, and those of another IBKR account (``other_account``) don't. The same read tallies
+        them by setup for the status strip (_today_by_setup); a pair's legs count in the P/L but not in the tally,
+        where two legs with no stop of their own would read as two trades without an R. The day trades' part of the P/L
+        is kept beside it (_realized_day), for the give-back rule."""
+        here, mono = self._follow_account(), time.monotonic()
         if mono - self._realized[0] < self.REALIZED_CACHE_S:
             return self._realized[1]
-        venue = getattr(self.engine, "_venue", None)
-        total, day, by_setup = 0.0, 0.0, {}
+        venue = here[0]
+        total, day, by_setup, elsewhere = 0.0, 0.0, {}, False
         try:
             for t in self.engine.repo.trades_on(clock.session_date()):
-                if t.get("status") == "CLOSED" and (not venue or (t.get("broker") or "paper") == venue):
-                    pl = float(t.get("realized_pl") or 0.0)
-                    total += pl
-                    if t.get("pair_id"):
-                        continue
-                    if t.get("timeframe") == "INTRADAY":
-                        day += pl
-                    row = by_setup.setdefault(t.get("strategy") or "?", {"closed": 0, "wins": 0, "r": 0.0, "pl": 0.0})
-                    row["closed"] += 1
-                    row["wins"] += int(pl > 0)
-                    row["r"] += float(t.get("r_multiple") or 0.0)
-                    row["pl"] += pl
+                if t.get("status") != "CLOSED":
+                    continue
+                if t.get("other_account") or (venue and (t.get("broker") or "paper") != venue):
+                    elsewhere = True
+                    continue
+                pl = float(t.get("realized_pl") or 0.0)
+                total += pl
+                if t.get("pair_id"):
+                    continue
+                if t.get("timeframe") == "INTRADAY":
+                    day += pl
+                row = by_setup.setdefault(t.get("strategy") or "?", {"closed": 0, "wins": 0, "r": 0.0, "pl": 0.0})
+                row["closed"] += 1
+                row["wins"] += int(pl > 0)
+                row["r"] += float(t.get("r_multiple") or 0.0)
+                row["pl"] += pl
         except Exception:  # noqa: BLE001
             # the figures read last stand, and their time isn't refreshed, so the next call reads again: a zero or
             # a part-sum would read as a day without its losses, and the daily stop is judged on these
             log.debug("could not read today's closed trades", exc_info=True)
             return self._realized[1]
-        # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
-        self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
-                        "pl": round(row["pl"], 2)}
-                       for key, row in sorted(by_setup.items(), key=lambda kv: (-kv[1]["closed"], kv[0]))]
-        self._realized_day = day
-        self._realized = (mono, total)
-        return total
+        with self._figures_lock:
+            ours = self._trading_account() == here
+            if ours:
+                self._claim_peak(ours=bool(by_setup) and not elsewhere)
+                # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
+                self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
+                                "pl": round(row["pl"], 2)}
+                               for key, row in sorted(by_setup.items(), key=lambda kv: (-kv[1]["closed"], kv[0]))]
+                self._realized_day = day
+                self._realized = (mono, total)
+        # orders went to another account while this was read: it is neither's, and the new one's trades are read
+        return total if ours else self._realized_today()
 
     @property
     def stopped_for_the_day(self) -> bool:
         return bool(self._loss_stop_day) and self._loss_stop_day == self._day
 
+    def _open_losses(self, fresh: bool = False) -> float:
+        """What the open positions have lost today (engine.open_losses_usd: from the previous close for one carried
+        over, from its entry for one opened since), as a positive number of dollars - 0 with the setting
+        off, outside the regular session (a mark before the open or after the close is a thin quote, which
+        nothing may act on), with an engine that can't say, or when the open trades can't be read (the pass that
+        needs them is skipped then anyway: consider). What the engine couldn't measure as it should is kept beside
+        it (_open_loss_note) and logged once. ``fresh``: read now - the daily stop asks this way, after
+        the closed trades, so a position that has just closed is never counted on both sides; the status strip
+        takes a reading up to OPEN_LOSS_CACHE_S old."""
+        if not self.daily_loss_counts_open or not clock.is_market_open():
+            self._open_loss_note = ""
+            return 0.0
+        here, mono = self._follow_account(), time.monotonic()
+        if not fresh and mono - self._open_loss[0] < self.OPEN_LOSS_CACHE_S:
+            return self._open_loss[1]
+        losses = getattr(self.engine, "open_losses_usd", None)
+        try:
+            value = max(0.0, float(losses() or 0.0)) if callable(losses) else 0.0
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the open losses", exc_info=True)
+            value = 0.0
+        self._open_loss_note = note = str(getattr(self.engine, "open_losses_note", "") or "")
+        if note != self._open_loss_seen[0]:
+            self._open_loss_seen = (note, mono)
+        if note and note != self._open_loss_said and mono - self._open_loss_seen[1] >= self.OPEN_LOSS_NOTE_S:
+            self._open_loss_said = note
+            log.warning("autopilot's daily loss stop: %s", note)
+        with self._figures_lock:
+            if self._trading_account() == here:
+                self._open_loss = (mono, value)
+        return value
+
+    #: seconds the open losses are kept for the status strip, which asks every second or so
+    OPEN_LOSS_CACHE_S = 5.0
+    #: seconds something must have gone unmeasured before the log says so: the account drops a stock it has just sold a
+    #: moment before its record closes
+    OPEN_LOSS_NOTE_S = 10.0
+
+    #: how long the several sessions' realized P/L is kept before it is read again
+    ROLLING_CACHE_S = 60.0
+
+    def _realized_rolling(self) -> Optional[float]:
+        """Realized P/L of the trades closed over the sessions the several-session stop counts, on the account
+        Autopilot trades on (none of another IBKR account's), taken by hand or by Autopilot: the last
+        ``rolling_loss_sessions`` sessions, today's included, and none before the session, or the moment, a re-arm set
+        (_rolling_from, _rolling_since) - a trade without the time it closed counts. None when it can't be read at all
+        - a failed read keeps the last figure read, like today's (_realized_today)."""
+        here, mono = self._follow_account(), time.monotonic()
+        if mono - self._rolling[0] < self.ROLLING_CACHE_S:
+            return self._rolling[1]
+        read = getattr(getattr(self.engine, "repo", None), "closed_trades_between", None)
+        if not callable(read):
+            return None
+        today = clock.session_date()
+        first = min(clock.last_n_sessions(today, max(1, int(self.rolling_loss_sessions))))
+        if self._rolling_from:
+            try:
+                first = max(first, dt.date.fromisoformat(self._rolling_from))
+            except ValueError:
+                pass
+        if first > today:
+            return 0.0
+        venue = here[0]
+        try:
+            since = self._rolling_since
+            total = sum(float(t.get("realized_pl") or 0.0) for t in read(first, today)
+                        if (not venue or (t.get("broker") or "paper") == venue) and not t.get("other_account")
+                        and (since is None or (_moment(t.get("exit_time")) or since) >= since))
+        except Exception:  # noqa: BLE001
+            log.debug("could not read the last sessions' closed trades", exc_info=True)
+            return self._rolling[1] if self._rolling[0] > float("-inf") else None
+        with self._figures_lock:
+            ours = self._trading_account() == here
+            if ours:
+                self._rolling = (mono, total)
+        return total if ours else self._realized_rolling()          # another account since: its trades, read afresh
+
+    def rolling_loss_reason(self, equity: float) -> Optional[str]:
+        """Why the last sessions' results stop new entries until Autopilot is re-armed, if they do: the trades
+        closed over the last ``rolling_loss_sessions`` sessions, today's included, have lost ``rolling_loss_pct``
+        of equity. The daily stop starts every session clean, so a run of losing days, each inside its limit,
+        would never stop anything. Closed trades only: a loss still open is the daily stop's to count, each day's
+        part of it on that day (engine.open_losses_usd), and counts here once - whole, from its entry, in the session
+        it closes. And a re-arm must not be undone at once by the same open positions that stopped it."""
+        if equity <= 0 or self.rolling_loss_pct <= 0:
+            return None
+        realized = self._realized_rolling()
+        if realized is None:
+            return None
+        limit = equity * self.rolling_loss_pct / 100.0
+        if realized > -limit:
+            return None
+        n = int(self.rolling_loss_sessions)
+        span = "this session" if n == 1 else f"the last {n} sessions"
+        return (f"the trades closed over {span} have lost {-realized:,.0f} - past the limit of "
+                f"{self.rolling_loss_pct:g}% of equity ({limit:,.0f}) over {span}. No entries until you re-arm "
+                "Autopilot")
+
     def daily_loss_reason(self, equity: float) -> Optional[str]:
         """Why today's results stop new entries, if they do. Aziz's daily maximum loss - "live to
         trade another day" - and his give-back rule: he stops once he has lost 30% of what the
         morning made. Chan's version: cut exposure after losses, never add. The loss limit counts
-        every trade closed today; the give-back rule only the day trades - the morning's trading it
-        is about. A swing position closed at a profit, by hand or at its target, would otherwise make
-        most of the peak, and one ordinary day-trade loss would read as giving it back."""
+        every trade closed today and, with ``daily_loss_counts_open``, what the open positions have lost
+        today (engine.open_losses_usd - from the previous close for one carried over): a loss still open is a loss,
+        and a day of trades all still open would otherwise read as a day without one. What couldn't be measured
+        that way is said in the reason. The give-back rule counts only the day trades' realized
+        gain - the morning's trading it is about. A swing position closed at a profit, by hand or at its
+        target, would otherwise make most of the peak, and one ordinary day-trade loss would read as giving
+        it back."""
         if equity <= 0:
             return None
         realized = self._realized_today()
-        day = self._realized_day                   # read with it
-        self._peak_realized = max(self._peak_realized, day)
+        with self._figures_lock:
+            day = self._realized_day               # read with it - and of the same account, as its best is
+            whose = self._account_key(self._figures_of or self._trading_account())
+            before = self._peaks.get(whose, 0.0)
+            peak = self._peaks[whose] = max(before, day)
+        if peak > before:
+            self._persist()                        # a restart measures from it, however the app stopped
         if self.max_daily_loss_pct > 0:
             limit = equity * self.max_daily_loss_pct / 100.0
+            open_losses = self._open_losses(fresh=True)    # read after the closed trades: never both sides of a close
+            if open_losses > 0 and realized - open_losses <= -limit:
+                closed = (f"today's closed trades have lost {-realized:,.0f}" if realized < 0
+                          else f"today's closed trades have made {realized:,.0f}")
+                note = self._open_loss_note                # an open loss that may not all be today's isn't called so
+                return (f"{closed} and the open positions are down {open_losses:,.0f}{'' if note else ' today'} - "
+                        f"together past the daily limit of {self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - "
+                        "no more entries this session" + (f" ({note})" if note else ""))
             if realized <= -limit:
                 return (f"today's closed trades have lost {-realized:,.0f}, past the daily limit of "
                         f"{self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - no more entries this session")
-        peak = self._peak_realized
         if self.max_giveback_pct > 0 and peak >= equity * self.giveback_floor_pct / 100.0:
             kept = day / peak if peak else 1.0
             if kept <= 1.0 - self.max_giveback_pct / 100.0:
@@ -1022,37 +1623,47 @@ class AutoPilot:
         the dashboard's rows - the clock is left to the gate, like the other checks that change from pass
         to pass (the model, what is held, the cooling off), and reaches a row as the last pass's reason;
         the replayed records are read once for the whole board."""
+        failed = self._play_gate(tf, confidence, reward_risk, kind, status, noise, confirmations, strategy, board=board)
+        return failed[1] if failed else None
+
+    def _play_gate(self, tf: str, confidence: float, reward_risk: float, kind: str, status: str,
+                   noise: Iterable[str], confirmations: int, strategy: str, *,
+                   board: bool = False) -> Optional[Tuple[str, str]]:
+        """_play_check's answer with the check that gave it: (a short gate key, the reason) - the key is what a
+        play's first refusal is saved under (_refuse), so refusals can be counted by gate."""
         if status != "PROPOSED":
-            return "not a fresh proposed play"
+            return "not_proposed", "not a fresh proposed play"
         if tf not in self.play_types():
-            return f"{'day' if tf == 'INTRADAY' else tf.lower()} trades are switched off - in the Intraday / Swing filters or in Autopilot's own boxes"
+            return "trade_type_off", (f"{'day' if tf == 'INTRADAY' else tf.lower()} trades are switched off - in the "
+                                      "Intraday / Swing filters or in Autopilot's own boxes")
         if self.strategies and strategy not in self.strategies:
-            return f"not one of the setups Autopilot takes ({', '.join(self.strategies)}) - Autopilot settings"
+            return "setup_not_ticked", (f"not one of the setups Autopilot takes ({', '.join(self.strategies)}) - "
+                                        "Autopilot settings")
         floor = self.confidence_floor(tf)
         if confidence < floor:
-            return f"confidence {confidence:.2f} < {floor:.2f}{'' if tf == 'INTRADAY' else ' (the swing floor)'}"
+            return "confidence", f"confidence {confidence:.2f} < {floor:.2f}{'' if tf == 'INTRADAY' else ' (the swing floor)'}"
         if reward_risk < self.min_reward_risk:
-            return f"reward:risk {reward_risk:.2f} < {self.min_reward_risk:.2f}"
+            return "reward_risk", f"reward:risk {reward_risk:.2f} < {self.min_reward_risk:.2f}"
         if kind == "FUNDAMENTAL":
-            return "valuation plays are not day/swing entries - not auto-traded"
+            return "valuation", "valuation plays are not day/swing entries - not auto-traded"
         skipped = self.skipped_noise()
         noisy = [n for n in noise if n in skipped]
         if noisy:
-            return "noise: " + ", ".join(NOISE_LABELS.get(n, n) for n in noisy)
+            return "noise", "noise: " + ", ".join(NOISE_LABELS.get(n, n) for n in noisy)
         if tf == "INTRADAY" and confirmations < self.min_confirmations:
             seen = "on {} of {} five-minute candles" if self.confirm_on_new_candle else "in {} of {} scans"
-            return f"not confirmed yet - seen {seen.format(confirmations, self.min_confirmations)} in a row"
+            return UNCONFIRMED, f"not confirmed yet - seen {seen.format(confirmations, self.min_confirmations)} in a row"
         if not board and tf == "INTRADAY" and self.min_minutes_to_close > 0:
             left = clock.minutes_to_close()
             if left < self.min_minutes_to_close:
-                return (f"{left:.0f} minutes to the close - a day trade needs {self.min_minutes_to_close} "
-                        "(Aziz keeps the last half hour for closing, and the exit manager flattens before the bell)")
+                return "late", (f"{left:.0f} minutes to the close - a day trade needs {self.min_minutes_to_close} "
+                                "(Aziz keeps the last half hour for closing, and the exit manager flattens before the bell)")
         unproven = self._unproven(strategy, board=board)
         if unproven:
-            return unproven
+            return "unproven", unproven
         loser = self._losing(strategy, tf, board)
         if loser:
-            return loser
+            return "replay_loser", loser
         return None
 
     @staticmethod
@@ -1066,27 +1677,32 @@ class AutoPilot:
         """Cheap filters before we spend an engine assessment. Returns a reason
         string to skip, or None to proceed. The play's own checks come first (_play_check, which
         the dashboard's badge shares); the ones that change from pass to pass follow."""
-        why = self._play_check(*self._facts(p))
-        if why:
-            return why
+        failed = self._gate(p, equity)
+        return failed[1] if failed else None
+
+    def _gate(self, p: Any, equity: float) -> Optional[Tuple[str, str]]:
+        """_pre_gate's answer with the check that gave it: (a short gate key, the reason)."""
+        failed = self._play_gate(*self._facts(p))
+        if failed:
+            return failed
         doubted = self.model_refusal(p)
         if doubted:
-            return doubted
+            return "model", doubted
         if self.cfg.require_catalyst and not any(t in ("catalyst", "gap") for t in (p.tags or [])):
-            return "no catalyst tag (autopilot.require_catalyst is on)"
+            return "no_catalyst", "no catalyst tag (autopilot.require_catalyst is on)"
         # a check whose read fails refuses: passing it would take the play on a guess
         try:
             if self.engine.repo.get_open_trade_for_symbol(p.symbol):
-                return f"already holding {p.symbol}"
+                return "already_held", f"already holding {p.symbol}"
         except Exception:  # noqa: BLE001
             log.debug("could not read the open trade for %s", p.symbol, exc_info=True)
-            return f"could not check whether {p.symbol} is already held - the open trades could not be read"
+            return "unread", f"could not check whether {p.symbol} is already held - the open trades could not be read"
         if any(w["symbol"] == p.symbol for w in self.engine.working_entries()):
-            return f"an entry order for {p.symbol} is still working"
+            return "entry_working", f"an entry order for {p.symbol} is still working"
         account = getattr(self.engine, "_account", None)
         pos = account.position(p.symbol) if account is not None else None
         if pos is not None and abs(pos.quantity) > 1e-9:
-            return f"the account already holds {abs(pos.quantity):,.0f} {p.symbol} shares"
+            return "account_holds", f"the account already holds {abs(pos.quantity):,.0f} {p.symbol} shares"
         # cooldown: a name that already stopped out today is not a re-entry -
         # going straight back in turns one loss into long<->short chop. It goes by the session the trade
         # closed in (trades_on lists the trades opened or closed today), not the one it opened in: a
@@ -1096,12 +1712,26 @@ class AutoPilot:
                 for t in self.engine.repo.trades_on(clock.session_date()):
                     if (t.get("symbol") == p.symbol and t.get("status") == "CLOSED"
                             and float(t.get("realized_pl") or 0.0) < 0):
-                        return f"{p.symbol} already stopped out today - cooling off"
+                        return "cooloff", f"{p.symbol} already stopped out today - cooling off"
             except Exception:  # noqa: BLE001
                 log.debug("could not read today's trades for the cooling off", exc_info=True)
-                return (f"could not check whether {p.symbol} already stopped out today - today's trades could "
-                        "not be read")
-        return None
+                return "unread", (f"could not check whether {p.symbol} already stopped out today - today's trades "
+                                  "could not be read")
+        # last, so a play that fails a check of its own is refused for that; one that only waits is asked again at
+        # the open rather than dropped for the day by an assessment before it
+        waits = self._session_wait()
+        return (SESSION_WAIT, waits) if waits else None
+
+    def _session_wait(self) -> str:
+        """Why Autopilot sends no entry at this hour, or "": orders go to IBKR and the regular session isn't open. A
+        swing setup's limit order can fill before the open and after the close, but nothing acts on its stop then:
+        IBKR's stop orders trigger in the regular session only, and the app sends it no exit outside that. A click
+        can still send one - the order preview says so (order_builder.plan_order). The simulator works its stops in
+        any session, so nothing waits there."""
+        if clock.is_market_open() or not str(getattr(self.engine, "_venue", None) or "").startswith("ibkr"):
+            return ""
+        return ("no entries on IBKR outside the regular session - no stop can act there before 09:30, neither IBKR's "
+                "own nor the app's")
 
     def exposure_ceiling(self, equity: float) -> float:
         """The most Autopilot lets the positions hold together, in US dollars: max_gross_exposure_pct of the trading
@@ -1138,15 +1768,19 @@ class AutoPilot:
         what really vets them."""
         return self.min_confidence if timeframe == "INTRADAY" else self.min_swing_confidence
 
+    def _equity(self) -> float:
+        """The account's value as sizing sees it, which the loss stops are a % of - 0 when it isn't known."""
+        sizing = getattr(self.engine, "sizing_account", None)
+        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
+        return float(getattr(acct, "equity", 0.0) or 0.0)
+
     def verdict(self, p: Any) -> str:
         """What Autopilot makes of a play, in words, for the dashboard's notes."""
         if not self.enabled:
             return "Autopilot is off"
         if p.id in self._acted:
             return "Autopilot has acted on it"
-        sizing = getattr(self.engine, "sizing_account", None)
-        acct = sizing() if callable(sizing) else getattr(self.engine, "_account", None)
-        gate = self._last_reason.get(p.id) or self._pre_gate(p, float(getattr(acct, "equity", 0.0) or 0.0))
+        gate = self._last_reason.get(p.id) or self._pre_gate(p, self._equity())
         return f"won't take it: {gate}" if gate else "passes its checks - it can take it on the next pass"
 
     @property
@@ -1308,7 +1942,7 @@ class AutoPilot:
             "eligible": why_not is None,
             # the first of Autopilot's checks the play fails (_play_check) - None when it passes them all
             "why_not": why_not,
-            # it passes Autopilot's checks, but a cap has no room for it right now
+            # it passes Autopilot's checks, but a cap has no room for it right now, or it waits for the open
             "waiting": waiting,
             "acted": pid in self._acted,
             # it tried the play and the engine's assessment or the order was refused (autopilot.skipped) -
@@ -1326,8 +1960,12 @@ class AutoPilot:
             return "Autopilot is off"
         if not self._live_ok():
             return "Autopilot is paper-only until autopilot.allow_live is set in config/config.yaml"
+        if self.rolling_stopped:
+            return "stopped until you re-arm it - the several-session loss stop was reached"
         if self.stopped_for_the_day:
             return "stopped for the day - the daily loss limit or the give-back rule was reached"
+        if self._rearm_wait():
+            return self._rearm_wait()
         if play is not None:
             return self._play_check(*self._facts(play), board=True)
         return self._play_check(str(row.get("timeframe") or ""), float(row.get("confidence", 0)),
@@ -1340,7 +1978,10 @@ class AutoPilot:
 
     def _waiting_for(self, timeframe: str, strategy: str) -> Optional[str]:
         """Which cap keeps Autopilot from taking a play that passes its checks, right now: the day's
-        entries, the open positions, the day / swing slots, the setup's own. None when there is room."""
+        entries, the open positions, the day / swing slots, the setup's own - or the hour, on IBKR
+        (_session_wait). None when there is room."""
+        if self._session_wait():
+            return self._session_wait()
         now = time.monotonic()
         cached = getattr(self, "_room_cache", None)
         if cached is None or now - cached[0] > self.ROOM_CACHE_S:

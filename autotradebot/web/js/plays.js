@@ -1,5 +1,5 @@
 /* The plays table, and the detail panel: why, the numbers, and the order. */
-import { $, $$, api, escapeHtml, fmtClock, isNewer, num, pct, pretty, post, sectorTag, sideBadge, tfLabel, usd } from "./util.js";
+import { $, $$, api, count, escapeHtml, fmtClock, isNewer, num, pct, pretty, post, sectorTag, sideBadge, tfLabel, usd } from "./util.js";
 import { S, on } from "./state.js";
 import { openModal, toast } from "./ui.js";
 import { hideTip, showTipAt } from "./tooltips.js";
@@ -142,6 +142,15 @@ const recordSentence = rec => "replayed the way Autopilot takes it, " + (rec.tra
   ? `averaged ${signedR(rec.expectancy_r)} a trade over ${rec.trades} trades${rec.held_out_trades ? `, ${signedR(rec.held_out_r)} over the ${rec.held_out_trades} in the held-out sessions` : ""}`
   : "has no trades yet");
 
+/* What the play's own line states about its setup: the measured record - its average over every replayed trade
+   of the setup (row.record.all_r, all_trades). The line used to state the play's "expected R", which counts every
+   win at the full target and says nothing about how the setup has done; the ranking still uses it (the block
+   below says what it assumes). */
+const measuredText = rec => rec && rec.all_trades
+  ? `this setup has averaged ${signedR(rec.all_r)} over ${count(rec.all_trades)} replayed trade${rec.all_trades === 1 ? "" : "s"}`
+  : "this setup has no replayed trades yet";
+const measuredHTML = rec => `<span class="${rec && rec.all_trades ? (rec.all_r > 0 ? "pl-pos" : rec.all_r < 0 ? "pl-neg" : "") : "muted"}" data-term="measured">${measuredText(rec)}</span>`;
+
 function recordChip(rec) {
   if (!rec) return "";
   const why = `This setup, ${recordSentence(rec)}. ${rec.proven ? "Proven" : `Not proven: ${rec.why || "no record"}`}`;
@@ -156,7 +165,7 @@ function recordBlock(p) {
   if (!rec) return "";
   const exp = (p.evidence || {}).expected_r;
   const wins = !rec.trades || exp == null ? ""
-    : `<div class="muted small">This play expects ${signedR(exp)}, counting a win at the full target (${signedR(Math.min(p.reward_risk || 0, 4))}); ${rec.win_rate ? `the replayed wins average ${signedR(rec.avg_win_r)}` : "none of the replayed trades won"}.</div>`;
+    : `<div class="muted small">The ranking counts this play as ${signedR(exp)}: that is what it would make if every win reached the full target (${signedR(Math.min(p.reward_risk || 0, 4))}); ${rec.win_rate ? `the replayed wins average ${signedR(rec.avg_win_r)}` : "none of the replayed trades won"}.</div>`;
   const enabled = (S.strategies[p.strategy] || {}).enabled !== false;
   return `<div class="rec-box">
       <div>The setup, ${escapeHtml(recordSentence(rec))}. <span class="badge ${rec.proven ? "good" : "warn"}" data-term="record">${rec.proven ? "proven" : "not proven"}</span></div>
@@ -273,6 +282,7 @@ function rowPlay(target) {
 export async function selectPlay(id) {
   S.selected = id;
   drawn = null;
+  const plan = planOf(S.plays.find(x => x.id === id));     // a push that lands during the assessment shows against this
   $$("#plays-body tr").forEach(tr => tr.classList.toggle("selected", tr.dataset.id === id));
   $("#detail-empty").classList.add("hidden");
   const body = $("#detail-body");
@@ -281,21 +291,26 @@ export async function selectPlay(id) {
   const a = await post(`/api/plays/${id}/assess`);
   if (S.selected !== id) return;
   if (!a.ok) { body.innerHTML = `<p class="reasons">${escapeHtml(a.reason || "unavailable")}</p>`; return; }
-  drawDetail(a);
+  drawDetail(a, plan);
 }
 
-/* The detail panel as last drawn: its play's assessment, and the status its row had then. A push or a decision
-   that moves the play on - Autopilot sent it, its order filled or was refused - draws the panel again, so it
-   never offers Execute for a play that has gone out (the app would refuse it as already sent). */
-let drawn = null;                    // {id, a, seen}
+/* The detail panel as last drawn: its play's assessment, and the status and the plan its row had then. A push or
+   a decision that moves the play on - Autopilot sent it, its order filled or was refused - draws the panel again,
+   so it never offers Execute for a play that has gone out (the app would refuse it as already sent). A scan that
+   finds the setup again keeps the play and writes its new prices: the panel is assessed again for those too, so
+   the order it shows is the one Execute sends. */
+let drawn = null;                    // {id, a, seen, plan}
 
-function drawDetail(a) {
+/* What a play's order is built on, as the screen shows it: its entry, stop and first target, to the cent. */
+const planOf = p => p ? [p.entry, p.stop, (p.targets || [])[0]].map(v => num(v)).join("|") : "";
+
+function drawDetail(a, plan) {
   const id = a.play.id, body = $("#detail-body");
-  drawn = { id, a, seen: (S.plays.find(x => x.id === id) || a.play).status };
+  drawn = { id, a, plan, seen: (S.plays.find(x => x.id === id) || a.play).status };
   $("#detail-empty").classList.add("hidden");
   body.classList.remove("hidden");
   body.innerHTML = detailHTML(a);
-  const approveBtn = $("#btn-approve"); if (approveBtn) approveBtn.onclick = () => approve(id);
+  const approveBtn = $("#btn-approve"); if (approveBtn) approveBtn.onclick = () => approve(id, a);
   const rejectBtn = $("#btn-reject"); if (rejectBtn) rejectBtn.onclick = () => reject(id);
   const recordBtn = $("#btn-goto-trade"); if (recordBtn) recordBtn.onclick = () => openRecord(a.play.trade_id);
   const offBtn = $("#btn-strat-off"); if (offBtn) offBtn.onclick = () => switchOff(a.play);
@@ -315,9 +330,9 @@ function hideDetail() {
 
 /* Sent: drawn at once from the row over the assessment - play.decided brings the whole row, with who sent it and
    when - with no request. Back on offer after it had gone out (its order was refused): assessed afresh, as Execute
-   needs. Dismissed in another tab: closed. A panel already showing the play as sent follows only the row's own
-   moves, never a row that lags the assessment - that would step a filled play back, or assess it again and again
-   until the next push. */
+   needs. Moved by a scan while it's on offer: assessed afresh, and said - once a click has gone out, its answer
+   decides instead. Dismissed in another tab: closed. The panel follows only the row's own moves, never a row that
+   lags the assessment - that would step a filled play back, or assess it again and again until the next push. */
 function followSelected() {
   if (!drawn || drawn.id !== S.selected || $("#detail-body").classList.contains("hidden")) return;
   const row = S.plays.find(x => x.id === drawn.id);
@@ -327,8 +342,14 @@ function followSelected() {
   if (row.status === "REJECTED") { if (moved) hideDetail(); }
   else if (isDone(row)) {
     if ((moved || !isDone(was)) && row.status !== was.status)
-      drawDetail({ ...drawn.a, play: { ...was, ...row, evidence: { ...(was.evidence || {}), ...(row.evidence || {}) } } });
-  } else if (moved && isDone(was)) selectPlay(row.id);
+      drawDetail({ ...drawn.a, play: { ...was, ...row, evidence: { ...(was.evidence || {}), ...(row.evidence || {}) } } }, planOf(row));
+  } else if (isDone(was)) { if (moved) selectPlay(row.id); }
+  else if (!pending.has(row.id) && planOf(row) !== drawn.plan) {
+    drawn.plan = planOf(row);
+    if (drawn.plan === planOf(was)) return;          // the assessment was ahead of the push: already on screen
+    toast(`A scan changed the ${row.symbol} setup - the panel now shows the new order`, "warn");
+    selectPlay(row.id);
+  }
 }
 
 /* How many times in a row a day play has shown: on 5-minute candles when Autopilot counts those
@@ -353,7 +374,7 @@ function sentLine(p) {
 
 function detailHTML(a) {
   const p = a.play, op = a.order_preview, pdt = a.pdt || {}, em = S.state.exit_manager || {};
-  const protection = { native: "broker OCO (TP + SL)", managed: "auto exit manager", none: "none" }[op.bracket_mode] || op.bracket_mode;
+  const protection = { native: "broker OCO (TP + SL)", managed: "auto exit manager", at_open: "none until the open (09:30)", none: "none" }[op.bracket_mode] || op.bracket_mode;
   const exitLine = em.enabled
     ? `stop @ ${num(op.stop_loss)}, target @ ${num(op.take_profit)}, ${em.scale_out_pct && (p.targets || []).length > 1 ? `${num(em.scale_out_pct, 0)}% off at the first target (stop to the entry, the rest to ${num(p.targets[1])}), ` : ""}then break-even at ${num(em.breakeven_at_r, 1)}R`
     + (em.trail_start_r > 0 ? `, trail from ${num(em.trail_start_r, 1)}R (lock ${Math.round(em.trail_lock_ratio * 100)}%)` : "")
@@ -372,7 +393,7 @@ function detailHTML(a) {
        </div>`;
   return `
     <h3>${escapeHtml(p.symbol)} ${sectorTag(p.sector)} ${sideBadge(p.side)}${executed ? ' <span class="badge good" data-term="executed">executed</span>' : ""}</h3>
-    <div class="sub">${stratLabel(p.strategy)} · ${tfLabel(p.timeframe)} · conf ${num(p.confidence, 2)} · expected ${num((p.evidence || {}).expected_r, 2)}R · score ${num(p.score, 2)}${p.timeframe === "INTRADAY" ? ` · ${seenText(p)}` : ""} · session ${a.session}</div>
+    <div class="sub">${stratLabel(p.strategy)} · ${tfLabel(p.timeframe)} · conf ${num(p.confidence, 2)} · ${measuredHTML(p.record)} · score ${num(p.score, 2)}${p.timeframe === "INTRADAY" ? ` · ${seenText(p)}` : ""} · session ${a.session}</div>
     ${p.autopilot && !executed ? `<div class="muted" style="margin:6px 0" data-term="autopilot">🤖 ${escapeHtml(apLine(p.autopilot))}</div>` : ""}
     ${recordBlock(p)}
     ${(a.noise || []).length && !executed ? `<div class="warn-box" data-term="noise">⚠ Probably noise right now: ${a.noise.map(escapeHtml).join(" · ")}. Autopilot won't take it; you still can.</div>` : ""}
@@ -474,22 +495,26 @@ function sparkSvg(values, p) {
 
 /* The panel drawn again from its last assessment, after a click the app refused - the button as it was. */
 function restoreDetail(id) {
-  if (S.selected === id && drawn && drawn.id === id) drawDetail(drawn.a);
+  if (S.selected === id && drawn && drawn.id === id) drawDetail(drawn.a, drawn.plan);
 }
 
-async function approve(id) {
+/* Execute, on the order the panel drew from `a`: that goes along, and the app refuses when it is no longer the
+   order it would send (r.changed) - the panel then shows the new one. */
+async function approve(id, a) {
   if (pending.has(id)) return;                        // one click at a time
   const btn = $("#btn-approve"), dismiss = $("#btn-reject");
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   if (dismiss) dismiss.disabled = true;
   setPending(id, "sending");                          // the row says so at once
   const symbol = (S.plays.find(x => x.id === id) || {}).symbol || "";
-  const r = await post(`/api/plays/${id}/approve`);
+  const p = a.play, order = { entry: p.entry, stop: p.stop, target: (p.targets || [])[0] ?? null, qty: a.order_preview.qty };
+  const r = await post(`/api/plays/${id}/approve`, order);
   pending.delete(id);
   if (r.ok) {
     const where = r.order_session === "EXTENDED" ? " (extended-hours limit)" : "";
-    // the shares sent: the last look re-sizes an entry it re-prices off the quote, so they can differ from the preview
-    const shares = r.qty ? `${num(r.qty, 0)} shares, ` : "";
+    // the shares sent and what they risk: the last look re-sizes an entry it re-prices off the quote, so both can
+    // differ from the preview - at a price that has run, fewer shares can risk more
+    const shares = r.qty ? `${num(r.qty, 0)} shares${r.est_risk ? ` risking ${usd(r.est_risk)}` : ""}, ` : "";
     toast(`Order sent for ${symbol}: ${shares}${r.order_type || ""} ${r.status || "ok"}${where}`, "good");
     mergePlay({ id, status: r.status === "FILLED" ? "FILLED" : "SUBMITTED", trade_id: r.trade_id || null });
     if (S.selected === id) selectPlay(id);            // another play picked meanwhile stays shown
@@ -505,7 +530,10 @@ async function approve(id) {
     if (r.already_executed) {
       mergePlay({ id, status: "FILLED", trade_id: r.trade_id || null });
       if (S.selected === id) selectPlay(id);
-    } else { renderPlays(); restoreDetail(id); }      // the row and the panel back as they were
+    } else {
+      if (r.changed && S.selected === id) selectPlay(id);      // the order as it is now, to look at again
+      renderPlays(); restoreDetail(id);               // the row and the panel back as they were
+    }
   }
 }
 

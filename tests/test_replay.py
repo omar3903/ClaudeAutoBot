@@ -4,6 +4,7 @@ and what the records and the noise report say."""
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 
 import numpy as np
 import pandas as pd
@@ -183,8 +184,13 @@ def test_the_news_checks_see_the_stories_out_by_each_bar_and_the_market_model():
     kw = dict(settings=EXACT, noise=NoiseSettings(min_expected_r=-99.0, abnormal_z=2.0), benchmark_bars=spy_bars,
               benchmark_daily=spy_daily)
     # no stories out: a momentum long chasing the move is flagged as a move without news
-    [quiet] = replay_intraday([_LongAtBar()], "NWS", session, daily, news=[{"at": f"{DAY}T18:00:00+00:00"}], **kw)
+    weeks_ago = {"at": f"{DAY - dt.timedelta(days=21)}T18:00:00+00:00"}          # its news was being read by then
+    [quiet] = replay_intraday([_LongAtBar()], "NWS", session, daily,
+                              news=[weeks_ago, {"at": f"{DAY}T18:00:00+00:00"}], **kw)
     assert "move_without_news" in quiet.noise
+    # the stock's first kept story came after the bar: nobody was reading its news yet, so the check stays silent
+    [before] = replay_intraday([_LongAtBar()], "NWS", session, daily, news=[{"at": f"{DAY}T18:00:00+00:00"}], **kw)
+    assert "move_without_news" not in before.noise
     # a story published before the bar: the move came with news, so the flag is off
     [told] = replay_intraday([_LongAtBar()], "NWS", session, daily, news=[{"at": f"{DAY}T12:00:00+00:00"}], **kw)
     assert "move_without_news" not in told.noise
@@ -282,9 +288,13 @@ def test_a_setup_confirming_on_the_closed_bar_fires_on_the_same_bar_in_the_repla
     assert pd.Timestamp(t.entered_at) == session.index[7] and t.entry == pytest.approx(100.95)
 
 
-def test_the_candle_just_begun_shows_its_open_and_nothing_of_how_it_went_on():
+def test_the_candle_just_begun_shows_its_open_and_nothing_of_how_it_went_on(monkeypatch):
     import fakes
     from autotradebot.indicators import ta
+    from autotradebot.util import clock
+
+    # a full session: the latest one may have been a half day, which the replay ends at 13:00
+    monkeypatch.setattr(clock, "now_ny", lambda: dt.datetime(2026, 9, 10, 17, 0, tzinfo=clock.NY))
 
     class _Reader(Strategy):
         key, kind, timeframe, title, thesis = "reader", StrategyKind.TECHNICAL, Timeframe.INTRADAY, "Test", "t"
@@ -336,16 +346,24 @@ def test_the_records_count_only_what_autopilot_would_take():
     assert kept[1].timeframe == "SWING"                                                # 0.55 clears the swing floor
 
 
-def test_the_replayed_plays_state_the_calibrated_odds_like_live():
+def test_a_replayed_play_states_the_setups_own_odds():
+    """Never the record's: it is made from the last replay of these very sessions, so it would judge a trade by
+    what came after it - and a record that had every play flagged as low value would leave the next one empty."""
     import fakes
 
-    bars, daily = fakes.intraday_bars("ODD"), fakes.daily_bars("ODD")
-    plain = replay_intraday([_LongAtBar()], "ODD", bars, daily, EXACT, QUIET, sessions=2)
-    leaning = replay_intraday([_LongAtBar()], "ODD", bars, daily, EXACT, QUIET, sessions=2,
-                              records={"long_at_bar": {"trades": 300, "win_rate": 0.3}})
-    assert plain and len(plain) == len(leaning)
-    assert plain[0].features["probability"] > leaning[0].features["probability"]      # shrunk toward the record
-    assert plain[0].features["confidence"] == leaning[0].features["confidence"]       # the setup's own view is unchanged
+    from autotradebot.research.runner import ReplayRunner
+
+    class _Reader(_LongAtBar):
+        handed: list = []
+
+        def generate(self, ctx):
+            self.handed.append(dict(ctx.records))
+            return super().generate(ctx)
+
+    trades = replay_intraday([_Reader()], "ODD", fakes.intraday_bars("ODD"), fakes.daily_bars("ODD"), EXACT, QUIET,
+                             sessions=2)
+    assert trades and _Reader.handed and not any(_Reader.handed)
+    assert "records" not in inspect.signature(ReplayRunner.start).parameters
 
 
 def test_no_fill_when_the_next_open_has_already_run_away():

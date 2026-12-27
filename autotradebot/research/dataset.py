@@ -46,11 +46,13 @@ def _row(source: str, features: Optional[Mapping[str, Any]], **fields: Any) -> D
 
 
 def live_rows(trades: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    """Closed trades the app took, with an entry context (older trades have none and are left out)."""
+    """Closed trades the app took, with an entry context (older trades have none and are left out) - but
+    not the ones the owner marked as left out of statistics: a model shouldn't learn from them either."""
     rows = []
     for t in trades:
         ctx = t.get("entry_context")
-        if t.get("status") != "CLOSED" or not ctx or t.get("pair_id") or t.get("r_multiple") is None:
+        if (t.get("status") != "CLOSED" or not ctx or t.get("pair_id") or t.get("r_multiple") is None
+                or t.get("excluded")):
             continue
         rows.append(_row("live", ctx, id=t["id"], run_id=None, symbol=t["symbol"], strategy=t["strategy"],
                          timeframe=t["timeframe"], side=t["side"], entered_at=t.get("entry_time"),

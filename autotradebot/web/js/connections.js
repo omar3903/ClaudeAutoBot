@@ -30,7 +30,7 @@ function render(d) {
       <div class="lockable"><span class="group-label">Paper trades on</span>${platforms}</div>
       ${problems.length ? `<div class="reasons">⚠ ${problems.map(escapeHtml).join("<br>")}</div>` : ""}
       <div class="row-gap"><button class="ghost mini" id="conn-reconnect">Reconnect</button>
-        <span class="muted small">Switching is blocked while positions are open on the current platform.</span></div>
+        <span class="muted small">Switching is blocked while positions are open on the current platform, and so is saving another account ID, host or port for it.</span></div>
     </section>
 
     <section class="conn">

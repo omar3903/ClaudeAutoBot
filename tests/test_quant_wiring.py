@@ -4,6 +4,7 @@ the statistical setups, earnings dates and the market's regime."""
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from types import SimpleNamespace
 
@@ -282,6 +283,33 @@ def test_a_check_is_learned_only_on_a_gap_that_matters_stands_out_of_the_noise_a
     assert skips == [] and row["verdict"].startswith("helps") and -2 < row["t"] < 0
     skips, row = removing(-0.3, 0.3, held_avg=0.5)     # clearly worse over every session, better on the held-out ones
     assert skips == [] and row["t"] <= -2 and row["held_out"]["verdict"].startswith("hurts")
+
+
+def test_a_check_seen_mostly_on_day_trades_is_not_learned_because_day_trades_do_worse():
+    """Day trades lose more to costs. A flag that sits mostly on them looks, in one table with the swing trades, as
+    if it removed losers - and inside each kind the trades it removes do no worse than the ones it keeps."""
+    split, early, late = {"INTRADAY": "2026-09-01", "SWING": "2026-09-01"}, "2026-08-20", "2026-09-03"
+
+    def trades(kind, avg, plain, flagged):
+        made = [t for day, share in ((early, 2), (late, 1))
+                for t in _spread(avg, plain * share, day) + _spread(avg, flagged * share, day, ["not_trending"])]
+        return [dataclasses.replace(t, timeframe=kind) for t in made]
+
+    both = trades("INTRADAY", -0.3, 20, 40) + trades("SWING", 0.2, 60, 6)
+    report = noise_report(both, split)
+    row = report["not_trending"]
+    assert row["t"] <= -2 and row["verdict"].startswith("helps") and row["held_out"]["verdict"].startswith("helps")
+    assert row["by_kind"]["INTRADAY"]["removes"] == 120 and row["by_kind"]["SWING"]["removes"] == 18
+    assert learned_skips(report) == []
+    # a flag that does remove losers, on both kinds, is still learned
+    worse = [dataclasses.replace(t, r=t.r - 1.0) if t.noise else t for t in both]
+    # (the swing trades' held-out part has only 6 flagged: too few to tell, so the check waits for more)
+    assert learned_skips(noise_report(worse, split)) == []
+    enough = trades("INTRADAY", -0.3, 20, 40) + trades("SWING", 0.2, 60, 12)
+    worse = [dataclasses.replace(t, r=t.r - 1.0) if t.noise else t for t in enough]
+    assert learned_skips(noise_report(worse, split)) == ["not_trending"]
+    # and a replay saved before the kinds were measured apart teaches nothing
+    assert learned_skips({"not_trending": {k: v for k, v in row.items() if k != "by_kind"}}) == []
 
 
 def test_the_held_out_sessions_are_the_latest_third():

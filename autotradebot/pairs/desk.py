@@ -7,7 +7,9 @@ How it stays safe:
 
 - both legs are market orders, in the regular session only, sent one straight after the
   other. If the second can't be sent, doesn't fill, or both haven't filled within two
-  minutes, whatever did fill is closed again: a pair is never left half on;
+  minutes, whatever did fill is closed again: a pair is never left half on. One the app was
+  still entering when it stopped is judged at the next start, once its orders have been
+  looked for at the broker;
 - the legs carry no stop or target of their own, so the regular exit manager leaves them
   alone. The desk closes both together: back at the mean, at the stop, at the time stop -
   and at once, any time of day, when the pair has lost ``emergency_loss_r`` times its
@@ -29,7 +31,7 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -73,6 +75,8 @@ class PairDesk:
         self.refreshed_for: Optional[str] = None
         self._legs: Dict[str, Tuple[Play, Play]] = {}
         self._entering_at: Dict[str, float] = {}
+        self._left_at: Dict[str, float] = {}    # an earlier run's pair -> when its legs were found still working
+        self._loose_said: Set[str] = set()      # the pairs waiting on shares with no record, once said (_unrecorded)
         self._exit_sent_at: Dict[str, float] = {}
         self._lock = threading.RLock()
         self._load()
@@ -123,6 +127,12 @@ class PairDesk:
                          "side": {"enter_long": LONG_SPREAD, "enter_short": SHORT_SPREAD}.get(wanted)})
         return rows
 
+    def _away(self) -> Set[str]:
+        """The pairs with a leg open in another IBKR account than the one connected now (Repository.open_trades'
+        ``other_account``). They wait as they are for that account to be connected again: nothing of them can be
+        closed until then, and they take no place in this one."""
+        return {t["pair_id"] for t in self.repo.open_trades() if t.get("pair_id") and t.get("other_account")}
+
     # ------------------------------------------------------------------ entering
     def enter(self, pair_id: str, *, executor, account, prices: Mapping[str, float], closes: Closes,
               risk_dollars: float, max_leg_value: float, buying_power: float, holding: Iterable[str],
@@ -132,7 +142,8 @@ class PairDesk:
             return _no(f"{pair_id} isn't on the pairs watch list any more.")
         if clock.current_session() is not clock.Session.REGULAR:
             return _no("Pairs are entered in the regular session only - both legs go in at the market.")
-        active = self.repo.pair_trades(statuses=ACTIVE)
+        away = self._away()
+        active = [r for r in self.repo.pair_trades(statuses=ACTIVE) if r["id"] not in away and r["venue"] == venue]
         if any(r["pair"] == m.id for r in active):
             return _no(f"{m.id} is already on.")
         if len(active) >= int(self.cfg.max_open_pairs):
@@ -156,6 +167,8 @@ class PairDesk:
             return _no("The position size rounds to zero: " + "; ".join(size.caps))
         side = LONG_SPREAD if wanted == "enter_long" else SHORT_SPREAD
         pid = f"pair_{uuid.uuid4().hex[:12]}"
+        with self._lock:                                # before it's on record: sync, on its own thread, would take a
+            self._entering_at[pid] = time.monotonic()   # pair without a time for one an earlier run left half entered
         self.repo.create_pair_trade({
             "id": pid, "pair": m.id, "first": m.first, "second": m.second, "side": side, "status": "ENTERING",
             "venue": venue, "by": by, "hedge": m.hedge, "lookback": m.lookback, "half_life": m.half_life,
@@ -170,12 +183,15 @@ class PairDesk:
             self.repo.record_play(leg)                  # a trade's play must be on record before the trade opens
         sent = self._send(executor, first, account)
         if not sent.get("ok"):
-            return self._fail(pid, f"The {m.first} order wasn't sent: {sent.get('reason')}")
+            self._never_sent([p for p in (first, second) if p is second or p.status is PlayStatus.ERROR])
+            self._unwind(executor, [first])             # unanswered, it may have reached the broker all the same
+            return self._fail(pid, f"The {m.first} order {_not_sent(sent)}: {sent.get('reason')}")
         sent = self._send(executor, second, account)
         if not sent.get("ok"):
-            self._unwind(executor, [first])
-            return self._fail(pid, f"The {m.second} order wasn't sent ({sent.get('reason')}), so the {m.first} "
-                                   "leg was closed again.")
+            self._never_sent([second] if second.status is PlayStatus.ERROR else [])
+            self._unwind(executor, [first, second])
+            return self._fail(pid, f"The {m.second} order {_not_sent(sent)} ({sent.get('reason')}), so the {m.first} "
+                                   "leg is being closed again.")
         with self._lock:
             self._legs[pid], self._entering_at[pid] = (first, second), time.monotonic()
         self.sync(executor)
@@ -187,10 +203,25 @@ class PairDesk:
                          f"spread was at z {z:+.2f}. Planned risk ${size.dollar_risk:,.0f}.")}
 
     def sync(self, executor) -> None:
-        """Turn entering pairs into open ones once both legs have filled - or unwind them."""
+        """Turn entering pairs into open ones once both legs have filled - or unwind them - and close the legs whose
+        pair is over (_close_left_over). Run with pairs switched off too (the engine's _pairs_pass).
+
+        One an earlier run was still entering - or this one, when the broker has been connected afresh since - waits
+        until the executor has looked for its legs: it takes over the ones still working, and books the ones that filled
+        meanwhile (Executor.looking_for_entries). Judged before that, a leg the broker holds would look like one that
+        never filled: the other would be sold, and that one left behind with no record. Legs found still working then
+        get the same two minutes. A pair whose legs are on another venue than the orders go to now, or in another
+        account, waits as it is until that one is connected again: nothing of it can be looked for or closed here.
+        Nor is a leg closed while the account holds the other's shares with no record of them (_unrecorded)."""
+        away = self._away()
         for rec in self.repo.pair_trades(statuses=["ENTERING"]):
             pid = rec["id"]
-            legs = {t["symbol"]: t for t in self.repo.trades_for_pair(pid)}
+            if rec["venue"] != executor.venue or pid in away:
+                continue
+            with executor.lock:         # in one go: no order sync takes a leg over, books it or lets it go in between
+                looking = executor.looking_for_entries(_as_dt(rec["created_at"]))
+                working = {w["symbol"]: w["play_id"] for w in executor.working_entries() if w["pair_id"] == pid}
+                legs = {t["symbol"]: t for t in self.repo.trades_for_pair(pid)}
             first, second = legs.get(rec["first"]), legs.get(rec["second"])
             if first and second and first["status"] == "OPEN" and second["status"] == "OPEN":
                 self.repo.update_pair_trade(
@@ -201,33 +232,89 @@ class PairDesk:
                 self.bus.publish("pairs.opened", pair_trade_id=pid, pair=rec["pair"])
                 log.info("pair %s on: %s", pid, rec["pair"])
                 continue
+            if looking:
+                continue
             plays = self._legs.get(pid)
             failed = plays is not None and any(p.status in (PlayStatus.CANCELED, PlayStatus.ERROR) for p in plays)
-            stale = time.monotonic() - self._entering_at.get(pid, float("-inf")) > ENTRY_TIMEOUT_S
+            since = self._entering_at.get(pid)
+            if since is None:           # an earlier run's: with none of its legs working, nothing more will fill
+                since = self._left_at.setdefault(pid, time.monotonic()) if working else float("-inf")
+            stale = time.monotonic() - since > ENTRY_TIMEOUT_S
             if not (failed or stale):
                 continue
-            for p in plays or ():
-                if not p.trade_id:
-                    executor.cancel_entries_for(p.id)
+            ended = {p.symbol for p in plays or () if self._ended_unfilled(p.id)}
+            loose = self._unrecorded(executor, rec, set(legs) | set(working) | ended)
+            if loose is None or loose:
+                if loose and pid not in self._loose_said:
+                    self._loose_said.add(pid)
+                    log.warning("pair %s (%s): the account holds %s shares with no record, and the broker's executions "
+                                "don't show the leg's fill - nothing of the pair is closed before they are exited",
+                                pid, rec["pair"], " and ".join(loose))
+                continue
+            for play_id in working.values():
+                executor.cancel_entries_for(play_id)
             for t in (first, second):
                 if t and t["status"] == "OPEN":
-                    executor.close_trade(t["id"], reason="pair-unwind")
-            self._fail(pid, "One leg didn't fill, so the other was closed again." if failed else
-                       "The legs didn't both fill in time, so what did fill was closed again.")
+                    self._close_leg(executor, t, "pair-unwind", executor.pending_exit_trade_ids())
+            self._fail(pid, "One leg didn't fill, so the other is being closed again." if failed else
+                       "The legs didn't both fill in time, so what did fill is being closed again.")
+        self._close_left_over(executor)
+
+    def _ended_unfilled(self, play_id: str) -> bool:
+        """A leg's order ended with nothing bought for certain, by its play row: shares held of its stock with no
+        record aren't the leg's. An order lost track of (UNKNOWN) may have filled, so it isn't one."""
+        row = self.repo.get_play(play_id) or {}
+        outcome = (row.get("evidence") or {}).get("entry_outcome") or {}
+        return outcome.get("status") in ("CANCELED", "EXPIRED", "REJECTED", "NOT_SENT")
+
+    @staticmethod
+    def _unrecorded(executor, rec: Mapping[str, Any], known: Set[str]) -> Optional[List[str]]:
+        """The stocks of an entering pair whose leg isn't accounted for (not among ``known``: those with a record, with
+        an order followed, or known to have ended unfilled) though the account holds shares of it, on the leg's side,
+        that no record explains; None when that can't be read.
+        The leg filled and the broker's executions no longer say so: IBKR lists only the day's, and the app was started
+        on a later one. Closing the other leg then would leave these shares alone. They hedge it while both are held,
+        and it is closed once they have been exited (Shares without a record)."""
+        long_first = rec["side"] == LONG_SPREAD
+        out = []
+        for symbol, side in ((rec["first"], "LONG" if long_first else "SHORT"),
+                             (rec["second"], "SHORT" if long_first else "LONG")):
+            if symbol in known:
+                continue
+            held = executor.held_beyond_records(symbol, side)
+            if held is None:
+                return None
+            if held > 1e-9:
+                out.append(symbol)
+        return out
+
+    def _close_left_over(self, executor) -> None:
+        """Close the legs whose pair is over or never came together: one booked after its pair was given up, and one
+        whose close was refused - before the open, say - or ended unfilled. Tried again every EXIT_RETRY_S until it is
+        out: nothing else closes it, as it has no stop and the exit manager leaves it to the desk. One held on another
+        venue or in another account waits for that one."""
+        away = self._away()
+        legs = [t for t in self.repo.open_trades() if t.get("pair_id") and t["pair_id"] not in away
+                and (t.get("broker") or "paper") == executor.venue]
+        if not legs:
+            return
+        on = {r["id"] for r in self.repo.pair_trades(statuses=ACTIVE)}    # in one read: one just opened is in it
+        pending = executor.pending_exit_trade_ids()
+        for t in legs:
+            if t["pair_id"] not in on:
+                self._close_leg(executor, t, "pair-unwind", pending)
 
     # ------------------------------------------------------------------ managing
     def manage(self, executor, prices: Mapping[str, float], closes: Closes, *, in_window: bool,
                now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
         """Close pairs whose rules say so, finish pairs whose legs are both out, and close any leg
-        left without its partner."""
+        left without its partner or its pair (_close_left_over) - of the pairs in the account connected now (_away)."""
         now = now or clock.now_ny()
+        self._close_left_over(executor)
         pending = executor.pending_exit_trade_ids()
-        legs = [t for t in self.repo.open_trades() if t.get("pair_id")]
-        active = {r["id"]: r for r in self.repo.pair_trades(statuses=["OPEN", "CLOSING"])}
-        entering = {r["id"] for r in self.repo.pair_trades(statuses=["ENTERING"])}
-        for t in legs:
-            if t["pair_id"] not in active and t["pair_id"] not in entering:
-                self._close_leg(executor, t, "pair-unwind", pending)           # its pair is over or never came together
+        away = self._away()
+        legs = [t for t in self.repo.open_trades() if t.get("pair_id") and t["pair_id"] not in away]
+        active = {r["id"]: r for r in self.repo.pair_trades(statuses=["OPEN", "CLOSING"]) if r["id"] not in away}
         by_pair: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
         for t in legs:
             by_pair[t["pair_id"]][t["symbol"]] = t
@@ -278,10 +365,14 @@ class PairDesk:
         return EXIT_REASONS.get(signal(z, rec["side"], held, model) or ""), z, r_now
 
     def close(self, pair_trade_id: str, executor, reason: str = "manual") -> Dict[str, Any]:
-        """Exit both legs of a pair at the market."""
+        """Exit both legs of a pair at the market. When a leg's exit wasn't sent, the answer's ``reason`` says which
+        and why."""
         rec = self.repo.get_pair_trade(pair_trade_id)
         if rec is None or rec["status"] not in ("OPEN", "CLOSING"):
             return _no("That pair trade isn't open.")
+        if pair_trade_id in self._away():
+            return _no(f"{rec['pair']} was opened in another IBKR account than the one connected now - log IB Gateway "
+                       "back in to that account to close it.")
         self.repo.update_pair_trade(pair_trade_id, status="CLOSING", exit_reason=reason)
         results = []
         for t in self.repo.trades_for_pair(pair_trade_id):
@@ -290,10 +381,11 @@ class PairDesk:
                 self._exit_sent_at[t["id"]] = time.monotonic()
                 results.append({"symbol": t["symbol"], "ok": bool(out.get("ok")), "reason": out.get("reason", "")})
         failed = [r for r in results if not r["ok"]]
-        note = (f"Exit sent for both legs of {rec['pair']}." if not failed else
-                f"Not every leg of {rec['pair']} could be closed ({'; '.join(r['symbol'] + ': ' + r['reason'] for r in failed)}) "
-                "- the desk keeps trying.")
-        return {"ok": not failed, "note": note, "results": results}
+        if failed:
+            why = "; ".join(r["symbol"] + ": " + r["reason"] for r in failed)
+            note = f"Not every leg of {rec['pair']} could be closed ({why}) - the desk keeps trying."
+            return {"ok": False, "reason": note, "note": note, "results": results}
+        return {"ok": True, "note": f"Exit sent for both legs of {rec['pair']}.", "results": results}
 
     def _close_leg(self, executor, t: Mapping[str, Any], reason: str, pending: set) -> None:
         if t["id"] in pending:
@@ -347,7 +439,20 @@ class PairDesk:
         qty = min(abs(position.quantity), float(leg.suggested_qty))
         return executor.flatten_untracked(leg.symbol, "LONG" if position.quantity > 0 else "SHORT", qty)
 
+    def _never_sent(self, plays: Iterable[Play]) -> None:
+        """Say on the play rows of legs that never went out - refused, or not sent as the other was - that they bought
+        nothing: a leg's row still on offer is looked for at the next start as one that may have filled
+        (Repository.submitted_plays)."""
+        for p in plays:
+            try:
+                self.repo.settle_play(p.id, PlayStatus.ERROR.value, {"status": "NOT_SENT", "at": _now().isoformat()})
+            except Exception:  # noqa: BLE001 - it is only looked for once too often
+                log.debug("couldn't note that the %s leg never went out", p.symbol, exc_info=True)
+
     def _unwind(self, executor, plays: Iterable[Play]) -> None:
+        """Take the legs off again. One the app hasn't heard filled yet - at IBKR a send never comes back filled - is
+        called off and followed: what it bought is booked when the broker says so, and closed then (_close_left_over),
+        as is a leg whose close is refused here."""
         for p in plays:
             if p.trade_id:
                 executor.close_trade(p.trade_id, reason="pair-unwind")
@@ -365,6 +470,8 @@ class PairDesk:
         with self._lock:
             self._legs.pop(pid, None)
             self._entering_at.pop(pid, None)
+            self._left_at.pop(pid, None)
+            self._loose_said.discard(pid)
 
     # ------------------------------------------------------------------ what the dashboard shows
     def trade_rows(self, prices: Mapping[str, float], closes: Closes, statuses: List[str] = ACTIVE,
@@ -445,6 +552,11 @@ def _leg(model: PairModel, symbol: str, side: Side, price: float, qty: int, pair
                 rationale=f"one leg of the {model.id} pair", tags=["pair-leg"], pair_id=pair_trade_id)
     play.suggested_qty = int(qty)
     return play
+
+
+def _not_sent(sent: Mapping[str, Any]) -> str:
+    """How a leg's order failed, in words: an order the broker didn't answer in time may have reached it."""
+    return "got no answer" if sent.get("sent_unknown") else "wasn't sent"
 
 
 def _leg_reason(reason: Optional[str]) -> str:
