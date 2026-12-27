@@ -827,6 +827,13 @@ def test_nothing_is_sized_on_the_account_before_while_the_new_one_hasnt_been_rea
     engine._stop.clear()
     engine._snapshot_loop()
     assert saved == [5_000.0] and engine._armed                             # judged once it has been read, unasked
+    engine._stop.clear()
+    engine._snapshot_loop()
+    assert saved == [5_000.0]                                               # kept every five minutes, not at every pass
+    engine._account_saved = (engine._account_saved[0], engine._account_saved[1] - engine.ACCOUNT_SAVE_S)
+    engine._stop.clear()
+    engine._snapshot_loop()
+    assert saved == [5_000.0, 5_000.0]
     assert not [r for r in engine.assess_play(play.id)["reasons"] if "hasn't been read" in r]
 
 

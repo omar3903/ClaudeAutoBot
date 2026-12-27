@@ -8,7 +8,10 @@ import datetime as dt
 import threading
 import time
 
+import fakes
 from test_engine import _connect, engine, gateway, port  # noqa: F401 - pytest fixtures
+from autotradebot.core.enums import Side, StrategyKind, Timeframe
+from autotradebot.core.models import Play
 from autotradebot.engine import journal_ops
 from autotradebot.scanner import schedule
 from autotradebot.util import clock
@@ -53,6 +56,32 @@ def test_after_the_close_the_market_is_downloaded_and_the_movers_join_the_review
     chart = engine.mover_chart(day, rows[0]["symbol"])
     assert chart["ok"] and chart["daily"] and chart["row"]["symbol"] == rows[0]["symbol"]
     assert not engine.mover_chart(day, "NOPE")["ok"]
+
+
+def test_a_review_written_without_the_gateway_follows_the_plays_once_it_is_there(engine, port, monkeypatch):
+    day = _session(monkeypatch)
+    symbols = fakes.SYMBOLS[:3]
+    for symbol in symbols:                                               # offered that session, and not taken
+        candles = fakes.intraday_bars(symbol)
+        candles = candles[candles.index.date == day]
+        price = round(float(candles["close"].iloc[12]), 2)
+        play = Play(symbol=symbol, side=Side.LONG, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+                    timeframe=Timeframe.INTRADAY, entry=price, stop=round(price * 0.99, 2),
+                    targets=[round(price * 1.02, 2)], confidence=0.6, probability=0.5)
+        play.created_at = candles.index[12].to_pydatetime().astimezone(dt.timezone.utc)
+        engine.repo.record_play(play)
+    engine._started_at -= engine.JOURNAL_GATEWAY_WAIT_S + 1
+    engine._review_if_due()                                              # ten minutes on, still nobody logged in
+    shadows = engine.journal_review(day)["shadows"]
+    assert (shadows["eligible"], shadows["followed"]) == (3, 0) and "wasn't connected" in shadows["note"]
+    assert engine._journal_checked is None
+
+    _connect(engine, port)
+    engine._movers_retry_at = 0.0
+    engine._review_if_due()
+    review = engine.journal_review(day)
+    assert review["shadows"]["followed"] == 3 and not review["shadows"].get("note") and review["movers"]["ok"]
+    assert len(engine.repo.shadow_trades(day)) == 3 and engine._journal_checked == day      # learned from, and done
 
 
 def test_a_rebuild_after_a_restart_reads_the_candles_and_rebuilds_the_movers(engine, port, monkeypatch):

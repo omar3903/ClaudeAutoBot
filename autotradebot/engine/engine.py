@@ -155,9 +155,12 @@ _Bars = Union[List[Tuple[dt.datetime, float, float]], _CandlesUnread]
 
 
 class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayStateOps):
-    #: retry the Gateway the switches want this often (longer after a failed connect)
-    CONNECT_RETRY_S = 15.0
-    CONNECT_RETRY_AFTER_FAIL_S = 60.0
+    #: look for the Gateway the switches want this often (less often after a failed connect: it answers a little
+    #: before it has loaded the account)
+    CONNECT_RETRY_S = 5.0
+    CONNECT_RETRY_AFTER_FAIL_S = 15.0
+    #: the account's value is saved this often while it can be read
+    ACCOUNT_SAVE_S = 300.0
     #: after a scan fails (usually: no Gateway yet), wait this long before the next scheduled one
     SCAN_RETRY_S = 60.0
     #: while quitting, re-send closes that haven't taken this often
@@ -308,6 +311,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._gateway_late_on: Optional[dt.date] = None
         self._account: Optional[Account] = None
         self._account_broker: Optional[BrokerAdapter] = None    # the broker it was read from (account_is_current)
+        self._account_saved: Tuple[str, float] = ("", 0.0)       # the venue and when its value was last saved
         #: what open_losses_usd couldn't measure as it should on its last reading, in words ("" = nothing)
         self.open_losses_note: str = ""
         self._account_at = 0.0
@@ -1198,16 +1202,20 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 self.connections.refresh()
                 self._retry_connection()
                 self._watch_gateway()
-                if self._refresh_account():
+                read = self._refresh_account()
+                if read:
                     self._reconcile_if_due()
                 state = self.snapshot()
-                if self._account and self.account_is_current():
+                saved = (self._venue, time.monotonic())
+                if read and self.account_is_current() and (
+                        saved[0] != self._account_saved[0] or saved[1] - self._account_saved[1] >= self.ACCOUNT_SAVE_S):
+                    self._account_saved = saved
                     self.repo.snapshot_account(self._account, self._venue,
                                                realized_day=state["pnl"].get("realized_today", 0.0))
                 self._publish("account.snapshot", state=state)
             except Exception:  # noqa: BLE001
                 log.exception("snapshot failed")
-            self._snapshot_wake.wait(10.0 if self._autopilot_day_active() else 30.0)
+            self._snapshot_wake.wait(10.0 if self._autopilot_day_active() or not self.connections.connected else 30.0)
             self._snapshot_wake.clear()
 
     #: the least time between two of the loop's position checks
