@@ -1317,9 +1317,9 @@ Two rules keep it safe:
   stop, which the group cut below the size the app last gave it, and is booked at the target's price.
   In the minute after a connect IBKR's lists are still reloading, so a fill missing from them
   proves nothing: the first target's part waits that minute out (and longer, while the executions
-  can't be read and the account shows fewer shares than are on record), and so does any other exit
-  when shares on record are missing from the account - but never the exit at the stop. That one
-  goes for the shares the account holds, as a missed stop is worse. With two records in one
+  can't be read and the account shows fewer shares than are on record), and so does a whole exit
+  when the stock has two records and shares of theirs are missing from the account, unless the price
+  is through the stop: a missed stop is worse. Any other goes for the shares held. With two records in one
   stock and fewer shares held than the two add up to, an exit of one leaves the shares the stop
   resting for the other covers: that stop hasn't sold them, and would sell them again. An exit still
   waiting after a minute and a half - however far apart its tries - is reported on the
