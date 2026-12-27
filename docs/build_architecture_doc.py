@@ -480,9 +480,9 @@ def fig_sequence() -> str:
                 s.text(xa + 26, yy + 10, label, 7.5)
             y[0] += 26
             return
-        s.line(xa, yy, xb, yy, end="open" if ret else "arr", dash="3,2" if (dash or ret) else None)
         mid = (xa + xb) / 2
-        s.label(mid, yy - 3, label, 7.5)
+        s.label(mid, yy - 4, label, 7.5)                # first: its white backing would hide the arrow
+        s.line(xa, yy, xb, yy, end="open" if ret else "arr", dash="3,2" if (dash or ret) else None)
         y[0] += 20
 
     def note(text, ytop=None):
