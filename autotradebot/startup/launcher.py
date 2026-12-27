@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from ..config import (DATA_DIR, LOCK_PATH, LOG_DIR, PROJECT_ROOT, RUNTIME_PATH, STARTED_WITH, Settings,
                       get_settings, settings_now)
@@ -46,7 +46,8 @@ CTRL_C = frozenset({0xC000013A, 130, -int(signal.SIGINT)})
 RESTART_S = 30.0
 #: how often the Gateway is looked at, and how long it may be gone first: its nightly restart takes a minute or two
 LOOK_S, GONE_S = 30.0, 180.0
-#: a login that got no answer is sent again after an hour, up to three in one outage; a refused one never is
+#: a login that got no answer is sent again after an hour, up to three in one outage; a refused one never is. When
+#: no login window came up, nothing was sent, and the next try comes after GONE_S
 AGAIN_S, MOST_LOGINS = 3600.0, 3
 #: a Gateway the owner is just logging in gets this long before it is taken for one that is stuck
 PATIENCE_S = 20.0
@@ -97,9 +98,11 @@ class GatewayKeeper:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        # in this outage: the logins sent, which saved login went out last, and when the Gateway is looked after next
+        # in this outage: the logins tried, which saved login went out last, and when the Gateway is looked after next
         self._logins, self._sent = 0, 0
         self._next_at: Optional[float] = None
+        self._seen: Set[int] = set()                           # the Gateways that were open at the last look
+        self._told: Set[int] = set()                           # the ports of others that were spoken of already
 
     @property
     def _port(self) -> int:
@@ -111,11 +114,12 @@ class GatewayKeeper:
     def _elsewhere(self, gateways: Dict[int, Set[int]]) -> bool:
         """Whether a Gateway is logged in, but not on the paper port. Another program may be trading through it,
         perhaps on the live account: then none is closed, and none is opened beside it."""
-        others = sorted(set().union(*gateways.values()) - {self._port})
-        if others:
-            say(f"An IB Gateway is logged in on port {', '.join(map(str, others))}, not on your paper port "
+        others = set().union(*gateways.values()) - {self._port}
+        if others and others != self._told:
+            say(f"An IB Gateway is logged in on port {', '.join(map(str, sorted(others)))}, not on your paper port "
                 f"{self._port}: none is closed or opened. If that is your paper account, set its port in the "
                 "dashboard under Connections; if not, log in to paper yourself.")
+        self._told = others
         return bool(others)
 
     def bring_up(self) -> None:
@@ -150,8 +154,9 @@ class GatewayKeeper:
                 time.sleep(1.0)
         self._log_in()
 
-    def look(self) -> None:
-        """While the app runs: log in again once the Gateway has been gone for a while."""
+    def look(self, stop: Callable[[], bool] = lambda: False) -> None:
+        """While the app runs: log in again once the Gateway has been gone for a while. A login under way is cut
+        short when ``stop`` says so."""
         now = time.monotonic()
         self._settings = settings_now()                        # the port may have been changed in the dashboard since
         if self.connected():
@@ -165,31 +170,37 @@ class GatewayKeeper:
             return
         if self._logins and login != self._sent:                # saved again since the last one went out: its turn now
             self._logins, self._next_at = 0, now
-        if now < self._next_at or self._logins >= MOST_LOGINS:
+        if self._logins >= MOST_LOGINS:
+            return
+        gateways = gateway.ports(gateway.find())
+        if set(gateways) - self._seen:                          # just opened: someone may be logging in to it
+            self._next_at = max(self._next_at, now + GONE_S)
+        self._seen = set(gateways)
+        if now < self._next_at or self._elsewhere(gateways):
             return
         say("IB Gateway has been gone for a while: logging in again.")
-        self._log_in()
+        self._log_in(stop)
 
     def _reset(self) -> None:
-        self._logins, self._next_at = 0, None
+        self._logins, self._next_at, self._seen, self._told = 0, None, set(), set()
         REFUSED_LOGIN.unlink(missing_ok=True)
 
-    def _log_in(self) -> None:
+    def _log_in(self, stop: Callable[[], bool] = lambda: False) -> None:
         self._logins += 1
         self._sent = saved_login.saved_at() or 0
-        self._next_at = time.monotonic() + AGAIN_S
         exe = gateway.find()
-        gateways = gateway.ports(exe)
-        if self._elsewhere(gateways):
-            return
-        if gateways:
+        if gateway.ports(exe):
             # it stands at its login window, or at a message there that nobody answers (what the weekly login leaves
             # behind). A fresh one has neither, and its windows can be read, which one opened by hand doesn't allow
             say("IB Gateway is open but not logged in: closing it, to open it afresh.")
             gateway.close_waiting(exe)
         say("Opening IB Gateway and logging in to your paper account...")
         gateway.open_program(exe)
-        report = gateway.run_login(exe, self._port)
+        report = gateway.run_login(exe, self._port, stop=stop)
+        self._next_at = time.monotonic() + (GONE_S if report.outcome is Outcome.NO_WINDOW else AGAIN_S)
+        self._seen = set(gateway.ports(exe))
+        if stop():
+            return
         for line in explain(report):
             say(line)
         if report.outcome is Outcome.REFUSED:
@@ -289,7 +300,7 @@ def _wait(app: subprocess.Popen, keeper: GatewayKeeper) -> int:
         except subprocess.TimeoutExpired:
             pass
         try:
-            keeper.look()
+            keeper.look(stop=lambda: app.poll() is not None)
         except Exception as e:  # noqa: BLE001 - looking after the Gateway must never stop looking after the app
             say(f"IB Gateway couldn't be looked at: {type(e).__name__}")
 

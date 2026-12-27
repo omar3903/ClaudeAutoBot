@@ -193,22 +193,32 @@ def _quote(window: JavaWindow, words: str, login: Login) -> str:
 
 
 # ---- the helper process --------------------------------------------------------------------- #
-def run_login(exe: Path, port: int, window_s: float = 90.0, ready_s: float = 120.0) -> Report:
+def run_login(exe: Path, port: int, window_s: float = 90.0, ready_s: float = 120.0,
+              stop: Callable[[], bool] = lambda: False) -> Report:
     """Do :func:`log_in` in a process of its own: a call into the Gateway that never comes back can't hold up
-    the caller, and nothing stays attached to the Gateway afterwards. The helper reads the saved login itself."""
-    try:
-        done = subprocess.run([sys.executable, "-m", __name__, str(exe), str(port), str(window_s), str(ready_s)],
+    the caller, and nothing stays attached to the Gateway afterwards. The helper reads the saved login itself.
+    It is ended at once when ``stop`` says so, or on a Ctrl+C."""
+    helper = subprocess.Popen([sys.executable, "-m", __name__, str(exe), str(port), str(window_s), str(ready_s)],
                               cwd=str(Path(__file__).resolve().parents[2]), env=java_windows.environment(),
-                              capture_output=True, text=True,
-                              encoding="utf-8", stdin=subprocess.DEVNULL, timeout=window_s + ready_s + 60,
+                              text=True, encoding="utf-8", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,
                               creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
-        answer = json.loads(done.stdout.strip().splitlines()[-1])
+    give_up = time.monotonic() + window_s + ready_s + 60
+    try:
+        while helper.poll() is None:
+            if stop():
+                return Report(Outcome.WAITING, "the login was cut short")
+            if time.monotonic() >= give_up:
+                return Report(Outcome.WAITING, "the login window stopped answering")
+            time.sleep(0.25)
+        answer = json.loads(helper.stdout.read().strip().splitlines()[-1])
         return Report(Outcome(answer["outcome"]), answer["says"])
-    except subprocess.TimeoutExpired:
-        return Report(Outcome.WAITING, "the login window stopped answering")
-    except (OSError, ValueError, IndexError, KeyError):
+    except (ValueError, IndexError, KeyError):
         # it ended without a word: a login may have been sent, so it reads as one without an answer
         return Report(Outcome.WAITING, "the login helper stopped unexpectedly")
+    finally:
+        helper.kill()
+        helper.communicate()
 
 
 def _helper(exe: str, port: str, window_s: str, ready_s: str) -> Report:

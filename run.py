@@ -175,14 +175,18 @@ def serve(args: argparse.Namespace, s: Settings) -> None:
     url = f"http://{args.host}:{args.port}/"
     if not args.no_browser and s.secrets.open_browser_on_start:
         def _open():
-            time.sleep(1.6)
+            give_up = time.monotonic() + 120                   # the page answers once the engine has started
+            while not port_is_open(args.host, args.port) and time.monotonic() < give_up:
+                time.sleep(0.2)
             try:
                 webbrowser.open(url)
             except Exception:  # noqa: BLE001
                 pass
         threading.Thread(target=_open, daemon=True).start()
 
-    print(f"\n  AutoTradeBot -> {url}\n")
+    print(f"\n  AutoTradeBot -> {url}"
+          "\n  To stop it, press Quit on that page (or Ctrl+C here). Closing this window ends it at once, and open "
+          "positions\n  are then only watched by the stops that rest at the broker.\n")
     if s.config.app.keep_awake and keep_awake():          # this (main) thread lives as long as the app
         print("  Keeping this computer awake while the app runs (app.keep_awake in config.yaml).\n")
     if args.reload:
@@ -192,8 +196,9 @@ def serve(args: argparse.Namespace, s: Settings) -> None:
 
     from autotradebot.server.app import app
 
-    server = GuardedServer(uvicorn.Config(app, host=args.host, port=args.port,
-                                          log_level=log_level, **NO_PROXY_HEADERS), app)
+    # uvicorn's messages go through the app's own log, so that a start that fails is in the file too
+    server = GuardedServer(uvicorn.Config(app, host=args.host, port=args.port, log_level=log_level, log_config=None,
+                                          access_log=False, **NO_PROXY_HEADERS), app)
     app.state.shutdown = lambda: setattr(server, "should_exit", True)
     try:
         server.run()

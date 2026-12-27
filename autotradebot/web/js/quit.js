@@ -100,7 +100,7 @@ export function showShutdown(note, warn = false) {
   d.className = "shutdown";
   d.innerHTML = `<div class="card"><h2>AutoTradeBot has shut down</h2>
     <p${warn ? ' class="warn-box"' : ""}>${escapeHtml(note || "")}</p>
-    <p class="muted">You can close this tab. Start it again with <code>python run.py</code>.</p></div>`;
+    <p class="muted">You can close this tab. Start it again with <code>scripts\\start.bat</code>, or <code>python run.py</code>.</p></div>`;
   document.body.appendChild(d);
 }
 

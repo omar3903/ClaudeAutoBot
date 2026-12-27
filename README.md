@@ -389,8 +389,8 @@ Give it your login once:
 .venv\Scripts\python.exe scripts\start.py --save-login
 ```
 
-You type the paper username and password yourself, and Windows keeps them in its Credential Manager, encrypted for
-your Windows user: they are never in the project, in `.env`, in a log or on a command line. Use the **paper**
+You type the paper username and the password (twice) yourself, and Windows keeps them in its Credential Manager,
+encrypted for your Windows user: they are never in the project, in `.env`, in a log or on a command line. Use the **paper**
 username and its own password, not your live ones (*Client Portal → Settings → Paper Trading Account* shows the
 username and sets the password): any program you run could ask Windows for a saved login. `--forget-login` deletes
 it. Without a saved login the button opens the Gateway and you log in at its window.
@@ -399,17 +399,22 @@ What it does and doesn't do:
 
 * **Paper only.** It switches the Gateway's window to *Paper Trading* and presses nothing but *Paper Log In*. With
   the app set to Live it leaves the Gateway to you.
-* **A refused login is never repeated** until the Gateway has been connected again, so a wrong password can't lock
-  the account. One that got no answer is sent again after an hour, three times at most. Anything it doesn't know -
-  another session, a second factor, a window it has never seen - is left to you, and quoted in the terminal.
+* **A refused login is never repeated**, not by the next start either, until the Gateway has been connected again or
+  you save another login: a wrong password can't lock the account. One that got no answer is sent again after an
+  hour, three times at most. Anything it doesn't know - another session, a second factor, a window it has never
+  seen - is left to you, and quoted in the terminal.
 * **It accepts one notice for you**: *"This is not a brokerage account"*, which IBKR shows after a paper login and
   which keeps every program out until it is accepted.
 * **It stays on watch.** The app is started again 30 seconds after it stops unexpectedly, and the Gateway is logged
   in again when it has been gone for three minutes - the weekly login. Quitting from the dashboard, or Ctrl+C, ends
   it; the Gateway stays open. What it did is in `logs/start.log`.
 * **It opens the Gateway afresh.** One that is open but not logged in stands at its login window, or at a message
-  there that nobody answered, so it is closed first - unless a Gateway is logged in to your live account: then
-  nothing is closed, and the paper login is left to you.
+  there that nobody answered, so it is closed first. At a window you opened yourself you
+  have three minutes to log in; 20 seconds when the button is clicked beside it.
+* **A Gateway that is logged in is never closed**, whichever its account or port. While one is on another port than
+  your paper one - your live account, or another bot's - none is opened beside it, and the paper login is left to you.
+* **Quit on the dashboard, not by closing the window.** Closing it ends the app at once, and open positions are then
+  only watched by the stops that rest at the broker.
 * **The app never waits for it.** If the login doesn't work out, the app starts all the same and connects by itself
   as soon as the Gateway answers.
 

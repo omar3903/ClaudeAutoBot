@@ -183,18 +183,30 @@ def test_what_is_typed_in_a_field_is_never_part_of_a_message():
 
 
 def test_a_helper_that_ends_without_a_word_reads_as_a_login_without_an_answer(monkeypatch, tmp_path):
-    def answers(stdout="", error=None):
-        def run(command, **_):
-            assert LOGIN.password not in " ".join(command)
-            if error:
-                raise error
-            return types.SimpleNamespace(stdout=stdout)
-        monkeypatch.setattr(gateway.subprocess, "run", run)
-        return gateway.run_login(tmp_path / "ibgateway.exe", 4002)
+    real, started = subprocess.Popen, []
 
-    assert answers('{"outcome": "refused", "says": "Login failed"}\n') == Report(Outcome.REFUSED, "Login failed")
-    for report in (answers(""), answers("{half"), answers(error=subprocess.TimeoutExpired("python", 240))):
-        assert report.outcome is Outcome.WAITING
+    def answers(code, **limits):
+        def start(command, **options):
+            assert LOGIN.password not in " ".join(command)
+            started.append(real([sys.executable, "-c", code], **options))
+            return started[-1]
+        monkeypatch.setattr(gateway.subprocess, "Popen", start)
+        report = gateway.run_login(tmp_path / "ibgateway.exe", 4002, **limits)
+        assert started[-1].poll() is not None                                 # whatever became of it, it is gone
+        return report
+
+    assert answers("print('{\"outcome\": \"refused\", \"says\": \"Login failed\"}')") == (Outcome.REFUSED, "Login failed")
+    for report in (answers("pass"), answers("print('{half')")):
+        assert report == (Outcome.WAITING, "the login helper stopped unexpectedly")
+    hangs = "import time; time.sleep(60)"
+    assert answers(hangs, window_s=-59.5, ready_s=0) == (Outcome.WAITING, "the login window stopped answering")
+    assert answers(hangs, stop=lambda: True).says == "the login was cut short"
+
+    def ctrl_c():
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        answers(hangs, stop=ctrl_c)
+    assert started[-1].poll() is not None
 
 
 def test_the_newest_gateway_is_used(monkeypatch, tmp_path):
@@ -325,20 +337,22 @@ def test_windows_keeps_the_login_until_it_is_forgotten():
 @pytest.fixture
 def button(monkeypatch, tmp_path):
     """The launcher with the Gateway, the saved login, the clock and the app replaced."""
-    b = types.SimpleNamespace(said=[], opened=0, closed=0, logins=[], ports=[], up=False, others={}, running=False,
-                              now=0.0, report=Report(Outcome.CONNECTED), saved=1)
+    b = types.SimpleNamespace(said=[], opened=0, closed=0, logins=[], ports=[], up=False, others={}, waiting=set(),
+                              now=0.0, report=Report(Outcome.CONNECTED), saved=1)   # waiting: open, not logged in
 
-    def run_login(exe, port):
+    def run_login(exe, port, stop):
         b.logins.append(b.now / 60.0)
         b.ports.append(port)
         b.up = b.up or b.report.outcome is Outcome.CONNECTED
         return b.report
 
     def open_program(exe):
-        b.opened, b.running = b.opened + 1, True
+        b.opened += 1
+        b.waiting.add(100 + b.opened)
 
     def close_waiting(exe):
-        b.closed, b.running = b.closed + 1, False
+        b.closed += 1
+        b.waiting.clear()
 
     def watch(first, last):
         """Look at the Gateway once a minute."""
@@ -355,7 +369,7 @@ def button(monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, "settings_now", lambda: b.settings)
     monkeypatch.setattr(launcher.time, "monotonic", lambda: b.now)
     monkeypatch.setattr(gateway, "find", lambda: tmp_path / "ibgateway.exe")
-    monkeypatch.setattr(gateway, "ports", lambda exe: {**({1: set()} if b.running else {}), **b.others})
+    monkeypatch.setattr(gateway, "ports", lambda exe: {**{pid: set() for pid in b.waiting}, **b.others})
     monkeypatch.setattr(gateway, "open_program", open_program)
     monkeypatch.setattr(gateway, "close_waiting", close_waiting)
     monkeypatch.setattr(gateway, "run_login", run_login)
@@ -377,7 +391,7 @@ def test_the_button_opens_the_gateway_and_logs_in(button):
 
 
 def test_a_gateway_that_isnt_logged_in_is_opened_afresh(button, monkeypatch):
-    button.running = True                                                     # opened by hand: it can't be read
+    button.waiting = {1}                                                      # opened by hand: it can't be read
     button.keeper.bring_up()
     assert (button.closed, button.opened, len(button.logins)) == (1, 1, 1)
     assert button.logins[0] * 60 >= launcher.PATIENCE_S                       # after the owner's own login had its time
@@ -390,15 +404,28 @@ def test_a_gateway_that_isnt_logged_in_is_opened_afresh(button, monkeypatch):
 @pytest.mark.parametrize("port", [4001, 7496, 4055])
 def test_beside_a_gateway_that_is_logged_in_elsewhere_none_is_closed_or_opened(button, port):
     """The live account, on whichever port, or a paper one that another program uses."""
-    button.running, button.others = True, {2: {port}}
+    button.waiting, button.others = {1}, {2: {port}}
     button.keeper.bring_up()
     assert f"logged in on port {port}, not on your paper port 4002" in button.said[-1]
-    button.watch(0, 30)
+    button.watch(0, 300)
     assert (button.closed, button.opened, button.logins) == (0, 0, [])
-    assert len(button.said) == 3                                              # it isn't repeated at every look
-    button.others = {}                                                        # logged out: an hour later it is tried
-    button.watch(30, 90)
-    assert (button.closed, button.opened, len(button.logins)) == (1, 1, 1)
+    assert len(button.said) == 1                                              # said once, not at every look
+    button.others = {}                                                        # closed: hours of waiting used up nothing
+    button.watch(300, 310)
+    assert (button.closed, button.opened, button.logins) == (1, 1, [300.0])
+
+
+def test_a_gateway_someone_is_logging_in_to_is_left_alone(button):
+    button.watch(0, 2)
+    button.waiting = {7}                                                      # opened by hand just before the 3 minutes
+    button.watch(2, 5)
+    assert button.closed == 0 and button.logins == []
+    button.up = True                                                          # they are in
+    button.watch(5, 10)
+    assert button.closed == 0 and button.logins == []
+    button.up, button.waiting = False, {8}
+    button.watch(10, 30)
+    assert button.closed == 1 and button.logins == [13.0]                     # nobody was: three minutes, then it goes
 
 
 def test_a_port_changed_in_the_dashboard_is_the_one_looked_after(button):
@@ -441,7 +468,7 @@ def test_the_button_only_ever_logs_in_to_paper(button, monkeypatch):
 
 
 def test_the_weekly_login_waits_for_the_nightly_restart(button):
-    button.running = True                                                     # it stands at IBKR's refusal
+    button.waiting = {1}                                                      # it stands at IBKR's refusal
     button.watch(0, 3)
     assert button.logins == []                                                # the restart takes a minute or two
     button.watch(3, 30)
@@ -465,7 +492,8 @@ def test_a_refused_login_isnt_sent_by_the_next_start_either(button):
     button.report = Report(Outcome.REFUSED, "Login failed")
     button.keeper.bring_up()
     for start in range(3):                                                    # clicked again, or Windows started it
-        button.running = start > 1
+        if start < 2:
+            button.waiting.clear()
         button.keeper = launcher.GatewayKeeper(button.settings)
         button.said.clear()
         button.keeper.bring_up()
@@ -487,12 +515,13 @@ def test_a_login_saved_again_is_tried_without_waiting_for_the_hour(button):
 
 
 def test_a_login_without_an_answer_is_sent_three_times_at_most(button):
-    for outcome in (Outcome.WAITING, Outcome.NO_WINDOW, Outcome.NOT_FILLED):
+    for outcome, at in ((Outcome.WAITING, [3.0, 63.0, 123.0]), (Outcome.NOT_FILLED, [3.0, 63.0, 123.0]),
+                        (Outcome.NO_WINDOW, [3.0, 6.0, 9.0])):                # nothing was sent: no need for an hour
         button.report = Report(outcome)
         button.keeper = launcher.GatewayKeeper(button.settings)
         button.logins.clear()
         button.watch(0, 3000)
-        assert button.logins == [3.0, 63.0, 123.0], outcome                   # an hour apart
+        assert button.logins == at, outcome
 
 
 class App:
@@ -508,6 +537,9 @@ class App:
         self.commands.append(command[2:])
         self.environments.append(env)
         return self
+
+    def poll(self):
+        return self.codes[0]                                                  # None: still running
 
     def wait(self, timeout):
         code = self.codes.pop(0)
@@ -532,9 +564,26 @@ def test_the_app_is_started_again_after_a_crash_and_not_after_a_quit(button, mon
 
 def test_trouble_with_the_gateway_never_stops_the_app(button, monkeypatch):
     app = App(monkeypatch, [None, None, 0])
-    monkeypatch.setattr(button.keeper, "look", lambda: 1 / 0)
+    monkeypatch.setattr(button.keeper, "look", lambda stop: 1 / 0)
     assert launcher.run_app([], button.keeper) == 0
     assert len(app.commands) == 1 and sum("ZeroDivisionError" in line for line in button.said) == 2
+
+
+def test_a_login_under_way_ends_with_the_app(button, monkeypatch):
+    app, stops = App(monkeypatch, [None, None, 1, 0]), []
+
+    def run_login(exe, port, stop):
+        stops.append(stop())
+        app.codes.pop(0)                                                      # ...and now the app has crashed
+        stops.append(stop())
+        return Report(Outcome.WAITING, "the login was cut short")
+
+    monkeypatch.setattr(gateway, "run_login", run_login)
+    monkeypatch.setattr(launcher, "GONE_S", 0.0)
+    button.said.clear()
+    assert launcher.run_app([], button.keeper) == 0
+    assert stops == [False, True] and len(app.commands) == 2                  # started again, without waiting for it
+    assert not any("cut short" in line for line in button.said)
 
 
 def test_a_gateway_that_cant_be_opened_doesnt_stop_the_app(button, monkeypatch, tmp_path):
