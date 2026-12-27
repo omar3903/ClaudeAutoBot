@@ -722,15 +722,29 @@ class Executor(ProtectiveStops):
                                      entry_time: Optional[dt.datetime] = None) -> Optional[str]:
         """Book one entry found filled while the app was off (``commission``: what its executions paid; ``entry_time``:
         when the last of them was made). Returns its trade id, "" when the account holds none of its shares beyond the
-        records (nothing booked), None when the account couldn't be read."""
+        records (nothing booked), None when it is to be looked at again: the account couldn't be read, say.
+
+        Another record of the stock may still hold shares its own orders have sold: the read for them failed, the
+        database refused the booking, the order works on. Taken for held they would leave the entry's shares with no
+        record and no stop for good, so what the executions show of them is counted off that record here. While an
+        exit of its got no answer in time they may not show it yet, and an entry short of shares waits: until that exit
+        is found, or taken as never sent half a minute on (_look_for_unknown). What the account holds beyond the
+        records then is booked, and shares still missing are taken as sold outside the app."""
         # never more than the account holds beyond the records: shares sold by hand meanwhile get no record,
         # and the record that is booked matches the account, so its stop can go on
         held = self._held_quantity(row["symbol"])
         if held is None:
             return None
-        recorded = sum(abs(float(t.get("quantity") or 0.0)) for t in self._open_here()
-                       if t["symbol"] == row["symbol"] and t["side"] == side.value)
-        take = min(qty, (held if side is Side.LONG else -held) - recorded)
+        records = [t for t in self._open_here() if t["symbol"] == row["symbol"] and t["side"] == side.value]
+        beyond = (held if side is Side.LONG else -held) - sum(abs(float(t.get("quantity") or 0.0)) for t in records)
+        if records and beyond < qty - 1e-9:
+            fills = self._executions(row["symbol"])
+            if fills is None:
+                return None
+            beyond += sum(self._sold_unbooked(t, fills) for t in records)
+            if beyond < qty - 1e-9 and any(exit_tag(t["id"]) in self._unknown for t in records):
+                return None
+        take = min(qty, beyond)
         if take <= 1e-9:
             log.warning("an entry for %s (play %s) filled while the app was off, but the account holds none of "
                         "its shares beyond the records - not booked", row["symbol"], row["id"])
@@ -958,7 +972,7 @@ class Executor(ProtectiveStops):
         if wait:
             return {"ok": False, "wait": True, "reason": wait}
         # a stop or target an earlier run left, not taken over yet (just after a start), is stood down like this run's
-        wait = self._take_over_for_exit(t, working, executions)
+        wait = self._take_over_for_exit(t, working, executions, reason)
         if wait:
             fresh = self.repo.get_trade(trade_id)
             if not fresh or fresh["status"] == "CLOSED":     # one filled while the app was off, for all of it
