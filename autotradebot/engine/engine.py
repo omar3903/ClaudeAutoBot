@@ -68,7 +68,7 @@ from ..execution.autopilot import AutoPilot
 from ..execution.executor import Executor
 from ..execution.exit_manager import ExitManager, scale_out_plan, swing_time_stop_at
 from ..execution.order_builder import crossing_limit, plan_order
-from ..execution.protective_stops import TAG as STOP_TAG, TARGET_TAG, stop_exit_reason
+from ..execution.protective_stops import TAG as STOP_TAG, TARGET_TAG, not_booked, stop_exit_reason
 from ..indicators import ta
 from ..persistence.db import init_db
 from ..persistence.repository import Repository, trade_id_of
@@ -2300,7 +2300,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         cancelled - and the app stopped before it heard, or its stop or target at the broker filling while the app
         wasn't following it (it was restarting, say). The part sold is booked from the broker's executions of the
         trade's own orders (``exit:``, ``stop:``, ``tgt:``), oldest first, past the shares the record has booked
-        already (_not_booked): each order's at its own price, with its own reason - "exit", the stop's (stop or
+        already (not_booked): each order's at its own price, with its own reason - "exit", the stop's (stop or
         trailing-stop) or "target-1" - and never more than the record is over by. Never while an exit for it is
         still working, nor from a stop or target this run follows (the order sync books those when they finish, and
         what they have filled meanwhile comes off what is booked here), and only for a symbol with one record. A
@@ -2343,7 +2343,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 if fresh.get("status") != "OPEN" or abs(abs(float(fresh.get("quantity") or 0.0)) - record) > 1e-9:
                     continue
                 seen[tid] = (record, now_held)
-                unbooked = _not_booked(rec.get("fills") or [], fills)
+                unbooked = not_booked(rec.get("fills") or [], fills)
                 # a stop or target this run follows is the order sync's to book when it finishes - and the shares it has
                 # sold meanwhile are out of the account already, so they come off what the record may be over by here
                 resting = self.executor.resting_order_ids(tid)
@@ -2399,7 +2399,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """What closed a position outside the app, from the broker's executions of its stock (``fills``): the
         exit-side ones since the trade (``t``, OPEN, as just read) was entered - of its own orders, and of ones from
         outside the app, never another trade's - oldest first, past the shares the record (``rec``: its
-        Repository.trade_record) has booked already (_not_booked), averaged by size up to the shares it still holds,
+        Repository.trade_record) has booked already (not_booked), averaged by size up to the shares it still holds,
         with only those fills' fees. ``order_id`` is the order they came from when there was one (a fee reported
         later goes on it), else ""; ``orders`` every order they came from; ``reason`` the exit reason those orders
         give (_gone_reason). None when the broker reports none the record hasn't booked (IBKR keeps only the
@@ -2414,7 +2414,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         holds = abs(float(t.get("quantity") or 0.0))
         qty = value = fees = 0.0
         used: List[Any] = []
-        for f, part in _not_booked(rec.get("fills") or [], picked):
+        for f, part in not_booked(rec.get("fills") or [], picked):
             take = min(part, holds - qty)
             if take <= 1e-9:
                 break
@@ -3752,36 +3752,6 @@ def _ordered(rec: Mapping[str, Any]) -> bool:
     has it take, or the order its entry filled from."""
     return (any(o.get("action") == "PLACE" and o.get("ok") and o.get("order_id") for o in rec.get("orders") or [])
             or any(f.get("leg") == "ENTRY" and f.get("broker_order_id") for f in rec.get("fills") or []))
-
-
-def _not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -> List[Tuple[Any, float]]:
-    """The broker's ``executions`` (of one stock, the exit side) that a record hasn't booked, oldest first, each with
-    its shares not booked yet. ``booked`` is the record's own fills (Repository.trade_record): as many shares of an
-    order as the record booked from it - its fills keep the order's id - are skipped, and then the first shares of the
-    rest for what it booked off today with no id the executions carry (a booking from before the ids were kept, or
-    one a share-count fix made). Its earlier days' bookings aren't among the executions: IBKR reports only today's."""
-    reported, today = {str(f.order_id) for f in executions}, clock.session_date()
-    by_order: Dict[str, float] = {}
-    loose = 0.0
-    for b in booked:
-        if b.get("leg") != "EXIT":
-            continue
-        qty, oid, at = float(b.get("quantity") or 0.0), str(b.get("broker_order_id") or ""), _utc(b.get("ts"))
-        if oid and oid in reported:
-            by_order[oid] = by_order.get(oid, 0.0) + qty
-        elif at is not None and clock.session_date(at) == today:
-            loose += qty
-    out: List[Tuple[Any, float]] = []
-    for f in sorted(executions, key=lambda f: _utc(f.ts) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)):
-        take, oid = float(f.quantity), str(f.order_id)
-        skip = min(by_order.get(oid, 0.0), take)
-        if skip > 0:
-            by_order[oid], take = by_order[oid] - skip, take - skip
-        skip = min(loose, take)
-        loose, take = loose - skip, take - skip
-        if take > 1e-9:
-            out.append((f, take))
-    return out
 
 
 def _quote_origin(q: Any) -> Tuple[str, Optional[int]]:

@@ -1263,7 +1263,15 @@ Two rules keep it safe:
   connection down too: no list is no empty list), or is still reloading after a connect,
   the exit waits rather than go out beside one - and goes within seconds once it may.
   Once a full list has shown nothing of an earlier run's for a position (or the app
-  opened it itself), a list that can't be read no longer holds its exit back. An exit still
+  opened it itself), a list that can't be read no longer holds its exit back.
+  What a position's own stop, target or exit filled while the app was off is booked before
+  anything else is sold for it, from IBKR's executions: such an order is done, so it is no longer
+  among the working ones, and the record would still hold - and sell again - the shares it sold.
+  In the minute after a connect IBKR's lists are still reloading, so a fill missing from them
+  proves nothing: the first target's part waits that minute out (and longer, while the executions
+  can't be read and the account shows fewer shares than are on record), and so does any other exit
+  when shares on record are missing from the account - but never the exit at the stop. That one
+  goes for the shares the account holds, as a missed stop is worse. An exit still
   waiting after a minute and a half - however far apart its tries - is reported on the
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
@@ -1280,9 +1288,10 @@ Two rules keep it safe:
   when the shares do - never past its record. Nothing is changed while the positions
   can't be read, while an entry or exit of the app's works in that stock, or while a fill
   is still landing; a stop whose trade is no longer open is cancelled; a stop an earlier
-  run left is followed, never doubled. If it (or its target) filled while the app was
-  off, what it filled is booked first, from IBKR's executions of that order and never
-  more than the record holds beyond the account, and the pair is placed afresh for the shares the record then holds.
+  run left is followed, never doubled. If it (or its target) filled in part while the app was
+  off and still works, what it filled is booked first, from IBKR's executions of that order and never
+  more than the record holds beyond the account, and the pair is placed afresh for the shares the record
+  then holds. One that is done is booked from its executions too, each fill once, by its order.
 
 **And a target, in one group with it.** Beside the stop rests a good-till-cancelled
 **limit order at the target** (`execution.native_target`, on by default): for the part
