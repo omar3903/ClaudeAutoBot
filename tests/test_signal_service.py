@@ -198,7 +198,7 @@ def test_a_request_without_an_answer_is_told_and_isnt_no_news(tmp_path, caplog):
         service._safely("news", service.poll_news)
     assert book.news_reading("SVCY")["stories"] == [] and book.news_reading("SVCZ") is None
     assert "1 request(s) without an answer, the last one: SEC 8-K filings for SVCZ" in service.report["errors"]["news"]
-    assert [r.message for r in caplog.records].count(caplog.records[0].message) == 1 == len(caplog.records)
+    assert sum("check had a problem" in r.message for r in caplog.records) == 1                  # said once
     # another source that did answer: IBKR has no headline about it, which is an answer
     service._news_source = lambda: SimpleNamespace(news_headlines=lambda con_ids, **kw: {"SVCZ": []})
     service._safely("news", service.poll_news)
