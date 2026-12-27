@@ -1406,15 +1406,15 @@ def test_paper_quit_closes_everything_resets_and_shuts_down(engine):
 
 def test_once_a_quit_is_done_nothing_is_entered_while_the_app_is_still_ending(engine, monkeypatch):
     """The process takes a moment to end, and the quit has just freed Autopilot's slots."""
-    _open(engine, "AAPL")
+    _open(engine, "T08")
     _closes_fill(engine)
-    waiting = _play("MSFT")
-    engine.board.replace([waiting], ["MSFT"])
+    waiting = _play("T09")
+    engine.board.replace([waiting], ["T09"])
     sent, looked = [], []
     monkeypatch.setattr(engine.executor, "submit", lambda *a, **k: sent.append(a), raising=False)
     monkeypatch.setattr(engine.autopilot, "consider", lambda plays: looked.append(plays))
     monkeypatch.setattr(engine.scanner, "run_cycle",
-                        lambda *a, **k: ScanResult(kind="cycle", symbols=["MSFT"], plays=[waiting]))
+                        lambda *a, **k: ScanResult(kind="cycle", symbols=["T09"], plays=[waiting]))
     engine._run_scan("cycle")
     assert len(looked) == 1                                                # the scan does reach Autopilot
     engine.on_shutdown = lambda: None
