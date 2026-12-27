@@ -254,9 +254,10 @@ noise:
 replay:
   # How the Strategies panel's replay tests the setups (Chan, Quantitative Trading ch. 3). 60 day-trade
   # sessions give most setups the 30+ trades a record needs, with 20 sessions - about a month - held out;
-  # 250 swing sessions is a year, as far back as the stored daily candles go.
+  # 700 swing sessions is most of the three years of daily candles kept for the replay (daily_years).
   sessions: 60                        # day-trade sessions of 5-minute candles (5-120)
-  swing_sessions: 250                 # swing sessions of daily candles (20-250)
+  swing_sessions: 700                 # swing sessions of daily candles (20-1250, as far as daily_years reaches)
+  daily_years: 3                      # years of daily candles kept for the stocks the replay runs on (1-5)
   swing_stocks: 400                   # swing setups replayed on this many of the full scan's leaders too, not
                                       # just the day's watchlist (0 = watchlist only); their candles are on disk
   slippage_bps: 5.0                   # on every market fill, each way

@@ -169,7 +169,7 @@ def elbow(s: Svg, a, b, label=None, dash=None, end="arr", start=None, via="h", s
 def fig_components() -> str:
     s = Svg(720, 700)
     # browser
-    ui = s.box(20, 15, 680, 58, "Dashboard  (autotradebot/web/  -  index.html, styles.css, 24 ES modules, no build step)",
+    ui = s.box(20, 15, 680, 58, "Dashboard  (autotradebot/web/  -  index.html, styles.css, 30 ES modules, no build step)",
                ["opens http://127.0.0.1:8787  -  REST calls for actions, a WebSocket for live events (every panel"
                 " re-renders from the engine snapshot)"], fill="#f5f9ff", title_fill="#dbe7fb")
     # server
@@ -289,8 +289,8 @@ def fig_classes() -> str:
                                                    "params, weight"],
                         ["generate(ctx) -> list[Play]", "_mk_play(...)  (geometry floors)"], stereo="abstract",
                         abstract=True)
-    sub = s.box(510, 175, 195, 50, "22 concrete setups",
-                ["technical.py (13)  patterns.py (3)  insider.py (1)", "statistical.py (2)  fundamental.py (3)"], lsize=8.5,
+    sub = s.box(510, 175, 195, 50, "23 concrete setups",
+                ["technical.py (14)  patterns.py (3)  insider.py (1)", "statistical.py (2)  fundamental.py (3)"], lsize=8.5,
                 fill="#f7f7f7")
     s.line(607, 175, 607, strat[1] + strat[3], end="tri")
     ctx = s.uml_class(510, 245, 195, "StrategyContext",
@@ -316,7 +316,8 @@ def fig_classes() -> str:
     ap = s.uml_class(280, 380, 200, "AutoPilot",
                      ["enabled, dry_run, trade_types", "min_confidence, min_reward_risk",
                       "require_proven, min_confirmations", "max_auto_positions / per day",
-                      "max_daily_loss_pct, max_giveback_pct"],
+                      "max_daily_loss_pct, max_giveback_pct",
+                      "rolling_loss_pct / sessions"],
                      ["consider(plays) -> actions", "_pre_gate(play) -> reason | None",
                       "proof_missing(strategy)", "daily_loss_reason(equity)", "verdict(play) -> str"])
     exe = s.uml_class(280, 590, 200, "Executor",
@@ -389,7 +390,7 @@ def fig_er() -> str:
             s.text(x + 5, y + 32 + i * (ls + 3), c, ls, mono=True)
         return (x, y, w, h)
 
-    sr = ent(20, 20, 200, "scan_runs", ["id  PK", "kind (full/cycle/fast/gappers)", "started_at, finished_at",
+    sr = ent(20, 20, 200, "scan_runs", ["id  PK", "kind (full/cycle/fast/wide/close)", "started_at, finished_at",
                                         "universe_size, scanned, n_plays", "hot (JSON), elapsed_s"])
     pl = ent(260, 20, 200, "play_logs", ["id  PK", "scan_run_id  FK -> scan_runs", "symbol, side, strategy, kind",
                                          "timeframe, entry, stop, targets", "reward_risk, confidence, score",
@@ -401,7 +402,8 @@ def fig_er() -> str:
                                       "initial_stop/target, hwm_price", "managed_exit, expected_exit_at",
                                       "exit_price, exit_time, exit_reason", "fees, realized_pl, r_multiple",
                                       "mae, mfe, mfe_at, banked_pl", "submitted_at, entry_context (JSON)",
-                                      "is_day_trade, session_date", "pair_id  (-> pair_trades)"])
+                                      "is_day_trade, session_date", "pair_id  (-> pair_trades)",
+                                      "account, excluded, excluded_note"])
     fl = ent(500, 312, 200, "fills", ["id  PK (autoincrement)", "trade_id  FK -> trades", "broker_order_id, ts",
                                       "side, leg (ENTRY/EXIT)", "quantity, price, commission"])
     pt = ent(260, 312, 200, "pair_trades", ["id  PK", "pair (FIRST/SECOND), side", "status, venue, by",
@@ -414,9 +416,9 @@ def fig_er() -> str:
     s.label(480, 52, "1 : 0..1", 8)
     s.line(600, tr[1] + tr[3], 600, 312, end="crow")
     s.label(620, 302, "1 : n", 8)
-    s.line(460, 382, 500, 382, end="arr", dash="4,3")
-    s.line(460, 397, 500, 397, end="arr", dash="4,3")
-    s.label(480, 374, "two legs", 8)
+    s.path("M400,312 L400,190 L500,190", end="arr", dash="4,3")
+    s.path("M420,312 L420,205 L500,205", end="arr", dash="4,3")
+    s.label(450, 184, "two legs", 8)
 
     ac = ent(20, 200, 200, "account_snapshots", ["id  PK", "ts, broker", "equity, cash, buying_power",
                                                   "day_trades_5d, open_positions", "unrealized_pl, realized_pl_day"])
@@ -450,7 +452,7 @@ def fig_er() -> str:
 #  Figure 4 - the life of a play (sequence diagram)
 # ----------------------------------------------------------------------------------------------
 def fig_sequence() -> str:
-    lifelines = ["scan-loop\n(thread)", "Scanner", "MarketData\n/ IBKR", "Strategy\n(x17)", "PlayBoard",
+    lifelines = ["scan-loop\n(thread)", "Scanner", "MarketData\n/ IBKR", "Strategy\n(x23)", "PlayBoard",
                  "AutoPilot", "Engine\nassess_play", "Executor", "Broker", "Repository", "sync-loop\nExitManager",
                  "EventBus\n-> browser"]
     n = len(lifelines)
@@ -472,12 +474,15 @@ def fig_sequence() -> str:
         if a == b:
             s.path(f"M{xa},{yy} L{xa + 22},{yy} L{xa + 22},{yy + 14} L{xa + 1},{yy + 14}", end="arr",
                    dash="3,2" if dash else None)
-            s.text(xa + 26, yy + 10, label, 7.5)
+            if a >= len(lifelines) - 2:                 # no room on the right: written on the left
+                s.label(xa - 78, yy + 10, label, 7.5)
+            else:
+                s.text(xa + 26, yy + 10, label, 7.5)
             y[0] += 26
             return
-        s.line(xa, yy, xb, yy, end="open" if ret else "arr", dash="3,2" if (dash or ret) else None)
         mid = (xa + xb) / 2
-        s.label(mid, yy - 3, label, 7.5)
+        s.label(mid, yy - 4, label, 7.5)                # first: its white backing would hide the arrow
+        s.line(xa, yy, xb, yy, end="open" if ret else "arr", dash="3,2" if (dash or ret) else None)
         y[0] += 20
 
     def note(text, ytop=None):
@@ -501,12 +506,12 @@ def fig_sequence() -> str:
     msg(4, 9, "record_play() for each new play")
     note("Autopilot runs on every board update (execution/autopilot.py consider())")
     msg(4, 5, "consider(plays) - highest score first")
-    msg(5, 5, "daily loss stop? caps? _pre_gate()")
+    msg(5, 5, "loss stops? pacing? _gate(), caps")
     msg(5, 5, "proof_missing(strategy) - the replay record")
     msg(5, 6, "assess_play(id): session, PDT, sizing, R:R")
     msg(6, 6, "size_play(): 1% risk, half-Kelly, caps")
     msg(6, 5, "{ok, can_execute, qty}", ret=True)
-    msg(5, 6, "approve_play(id)")
+    msg(5, 6, "approve_play(id): last look at the quote")
     msg(6, 7, "execute_play(play, account)")
     msg(7, 8, "place_order / place_bracket(entry, target, stop)")
     msg(8, 7, "OrderResult (FILLED or WORKING)", ret=True)
@@ -543,8 +548,8 @@ def fig_threads(journal_s, pairs_s) -> str:
                 ["the only place ib_async runs; other threads call", "session.call(fn, timeout) / run_coro() "
                  "and wait"], lsize=8.5, fill="#fff3e0")
     rows = [
-        ("scan-loop", "every 5 s: _due_scan() -> run the scan that is due (full / gappers / cycle / fast / plays); "
-                      "a scan runs on this thread"),
+        ("scan-loop", "every 5 s: _due_scan() -> run the scan that is due (full / gappers / close / "
+                      "cycle / wide / fast / plays); a scan runs on this thread"),
         ("sync-loop", "every 4 s: executor.sync_open_orders(), exit_manager.run_once(), quit progress; in regular "
                       "hours the exits again ~1 s after a tick"),
         ("snapshot-loop", "every 30 s (10 s while day-trading): connections.refresh(), Gateway watch, "
@@ -559,7 +564,8 @@ def fig_threads(journal_s, pairs_s) -> str:
                         "the watch tier, within execution.stream_lines"),
         ("price-push", "woken by a streamed tick: the prices that moved, to the dashboard as prices.tick, "
                        "at most once a second"),
-        ("candle-loop", "every minute + 0.25 s: close the live candles built from the streamed ticks"),
+        ("candle-loop", "every minute + 0.25 s: close the live candles built from the streamed ticks; queue the "
+                        "candle-close check"),
         ("live-scan", "every 60 s in regular hours: IBKR's % gainers / % losers / hot-by-volume scans "
                       "-> the watch tier"),
     ]
@@ -572,7 +578,7 @@ def fig_threads(journal_s, pairs_s) -> str:
         s.text(156, y + 19, desc, 8, fill="#222")
         y += 30
     rp = s.box(30, y + 12, 320, 62, "replay thread (research/runner.py)", [
-        "started from the Research panel; ProcessPoolExecutor with", "cpu-2 workers, one job per stock "
+        "after the morning's full scan, or by hand; ProcessPoolExecutor,", "cpu-2 workers, one job per stock "
         "(day trades: 10 sessions each);", "results -> data/research/replay.json + replay_runs.jsonl"],
         lsize=8.5, fill="#f3f0ff")
     s.box(370, y + 12, 320, 62, "shared state and locks", [
@@ -643,7 +649,8 @@ def fig_states() -> str:
                     "half the gain. The stop never crosses the current price.", 8)
     s.text(60, 318, "A record whose position disappears at the broker is settled from its fills there, else on a noted "
                     "estimate (_settle_gone), never deleted on a stale answer.", 8)
-    s.text(60, 332, "Positions with no record show as 'untracked' on the blotter and can be closed by hand.", 8)
+    s.text(60, 332, "Shares with no record are listed on the blotter and can be closed by hand; an entry that "
+                    "filled while the app was off is booked from the broker's executions.", 8)
     s.text(560, 320, "", 1)
     return s.render("Figure 5 - State machines: a play's status and a trade's life under the exit manager.")
 
@@ -696,10 +703,10 @@ def fig_research() -> str:
     s.path("M360,300 L360,240", end="none", stroke="none")
     s.path("M600,300 L600,240", end="arr", dash="4,3")
     s.label(650, 275, "real costs", 8)
-    s.text(20, 400, "Everything on this page is stored under data/research/ and data/journal/, and shown on the "
-                    "Research and Reports panels.", 8.5, fill="#555")
+    s.text(20, 400, "Kept in the database, data/research/ and data/journal/; shown in the Strategies panel and on the "
+                    "Reports and Results pages.", 8.5, fill="#555")
     return s.render("Figure 7 - The evidence loop: the replay proves a setup, live results re-weight it, "
-                    "and both calibrate the odds the plays state.")
+                    "and both calibrate the odds the live plays state.")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -765,9 +772,9 @@ def build() -> str:
     # ---- cover ------------------------------------------------------------------------------
     A('<div class="cover"><div class="t">AutoTradeBot</div>'
       '<div class="s">How the app works - an architecture guide for a computer scientist</div>'
-      '<div class="m">Repository: omar3903/ClaudeAutoBot (master, 16 September 2026)<br>'
+      '<div class="m">Repository: omar3903/ClaudeAutoBot (master, 27 December 2026)<br>'
       'Python 3.10 · FastAPI · SQLAlchemy · ib_async · pandas/numpy · plain ES-module dashboard<br><br>'
-      'Contents: the twelve books · the big picture · the runtime · a play\'s life · the strategies · '
+      'Contents: the twenty books · the big picture · the runtime · a play\'s life · the strategies · '
       'the data and the databases · the research loop and the learning storage · the dashboard and the API · '
       'the important functions · a glossary of the trading terms<br><br>'
       'Companion: AutoTradeBot-learning.pdf, the machine-learning plan in detail</div></div>')
@@ -888,14 +895,15 @@ def build() -> str:
       'and listens on a WebSocket for events.</li>'
       '<li><b>Server</b> (<code>autotradebot/server/app.py</code>): a FastAPI app whose routes are thin wrappers over '
       'engine methods; <code>/ws</code> streams the event bus.</li>'
-      '<li><b>Engine</b> (<code>autotradebot/engine/</code>): the conductor. Owns every service, runs nine daemon '
+      '<li><b>Engine</b> (<code>autotradebot/engine/</code>): the conductor. Owns every service, runs eleven daemon '
       'threads, and is the only writer of the runtime state.</li>'
       '<li><b>Scanner and strategies</b> (<code>scanner/</code>, <code>strategies/</code>): turn candles into '
       'plays on a schedule.</li>'
       '<li><b>Execution</b> (<code>execution/</code>): Autopilot gates, the Executor sends orders, the '
       'ExitManager manages open positions.</li>'
       '<li><b>Research</b> (<code>research/</code>, <code>quant/</code>): the replay (backtest), the daily '
-      'journal, the evidence weights, and the statistical models.</li>'
+      'journal, the evidence weights, the statistical models, the Results page\'s figures, and an event-study bench '
+      'whose rules are written to a ledger before they run.</li>'
       '<li><b>Data and brokers</b> (<code>data/</code>, <code>brokers/</code>, <code>persistence/</code>): '
       'market data with an on-disk cache, the IBKR adapter and a simulator, and the SQL layer.</li></ul>')
     A(fig_components())
@@ -928,7 +936,8 @@ def build() -> str:
          "<code>account.allow_live_mode</code>)"),
         ("Dashboard", "Vanilla JS ES modules", "No bundler, no framework; <code>state.js</code> is a small "
          "pub/sub store"),
-        ("Tests", "pytest, 474 tests in 52 files", "<code>tests/fakes.py</code> fakes the Gateway; "
+        ("Tests", "pytest, about 1,570 tests in 72 files", "<code>tests/fakes.py</code> fakes the Gateway; "
+         "<code>test_page.py</code> runs the dashboard's scripts in node, when it is installed; "
          "<code>-m slow</code> boots the whole engine"),
         ("Optional ML", "transformers + torch (FinBERT)", "Headline sentiment; the app runs without it"),
         ("Optional learning", "scikit-learn", "The meta-label model (<code>research/model.py</code>): boosted "
@@ -945,10 +954,12 @@ def build() -> str:
       '  core/                     enums, dataclasses (Play, Account, OrderRequest ...), EventBus\n'
       '  engine/                   TradingEngine + mixins, board, connections, reconcile, runtime, regime\n'
       '  scanner/                  schedule, heat, watchlist, evaluator, filters, noise, scanner\n'
-      '  strategies/               base (StrategyContext, Strategy), technical, statistical, fundamental, insider\n'
-      '  execution/                order_builder, executor, exit_manager, autopilot\n'
+      '  strategies/               base (StrategyContext, Strategy), technical, patterns, statistical,\n'
+      '                            fundamental, insider\n'
+      '  execution/                order_builder, executor, protective_stops, exit_manager, autopilot\n'
       '  risk/                     position_sizing, pdt_guard\n'
-      '  research/                 replay, runner, history, weights, journal, movers\n'
+      '  research/                 replay, runner, history, in_play, significance, weights; journal, movers,\n'
+      '                            results; features, dataset, model, validate; event_study, ledger\n'
       '  quant/                    stationarity, cointegration, volatility, regime, bands, sizing, market_model\n'
       '  pairs/                    model, finder, backtest, desk\n'
       '  signals/                  service, store, book, form4, edgar, news, accepted, earnings, finnhub,\n'
@@ -972,8 +983,9 @@ def build() -> str:
       'IBKR paper, IBKR live, or the simulator on IBKR prices), reads the account once, and launches the eleven '
       'daemon threads below. Every thread sleeps on the same <code>threading.Event</code>, or on a wake event '
       'that <code>stop()</code> sets as well, so <code>stop()</code> ends them together. Ctrl+C goes through the '
-      'quit rules: in paper it closes positions and exits; in live with positions open it asks in the dashboard '
-      'first.</p>')
+      'quit rules: in paper it calls off the entry orders still working, closes the positions - what those orders '
+      'bought included - and exits; in live with a position open or an entry order working, and in either with a '
+      'swing trade whose stop rests at the broker, it asks in the dashboard first.</p>')
     A(fig_threads(journal_s, pairs_s))
     A('<h3>The scan schedule (scanner/schedule.py)</h3>')
     A(table(["Scan kind", "When", "What it reads", "What it produces"], [
@@ -986,15 +998,24 @@ def build() -> str:
          "buffers", "swaps the coolest non-gapping hot names for stocks gapping 2%+ on 50k+ shares"),
         ("<b>cycle</b>", "every 5 minutes while the market is open", "5-minute candles of the hot list + 2 buffer "
          "names per sector", "day-trade and swing plays; adopt / keep / drop decisions on the buffers"),
+        ("<b>wide</b>", "every 30 minutes while the market is open (settable 15-120, 0 = off)", "5-minute candles of "
+         "every liquid stock the full scan ranked, 250 at a time", "day-trade and swing plays on stocks the morning's "
+         "ranking had cold; the hottest, and the day's biggest movers, take hot-list slots"),
+        ("<b>close</b>", "8 s after each 5-minute candle closes, on real-time data; at once for a stock whose streamed "
+         "minute was a big move", "IBKR's newest 5-minute candles of the watch tier: the hot list, IBKR's live-scan "
+         "movers and the next buffer names, up to 50", "the same plays seconds after the candle they stand on; it "
+         "takes the place of the fast scan due then"),
         ("<b>fast</b>", "every 60 s while Autopilot is day-trading", "the hot list only", "fresh day-trade plays"),
         ("<b>plays</b>", "every 15 s", "the stocks that already have plays on the board", "re-evaluates them so "
          "stale plays leave"),
     ]))
     A('<p>The design is deliberate: a full sweep of the market takes about ten minutes of Gateway time (each '
       'candle request takes the Gateway about half a second whatever its length; twelve in flight read ~17 '
-      'stocks/s, and thirty-two time out). So the whole market is read once a day and the '
-      'day\'s attention goes to a small, sector-diverse list. Swing setups read daily candles, which change once '
-      'a day, so rescanning everything intraday would not find more of them.</p>')
+      'stocks/s, and thirty-two time out). So the whole market is ranked once a day, the '
+      'day\'s attention goes to a small, sector-diverse list, and the wide scan - two to three minutes of requests '
+      'each time - catches what heats up outside it. Between its chunks it steps aside for a <b>close</b> or '
+      '<b>plays</b> check that has come due. Swing setups read daily candles with today\'s partial one on the end, '
+      'so one that forms during the session is on the board within the half hour.</p>')
 
     # ---- 4 a play's life ------------------------------------------------------------------------
     A('<h2>4. The life of a play</h2>')
@@ -1010,7 +1031,7 @@ def build() -> str:
       '<li><b>Evaluate.</b> <code>scanner/evaluator.py evaluate()</code> builds a <code>StrategyContext</code> '
       '(candles, quote, activity, signals, market regime, the strategy records) and calls each enabled '
       'strategy\'s <code>generate(ctx)</code>. Expensive series (ATR, VWAP, levels) are memoised on the context '
-      'so seventeen strategies share one computation.</li>'
+      'so the twenty-three strategies share one computation.</li>'
       '<li><b>Geometry guard rails.</b> <code>Strategy._mk_play()</code> refuses plays whose stop is too tight '
       '(below 0.6% intraday / 1.5% swing, below 0.9 ATR, or below the GARCH volatility floor) or whose '
       'reward-to-risk is outside 0.4-8. A tightened stop cannot fake a good ratio.</li>'
@@ -1030,44 +1051,74 @@ def build() -> str:
       'was sent, filled or dismissed.</li>'
       '<li><b>Autopilot.</b> <code>AutoPilot.consider()</code> walks the board highest score first and applies '
       'the gates in the next table. The first failing gate is the reason shown on the dashboard: the play\'s own '
-      'checks live in one <code>_play_check()</code>, which the gate and the play\'s robot badge both call.</li>'
+      'checks live in one <code>_play_check()</code>, which the gate and the play\'s robot badge both call. '
+      'The first refusal a play meets in a session is kept with its row in <code>play_logs</code>.</li>'
       '<li><b>Assessment and sizing.</b> <code>engine.assess_play()</code> checks the session, the pattern-day-'
       'trader rule (live only), and calls <code>risk/position_sizing.py size_play()</code>: risk 1% of equity per '
-      'trade, lowered by the strategy\'s half-Kelly (a quarter of the risk until the replay has proven the '
-      'strategy), the mid-day factor, the open-risk ceiling (4%, less the risk the open trades and working '
+      'trade times the Position Size factor (0 to 5), '
+      'lowered by the strategy\'s half-Kelly (a quarter of the risk until the replay has proven the '
+      'strategy), the mid-day factor, the open-risk ceiling (4%, less the risk the open trades, the '
+      'pairs and the working '
       'entries already carry - <code>open_risk_usd()</code>; none at all while the open trades can\'t be read), '
       'the per-'
-      'position cap (12% of equity), the per-symbol cap (15%) and the liquidity cap: one order takes at most 1% of '
+      'position cap (12% of equity; 3%, a quarter of that, while the strategy is unproven - '
+      '<code>risk.practice_position_pct</code> - as a day trade\'s tight stop lets this cap, not the risk, decide its '
+      'size), the per-symbol cap (15%) and the liquidity cap: one order takes at most 1% of '
       'the stock\'s median daily volume over its last 20 completed sessions (<code>evidence.adv_shares</code>), and '
       'a stock too thin for one share is refused with that reason. The order card lists the caps that bound under '
       '"Size limited by"; each entry keeps which limit decided its share count and what every limit allowed '
       '(<code>sizing</code> in its entry context).</li>'
-      '<li><b>Order.</b> <code>Executor.execute_play()</code> builds a limit order (5 bps through the price) and, '
+      '<li><b>Order.</b> <code>Executor.execute_play()</code> builds a limit order - 5 bps beyond the play\'s '
+      'entry, or beyond the ask (for a short, the bid) once that has moved past the entry - and, '
       'where the broker supports it, a native bracket with the stop and target attached. An immediate fill opens '
-      'the trade; otherwise the order is tracked and <code>sync_open_orders()</code> books the fill later.</li>'
+      'the trade; otherwise the order is tracked and <code>sync_open_orders()</code> books the fill later. '
+      'A click is refused when the play is no longer the order the panel showed. An order the broker does not answer in '
+      'time is not taken for unsent: the next syncs look for it at the broker by its tag, and nothing goes out in its '
+      'place until it is found, or the broker has shown it neither working nor filled for half a minute. An entry that '
+      'filled while the app was off is looked for in the broker\'s executions after the next start, and gets its record '
+      'and its stop then.</li>'
       '<li><b>Exit.</b> The sync loop runs <code>ExitManager.run_once()</code> every 4 s on every open trade '
       'of this venue (figure 5), and in regular hours <code>run_once(only=...)</code> about a second after a '
       'streamed tick on a stock held: the stop and target checks and the stop\'s ratchet, with the note on the '
       'record and the time exits left to the next full pass.</li>'
       '<li><b>A stop that outlives the app.</b> On IBKR the executor also keeps a good-till-cancelled stop order '
       'resting at the broker for every open trade (<code>execution/protective_stops.py</code>), made to match the '
-      'trade record on every pass - and cut to the shares held while the account holds fewer than the record. It is '
+      'trade record on every pass - and cut to the shares held while the account holds fewer than the record; '
+      'with two records in one stock, their stops together are kept to the shares the account holds. IBKR triggers '
+      'it in the regular session only, and once the price has reached it, it gets 10 seconds to fill before the app '
+      'sends an exit of its own. It is '
       'cancelled, and the cancel confirmed, before the app sends any exit of its '
       'own; if it filled first, that fill is booked and nothing else is sent; a stop whose trade is no longer open '
       'is swept away. Beside the stop rests a limit order at the target, in one one-cancels-all group with it (IBKR '
       'reduces the other by what fills): profit is taken at the target on real prices, even on delayed quotes or with '
-      'the app off, and the two can never both fill for the whole position.</li></ol>')
-    A('<h3>The Autopilot gates, in order (execution/autopilot.py)</h3>')
+      'the app off, and the two can never both fill for the whole position.</li>'
+      '<li><b>A position that left without the app.</b> When the account no longer shows a position, on two checks in a '
+      'row, its record is closed from the broker\'s executions. IBKR lists only the current day\'s, so one that went on '
+      'an earlier day is closed on an estimate, and the record\'s note says so: at the price its stop or its target '
+      'rested at, whichever the candles since show was reached first (the stop when they don\'t tell), else at its last '
+      'exit or its entry price. A trade opened in another IBKR account than the one connected is left alone until that '
+      'account is back.</li></ol>')
+    A('<h3>The Autopilot gates (execution/autopilot.py)</h3>')
     A(table(["Gate", "Rule", "Setting"], [
         ("switched on, venue ok", "Autopilot on; live trading only when the live checks pass", "enabled"),
-        ("daily stop", "no entries for the rest of the day once today's closed trades lost 2% of equity, or the "
-         "day trades gave back 30% of their peak gain (after +0.25%)", "max_daily_loss_pct, max_giveback_pct"),
-        ("per-cycle / per-day / concurrent caps", "1 new entry per pass, 5 per day, 10 open, 2 per strategy; a "
+        ("several-session stop", "no entries once the trades closed over the last 5 sessions, today's included, lost "
+         "1.5% of equity. It holds through new sessions and restarts until the owner clicks Re-arm, then counts afresh; "
+         "re-armed on the day it stopped, entries resume with the next session",
+         "rolling_loss_pct, rolling_loss_sessions"),
+        ("daily stop", "no entries for the rest of the day once today's closed trades and what the open positions lost "
+         "today (at the broker's mark, in the regular session; open gains don't offset) come to a loss of 2% of "
+         "equity, or the "
+         "day trades gave back 30% of their peak gain (after +0.25%)", "max_daily_loss_pct, daily_loss_counts_open, "
+         "max_giveback_pct"),
+        ("per-cycle / per-day / concurrent caps", "1 new entry per scan cycle, 3 a day, 2 open, 2 per strategy; places "
+         "and entries are divided between day and swing trades as the trading capital is; the dashboard can loosen these "
+         "and the two loss stops only as far as the ceilings in config.yaml; a "
          "pass that can't read Autopilot's open trades takes nothing",
-         "max_new_per_cycle, max_auto_trades_per_day, max_auto_positions, max_per_strategy"),
-        ("trade type", "day and swing follow the filter bar; pairs separately", "trade_types"),
-        ("confidence", "the setup's own conviction >= the floor (0.62 default; PR #22 adds a swing floor of 0.5)",
-         "min_confidence"),
+         "max_new_per_cycle, max_auto_trades_per_day, max_auto_positions, max_per_strategy, ceilings.*"),
+        ("trade type, setup", "day and swing trades need both the filter bar and Autopilot's own boxes, pairs their own "
+         "box; with setups named, only those are taken", "trade_types, strategies"),
+        ("confidence", "the setup's own conviction >= the floor (0.5 by default, set apart for day and swing trades)",
+         "min_confidence, min_swing_confidence"),
         ("reward-to-risk", ">= 2.0 (Aziz)", "min_reward_risk"),
         ("kind", "valuation plays are never auto-traded", "-"),
         ("noise", "none of the chosen flags, nor the ones the replay taught it to skip", "skip_noise + learned"),
@@ -1078,6 +1129,8 @@ def build() -> str:
         ("catalyst", "optional: a news or earnings tag", "require_catalyst"),
         ("already in it", "not holding the symbol, no entry working, not stopped out today (cooldown); a check whose "
          "read fails refuses the play", "-"),
+        ("regular session", "on IBKR nothing goes out before the open or after the close, when no stop can act there; "
+         "the play is asked again at the open", "-"),
         ("late in the day", "no new day trade with fewer than 30 minutes to the close", "min_minutes_to_close"),
         ("<b>proof</b>", "the strategy's replay record: >= 30 trades at >= +0.05R (also net of the stocks' own "
          "drift), a positive held-out sample of >= 10 trades, a reality-check p-value <= 0.10 across every setup "
@@ -1095,8 +1148,10 @@ def build() -> str:
         ("the last look", "at the live quote (a stream's when it ticked in the last 2 s, else a snapshot - the log "
          "says which, and how old): refused when the price is already at or through the stop, live data has no price "
          "on the side the entry pays, the spread is "
-         "over 0.10R of the risk or the price has run 0.25R past the entry; within that the limit is priced off "
-         "the quote and judged again there - re-sized at that price (never above the order preview's shares), "
+         "over 0.10R of the risk or the price it pays (the ask for a buy, the bid for a "
+         "short) has run 0.25R past the entry; within that the limit is priced off "
+         "that ask or bid - 5 bps beyond it, never past the 0.25R - and judged again there: re-sized at that price "
+         "(never above the order preview's shares), "
          "and refused when it sizes to nothing or its reward:risk to the first target, at the ask or bid it pays, "
          "falls under the floor (the "
          "higher of Autopilot's and risk.min_reward_risk for its entries, risk.min_reward_risk for a click); a "
@@ -1107,6 +1162,22 @@ def build() -> str:
          "entry_timeout_min, partial_entry_wait_s"),
     ]))
     A(fig_states())
+    A('<h3>Pairs, quitting and switching</h3>')
+    A('<p><b>Pairs</b> (<code>pairs/desk.py</code>) go in as two market orders in the regular session. A pair is sized '
+      'by the same rules - practice size until the replay proves the pair rules, the Position Size factor, the '
+      'per-position cap on each leg - and gets what is left under the open-risk ceiling, where it counts once, at the '
+      'risk it was sized at, until neither leg is held. The legs have no stop of their own: the desk closes both '
+      'together, and when one leg does not fill it takes the other off again. Autopilot\'s loss stops hold its pairs '
+      'too.</p>')
+    A('<p><b>Quitting</b> (<code>engine/quit_ops.py</code>) closes every open trade in the connected account, or keeps '
+      'the swing trades whose stop rests at the broker and closes the rest. Entry orders still working are cancelled and '
+      'followed until the broker says how each ended, entries sent before the last connect are looked for, and what any '
+      'of them bought is closed too. Nothing but exits may change meanwhile. With every position out, the app waits at '
+      'most 90 seconds more for that word, then shuts down naming the orders that may still be live. Outside the regular '
+      'session IBKR can\'t fill an exit, so a quit with positions open then keeps them all or is refused.</p>')
+    A('<p><b>Switching</b> between Paper and Live, or between IBKR and the simulator, is refused while the account '
+      'orders go to has a position open, an entry order working, or an entry sent before the last connect still being '
+      'looked for: nothing would follow them there.</p>')
 
     # ---- 5 strategies ---------------------------------------------------------------------------
     A('<h2>5. The strategy catalogue</h2>')
@@ -1161,8 +1232,8 @@ def build() -> str:
         ("insider_buying", "Insider buying", "swing", "value", "clustered open-market buys by officers (Form 4)",
          "signals"),
     ]))
-    A('<p class="small">The engine reports 17 technical/statistical/fundamental strategies loaded plus the '
-      'insider one; valuation plays are shown but never auto-traded.</p>')
+    A('<p class="small">Twenty-three in all: 19 technical and statistical setups, the insider one and three '
+      'valuation ones. Valuation plays are shown but never auto-traded.</p>')
     A('<h3>What every play carries (Play fields you will see in the API and the database)</h3>')
     A(table(["Field", "Meaning"], [
         ("entry, stop, targets", "prices; the stop is the invalidation, targets are where profit is taken (the "
@@ -1177,6 +1248,10 @@ def build() -> str:
         ("evidence", "a dict with the numbers behind the play: expected_r, vol_forecast, price_character, "
          "market_regime, next_earnings, a sparkline, the candle a day play was seen on (bar_at) and the stock's "
          "usual daily volume (adv_shares)"),
+        ("record", "added when the play is shown, not stored with it: the setup's replayed record over the trades "
+         "Autopilot would take, whether it is proven and why not, and its measured record - the average R over every "
+         "replayed trade of it, entered on sight (all_trades, all_r). The play's line states the measured record; "
+         "expected_r, which counts every win at the full target, goes into the rank"),
         ("suggested_qty, dollar_risk, notional", "the sizing result"),
         ("status, trade_id", "the state machine of figure 6 and the trade it became"),
     ]))
@@ -1187,7 +1262,8 @@ def build() -> str:
     A('<p><code>persistence/db.py</code> builds one SQLAlchemy engine. With no <code>DATABASE_URL</code> in '
       '<code>.env</code> it tries the MySQL URL built from the <code>DB_*</code> settings and, when that is not '
       'reachable, falls back to <b>SQLite at <code>data/autotradebot.sqlite</code></b> - which is what runs today. '
-      'On SQLite every connection waits up to 30 s for another writer (<code>PRAGMA busy_timeout</code>; the '
+      'A relative SQLite path in <code>DATABASE_URL</code> is read from the project folder. On SQLite every '
+      'connection checks foreign keys and waits up to 30 s for another writer (<code>PRAGMA busy_timeout</code>; the '
       'journal mode is left as it is), and the trade writes - <code>open_trade</code>, <code>close_trade</code>, '
       '<code>reduce_trade</code>, <code>update_trade_risk</code> - are tried twice more when it is still locked. '
       '<code>create_all()</code> creates the tables and <code>_add_missing_columns()</code> adds any column the '
@@ -1196,16 +1272,20 @@ def build() -> str:
       'plain dicts, so the rest of the app never touches ORM objects.</p>')
     A(fig_er())
     A(table(["Table", "One row is", "Written by"], [
-        ("scan_runs", "one scan (full, gappers, cycle, fast, plays) with its timings and counts",
+        ("scan_runs", "one scan (full, cycle, fast, wide, close) with its timings and counts; the gap check and the "
+         "15-second re-check of the plays leave no row",
          "engine._run_scan -> repo.record_scan"),
         ("play_logs", "one play shown on the board, with its decision (approved, rejected, auto), what became "
          "of it once sent (SUBMITTED, FILLED, CANCELED/ERROR with evidence.entry_outcome) and why Autopilot refused "
-         "it at the assessment or the last look (evidence.autopilot_refused)",
-         "repo.record_scan / record_play / set_play_status / settle_play / note_refusal"),
+         "it at the assessment or the last look (evidence.autopilot_refused), and the first "
+         "check or cap that turned it away in the session, by a short key (evidence.autopilot_first_refusal)",
+         "repo.record_scan / record_play / set_play_status / settle_play / note_refusal / note_first_refusals"),
         ("trades", "one position from entry to exit, including partial exits (banked_pl), the R multiple, the "
          "play's features at the decision (entry_context) and what the fills cost: decision_price, spread_bps, "
-         "entry_slippage_bps, exit_decision_price, exit_slippage_bps (slippage only against a live quote)",
-         "repo.open_trade / reduce_trade / close_trade"),
+         "entry_slippage_bps, exit_decision_price, exit_slippage_bps (slippage only against a live quote); "
+         "the broker account it was opened in (account), and the owner's mark that leaves it out of statistics "
+         "(excluded, excluded_note)",
+         "repo.open_trade / reduce_trade / close_trade / note_account / set_trade_excluded"),
         ("fills", "each broker fill, entry or exit leg, with commission", "executor via the repository"),
         ("account_snapshots", "equity, cash, buying power every snapshot-loop pass", "engine snapshot loop"),
         ("order_audit", "every order request and the broker's answer (JSON)", "executor._audit"),
@@ -1221,6 +1301,15 @@ def build() -> str:
          "filled is no fill, and a play the last look refused pays the spread it read",
          "the 16:15 review -> repo.save_shadow_trades"),
     ]))
+    A('<p><b>What is kept per account.</b> A trade carries its venue (<code>broker</code>: the simulator, IBKR '
+      'paper or IBKR live) and, at IBKR, the account it was opened in; outside the repository only the last four '
+      'characters of that account show. Today\'s P/L, the day-trade count, Autopilot\'s loss stops and the positions '
+      'its caps count are the connected account\'s alone; the Results page shows each account by itself, and the '
+      'trading capital is set for each venue. While another IBKR account is connected, an open record waits: nothing '
+      'is booked, sold, protected or deleted for it.</p>')
+    A('<p><b>Left out of statistics.</b> <code>excluded</code> is set only by the switch on a trade\'s record. The '
+      'record stays, with its fills and orders, but counts toward no average, no setup\'s real-trade record and no '
+      'training row. Today\'s P/L, the loss stops and the day-trade count still count it.</p>')
     A('<p>Three of the columns above are the learning storage: <code>trades.entry_context</code> holds the '
       'play\'s features at the fill (with <code>submitted_at</code> and <code>mfe_at</code>), and the two '
       'shaded tables hold the plays not taken and the replay\'s trades with the same features. '
@@ -1228,7 +1317,9 @@ def build() -> str:
       '<code>FEATURE_SCHEMA</code>; <code>research/dataset.py</code> joins the three into one training table and '
       '<code>scripts/export_training_set.py</code> writes it as CSV. The learning guide '
       '(<code>docs/AutoTradeBot-learning.pdf</code>) explains what is done with it.</p>')
-    A('<h3>Files under data/ (git-ignored, all rebuildable)</h3>')
+    A('<h3>Files under data/ and logs/ (git-ignored)</h3>')
+    A('<p>Candles, caches and lists are downloaded or worked out again when they are missing. The database, the saved '
+      'settings, the simulator\'s state and the ledger of tests can\'t be: those are the ones to keep a copy of.</p>')
     A(table(["Path", "Format", "Holds"], [
         ("bars/&lt;SYMBOL&gt;.pkl", "pickled DataFrame", "one year of daily candles per stock (5,500+ files)"),
         ("research/daily/&lt;SYMBOL&gt;.pkl", "pickled DataFrame", "three years of daily candles (replay.daily_years) "
@@ -1238,8 +1329,10 @@ def build() -> str:
         ("symbols.json", "JSON", "IBKR contract ids, stock types, sectors (the SymbolMaster)"),
         ("watchlists/watchlist_&lt;date&gt;.json", "JSON", "the day's hot list, buffers and decisions (5 days kept)"),
         ("runtime.json", "JSON", "every dashboard choice: mode, filters, strategies, capital, scan settings, "
-         "Autopilot settings - wins over config.yaml, except a saved Live, which starts in Paper unless "
-         "account.allow_live_mode is on"),
+         "Autopilot settings, its loss stops and the day's counts - wins over config.yaml, except a saved Live, which "
+         "starts in Paper unless account.allow_live_mode is on, and a limit above its ceiling"),
+        ("runtime.json.bak, runtime-kept-&lt;date-time&gt;.json", "JSON", "the copy written with every save, read when "
+         "runtime.json can't be; and a file that couldn't be read, kept aside (engine/runtime.py)"),
         ("day_state.bin", "compressed pickle", "the current session so far: the board's plays, the setups settled, "
          "the gap check's pre-market levels, the last wide scan's time, the last scans' summaries - a restart "
          "picks the day up from it (engine/day_state.py)"),
@@ -1247,6 +1340,9 @@ def build() -> str:
         ("research/replay.json, replay_runs.jsonl", "JSON", "the latest replay's records and every run's summary"),
         ("research/replay_partial.jsonl", "JSON lines", "the finished jobs of the replay in progress - a restart "
          "resumes the run from it; removed once the run is saved (research/runner.py Checkpoint)"),
+        ("research/ledger.jsonl, ledger.head", "JSON lines", "the ledger of event studies: each rule, "
+         "written down with hashes of its code, settings and data before it runs, and its one result; every line "
+         "holds the hash of the line before, and ledger.head says where the file ends (research/ledger.py)"),
         ("research/training_set.csv", "CSV", "the exported training set (scripts/export_training_set.py)"),
         ("research/intraday/", "pickles", "5-minute history kept for the replay"),
         ("research/benchmark_spy.pkl", "pickle", "SPY daily returns and the fitted regime model"),
@@ -1257,6 +1353,8 @@ def build() -> str:
         ("backups/sec-times-before-repair-&lt;date-time&gt;/", "JSON", "the 8-K times and earnings files "
          "scripts/repair_sec_times.py --apply changed, as they were before"),
         ("pairs/watch.json", "JSON", "the cointegrated pairs being watched"),
+        ("logs/autotradebot.log", "text", "the log, beside data/: 5 MB a file, five older ones kept; IBKR account ids "
+         "are masked, and a line repeated while the Gateway is away is written every 15 minutes with a count"),
     ]))
     A('<h3>Configuration precedence</h3>')
     A('<ol><li><code>.env</code> (secrets: IBKR host/ports/client id/account, Finnhub key, DATABASE_URL). '
@@ -1265,9 +1363,16 @@ def build() -> str:
       'risk, scanner, strategies, valuation, execution, exit_manager, autopilot, noise, replay, journal, pairs, '
       'signals, database, app).</li>'
       '<li><code>data/runtime.json</code>: what you set in the dashboard. Loaded at start and applied over the '
-      'YAML, so a slider you moved survives a restart and beats the file. The one exception is Live: it needs '
-      '<code>account.allow_live_mode: true</code>, which only the file can set - without it the dashboard refuses '
-      'Live, and a saved Live starts in Paper (saved as Paper, with a quit of the live account dropped).</li></ol>')
+      'YAML, so a slider you moved survives a restart and beats the file. There are two exceptions. Live '
+      'needs <code>account.allow_live_mode: true</code>, which only the file can set - without it the dashboard '
+      'refuses Live, and a saved Live starts in Paper (saved as Paper, with a quit of the live account dropped). '
+      'And <code>autopilot.ceilings</code> cap Autopilot\'s limits (by default 10 positions, 20 entries a day, and '
+      '5% of equity on the daily and on the several-session loss stop): a saved limit above its ceiling is brought '
+      'down to it at the start, and the dashboard says so.</li></ol>')
+    A('<p><b>When the saved settings can\'t be read.</b> Every save also writes <code>runtime.json.bak</code>. A damaged '
+      '<code>runtime.json</code> is kept aside under another name and the copy is used. With no readable copy, or '
+      'when the file was deleted, the app starts on the YAML\'s settings with Autopilot off. The log says '
+      'which.</p>')
 
     # ---- 7 research -----------------------------------------------------------------------------
     A('<h2>7. The research loop: replay, records, journal</h2>')
@@ -1279,7 +1384,9 @@ def build() -> str:
       'and 1 bp commission each way plus IBKR\'s $0.005 a share on every order (at least $1, at most 1% of its '
       'value; charged on the shares a nominal $1,000 at risk buys, since the replay counts in R and has no size), '
       'the same exit rules as the exit manager (including scale-out), news flags '
-      'from the stored headlines, and the market regime as it was known that day. At each 5-minute close a day '
+      'from the stored headlines, and the market regime as it was known that day. The replayed plays state '
+      'the setups\' own odds: the record that calibrates them live is made from the replay itself, held-out sessions '
+      'included, so a run never leans on the result of the one before. At each 5-minute close a day '
       'setup\'s candles end in the one just begun (priced at its open, no volume yet), as they do at the live '
       'candle-close check, so it confirms on the bar that has just closed. The latest third of sessions '
       'is <b>held out</b>: a strategy must also work on data it was not tuned on.</p>')
@@ -1301,11 +1408,13 @@ def build() -> str:
       'more worse than the kept ones, with a Welch t of -2 or lower, and worse on the held-out sessions too - '
       'judged among the day trades and among the swing trades separately.</p>')
     A('<p><b>Proof rule.</b> Autopilot, with <code>require_proven</code> on, refuses a strategy whose record '
-      'does not show at least 30 trades averaging +0.05R with a positive held-out sample of at least 10. That is '
-      'why no swing trade was taken on 16 September: the records were negative or too thin. In <b>Live</b> the '
+      'does not show at least 30 trades averaging +0.05R with a positive held-out sample of at least 10. The '
+      'average has to hold net of the stocks\' own drift as well, the chance that it is luck, with every setup tried '
+      'allowed for, has to be 10% or less, and costs may take a third of the pre-cost edge at most. In <b>Live</b> the '
       'rule is in force whatever the setting says (<code>AutoPilot.proof_required</code>); on paper it is the '
       'user\'s choice, so unproven setups can be practised - at a quarter of the usual risk '
-      '(<code>research_ops.PRACTICE_RISK</code>), with the settings in force kept on every trade. Not proven is '
+      '(<code>research_ops.PRACTICE_RISK</code>) and in positions of at most a quarter of the per-position cap '
+      '(<code>risk.practice_position_pct</code>), with the settings in force kept on every trade. Not proven is '
       'one thing, evidence of losing another: with proof not asked for, a day setup whose replay and held-out '
       'sessions both average -0.05R or worse is still skipped (<code>AutoPilot.replay_loser()</code>, '
       '<code>skip_replay_losers</code>), and each trade keeps the list skipped when it was taken.</p>')
@@ -1320,14 +1429,39 @@ def build() -> str:
       'the shadow outcomes of plays that were shown but not taken, per-strategy tables, and the session\'s '
       'biggest movers with why they moved and whether the bot traded, offered or missed them. Saved to '
       '<code>daily_reviews</code> and <code>data/journal/</code>, shown on the Reports page.</p>')
+    A('<p><b>Results</b> (<code>research/results.py</code>, the Results page). What the trading has made, one '
+      'account at a time: for each session with a closed trade, the profit before commissions, the commissions (an '
+      'estimate at IBKR\'s fixed rate, marked as one, for an IBKR order with none on record) and what was left - as '
+      'money, as a share of the account and in R - with the running total. Beside each setup\'s average R stand its '
+      'R per dollar risked and its dollars a session, because an average counts every trade alike, whatever it '
+      'risked. Two yardsticks run over every session from the first of them to the last, on the same starting '
+      'capital: holding the S&amp;P 500 fund (SPY), and the fund bought at each open and sold at each close. Each '
+      'session\'s report and the replay\'s show them too.</p>')
+    A('<p><b>Left out of statistics.</b> A switch on a trade\'s record (<code>trades.excluded</code>) marks one that '
+      'doesn\'t show how its setup trades, such as a test; the app never sets it by itself. The record stays in every '
+      'list and counts in no statistic: the Results page (which counts it again when asked to), its setup\'s '
+      'real-trade record and what is made from that (the evidence weight, the odds, the half-Kelly size), the '
+      'session\'s report - one written before the mark is counted again as it is read - and the training set. '
+      'Today\'s P/L, the loss stops, the cooldown and the day-trade count still count it.</p>')
     A('<p><b>The learning storage.</b> Everything above judges strategies as a whole. To judge one play at a '
       'time, the app keeps what every play looked like at the decision next to what happened to it, for three '
       'populations: the trades taken (<code>trades.entry_context</code>), the plays shown and not taken '
       '(<code>shadow_trades</code>, from the review) and the replay\'s simulated trades (<code>sim_trades</code>, '
       'from a sink on the runner). One function, <code>research/features.py play_features()</code>, describes a '
       'play with a fixed, versioned set of keys, and <code>research/dataset.py</code> joins the three. The '
-      'companion guide <code>docs/AutoTradeBot-learning.pdf</code> covers the model to be trained on it, its '
+      'companion guide <code>docs/AutoTradeBot-learning.pdf</code> covers the model trained on it, its '
       'validation and how it plugs into the gates.</p>')
+    A('<p><b>A test bench for other ideas</b> (<code>research/event_study.py</code>, '
+      '<code>research/ledger.py</code>). The replay re-tests the chart setups and nothing else. The bench takes a '
+      'table of events - a stock, the moment the information was public, a side, a tag - and follows each on daily '
+      'candles: in at the first open after it was public, out at the close of the 1st, 3rd and 5th session, with '
+      'SPY\'s move over the same sessions and the costs taken off. A rule passes when its edge is more than luck '
+      '(ranges come from resampling runs of four whole weeks), its trades make money after costs, a control group '
+      'shows that the tag isn\'t merely standing in for the week, and the edge doesn\'t live in one stock or one '
+      'week; too few events is "cannot say". Before it runs, a rule is written to the ledger '
+      '(<code>data/research/ledger.jsonl</code>, which only grows) with hashes of its code, settings and inputs. It '
+      'runs once, and the k-th test on the same sessions may have a 5%/k chance of luck. Nothing in the running app '
+      'imports either module.</p>')
     A('<p><b>Market regime</b> (<code>engine/market_regime.py</code>, <code>quant/regime.py</code>). A two-state '
       'Markov switching model fitted by EM on three years of SPY daily returns gives the probability the market is '
       'in its turbulent state today. It feeds the <code>turbulent_market</code> noise flag and the header pill.</p>')
@@ -1341,17 +1475,25 @@ def build() -> str:
       'already knows: the engine\'s <code>snapshot()</code> is the single source of truth.</p>')
     A(table(["Module", "Panel / job"], [
         ("topbar.js, ui.js, tooltips.js", "the header pills (connection, market session, regime, equity), the drawer "
-         "and tabs, hover help"),
+         "and tabs, hover help; and the banners: the Gateway needs you, a record that disagrees with the account's "
+         "share count (with its Fix button), open positions of another IBKR account, live but disarmed"),
         ("plays.js, chart.js, sheet.js", "the board of plays, the detail panel with the candle chart and exit routes; "
          "chart.js also draws the trade record's chart (GET /api/trades/{id}/chart: candles, levels, marks, standing) "
          "with a crosshair and a drag that measures a move for the position"),
-        ("autopilot.js", "Autopilot on/off, dry run, types, the confidence / R:R / loss-stop sliders"),
-        ("filters.js, strategies.js, settings.js", "the filter bar (sides, timeframes, sectors), the strategy "
+        ("autopilot.js", "Autopilot on/off, dry run, types, its limits (each held to the range the server "
+         "sends); the strip that says what it is doing and why, with Re-arm after the several-session loss stop; the "
+         "stopped-for-the-day banner"),
+        ("filters.js, strategies.js, settings.js", "the filter bar (sides, timeframes, sectors, and the sliders "
+         "for the day / swing split, the position size factor and the most one position may hold), the strategy "
          "catalogue with weights in plain words, the scan schedule"),
         ("blotter.js, orders.js, notes.js", "open and closed trades (each record a panel with its chart, live while "
-         "it's open), untracked shares, working orders, Autopilot notes"),
+         "it's open, and a Statistics switch: Leave out, or Count it again), untracked shares, working orders, "
+         "Autopilot notes"),
         ("scan.js, watchlist.js", "the scan status bar and the hot list / buffers / decisions"),
         ("reports.js, journal.js, movers.js", "the Reports page: reviews, movers, strategy tables"),
+        ("results.js, yardstick.js", "the Results page: one account at a time, session by session - before "
+         "commissions, the commissions, after them, in R - beside the S&amp;P 500 fund held, and bought at each open "
+         "and sold at each close, over the same sessions"),
         ("signals.js, pairs.js, connections.js, quit.js", "the Signals page, the pairs desk, the Connections "
          "drawer (routing, .env), the quit dialog"),
     ]))
@@ -1363,26 +1505,38 @@ def build() -> str:
         ("/api/plays[?full=1], /api/plays/{id}, /api/plays/{id}/assess | approve | reject | chart", "GET/POST",
          "current_plays() (slim rows - what the table shows - unless full=1), play_row() (one play whole, for "
          "the row's hover; 404 once it has left the board), assess_play() (after watch_play(): the play opened "
-         "streams ahead of the other plays), approve_play(), reject_play(), play_chart()"),
-        ("/api/trades, /api/trades/{id}/close | managed | record | chart, /api/trades/close-all", "GET/POST",
-         "trade lists, close_position(), set_trade_managed(), trade_record(), trade_chart() (the record's "
+         "streams ahead of the other plays), approve_play() (the body is the order as the panel drew it - entry, stop, "
+         "target, qty - and it is refused when that has changed), reject_play(), play_chart()"),
+        ("/api/trades, /api/trades/{id}/close | managed | statistics | record | chart, /api/trades/close-all",
+         "GET/POST",
+         "trade lists, close_position(), set_trade_managed(), set_trade_excluded() "
+         "(leave a record out of statistics, or count it again), trade_record(), trade_chart() (the record's "
          "candles, marks and standing), close_all_positions()"),
-        ("/api/positions/untracked/{symbol}/close", "POST", "close_untracked()"),
-        ("/api/orders, /api/pnl, /api/account/refresh", "GET/POST", "active_orders(), pnl, refresh_account_now() "
+        ("/api/positions/untracked/{symbol}/close, /api/positions/mismatch/{symbol}[/fix]", "GET/POST",
+         "close_untracked(); mismatch_preview() (the dashboard's header even on this read) and fix_mismatch(), for a "
+         "record holding more shares than the account"),
+        ("/api/results[?left_out=1]", "GET", "results(): each account's sessions after commissions; left_out=1 counts "
+         "the records left out of statistics too"),
+        ("/api/orders[/cancel-all], /api/pnl, /api/account/refresh", "GET/POST", "active_orders(), "
+         "cancel_working_orders() (all but the stops and targets resting for open positions), pnl_summary(), "
+         "refresh_account_now() "
          "(which also calls refresh_prices())"),
-        ("/api/autopilot, /api/filters, /api/strategies[/{key}|/reset]", "GET/POST",
-         "set_autopilot(), set_filters(), set_strategy(), reset_strategies()"),
+        ("/api/autopilot[/rearm], /api/filters, /api/strategies[/{key}|/reset]", "GET/POST",
+         "set_autopilot(), rearm_autopilot(), set_filters(), set_strategy(), reset_strategies()"),
         ("/api/scan, /api/settings, /api/watchlist", "GET/POST", "request_scan(kind), set_scan_settings(), "
          "watchlist_state()"),
-        ("/api/replay[/history], /api/journal[/{session}|/review], /api/signals[...]", "GET/POST",
-         "start_replay(), replay_state(), journal_review(), review_session(), signals_state(), check_signals()"),
+        ("/api/replay[/history], /api/journal[/{session}[/movers/{symbol}/chart]|/review], /api/signals[...]",
+         "GET/POST",
+         "start_replay(), replay_state(), journal_review(), mover_chart(), review_session(), "
+         "signals_state(), check_signals()"),
         ("/api/pairs, /api/pairs/enter, /api/pairs/trades/{id}/close, /api/pairs/chart", "GET/POST",
          "pairs_state(), enter_pair(), close_pair(), pair_chart()"),
-        ("/api/mode, /api/paper/reset, /api/capital[/split]", "POST", "set_mode(), reset_paper(), set_capital(), "
+        ("/api/mode, /api/paper/reset, /api/capital[/split|/size_factor|/max_position_pct]", "GET/POST",
+         "set_mode(), reset_paper(), capital_state(), set_capital(), set_size_factor(), set_max_position_pct(), "
          "set_capital_split()"),
-        ("/api/setup[/secrets|/reconnect|/ibkr/test|/paper-platform], /api/quit", "GET/POST",
+        ("/api/setup[/secrets|/reconnect|/ibkr/test|/paper-platform], /api/quit[/cancel]", "GET/POST",
          "the dashboard's header even on a read: setup_state(), save_secrets(), reconnect(), probe_ibkr(), "
-         "begin_quit()"),
+         "set_paper_platform(), quit_preview(), begin_quit(), cancel_quit()"),
         ("/ws", "WebSocket", "closed with 1008 before accept when the client, Host, Origin or Sec-Fetch-Site "
          "fails the check below; otherwise "
          "a queue on the EventBus; first message is a full snapshot (the account id shows only its end), then "
@@ -1402,33 +1556,51 @@ def build() -> str:
     A('<h3>Events on the bus (core/eventbus.py)</h3>')
     A('<p><code>engine.started</code>, <code>account.snapshot</code>, <code>prices.tick</code> (the streamed '
       'prices that moved, at most once a second), <code>plays.updated</code>, '
-      '<code>plays.changes</code>, <code>play.decided</code>, <code>scan.started</code>, <code>scan.failed</code>, '
-      '<code>watchlist.updated</code>, <code>orders.updated</code>, <code>trade.closed</code>, '
+      '<code>plays.changes</code>, <code>play.decided</code>, <code>scan.started</code> / <code>progress</code> / '
+      '<code>completed</code> / <code>failed</code>, <code>signals.updated</code>, '
+      '<code>watchlist.updated</code>, <code>orders.updated</code>, <code>orders.adopted</code>, '
+      '<code>order.filled</code> / <code>failed</code> / <code>unconfirmed</code> / <code>unbooked</code>, '
+      '<code>trade.closed</code> / <code>reduced</code> / <code>overdue</code> / <code>statistics</code>, '
       '<code>trades.removed</code>, <code>exit.triggered</code>, <code>exit.scaled</code>, '
       '<code>exit.stop_moved</code>, <code>exit.failed</code>, <code>exit.not_held</code>, '
+      '<code>stop.placed</code> / <code>moved</code> / <code>cut</code> / <code>lost</code> / <code>missing</code> / '
+      '<code>failed</code>, <code>target.placed</code>, '
       '<code>autopilot.entered</code>, <code>autopilot.would_enter</code>, <code>autopilot.skipped</code>, '
-      '<code>autopilot.blocked</code>, <code>autopilot.daily_loss</code>, <code>autopilot.config</code>, '
+      '<code>autopilot.blocked</code>, <code>autopilot.daily_loss</code>, <code>autopilot.rolling_loss</code>, '
+      '<code>autopilot.config</code>, '
       '<code>broker.connected</code> / <code>disconnected</code> / <code>reconnected</code> / <code>down</code> / '
-      '<code>switched</code>, <code>positions.mismatch</code>, <code>position.earnings_ahead</code>, '
-      '<code>journal.updated</code>, <code>pairs.updated</code>, <code>capital.updated</code>, '
+      '<code>switched</code>, <code>positions.mismatch</code>, <code>positions.drift</code>, '
+      '<code>position.earnings_ahead</code>, '
+      '<code>journal.updated</code>, <code>replay.started</code> / <code>progress</code> / <code>completed</code> / '
+      '<code>failed</code>, <code>model.trained</code>, <code>pairs.updated</code> / <code>entered</code> / '
+      '<code>opened</code> / <code>exiting</code> / <code>closed</code> / <code>failed</code> / <code>broken</code>, '
+      '<code>capital.updated</code>, '
       '<code>filters.updated</code>, <code>strategies.updated</code>, <code>settings.updated</code>, '
-      '<code>quit.requested</code> / <code>started</code> / <code>progress</code> / <code>done</code>, '
+      '<code>quit.requested</code> / <code>started</code> / <code>progress</code> / <code>done</code> / '
+      '<code>cancelled</code>, '
       '<code>engine.disarmed</code>.</p>')
 
     # ---- 9 the important functions ---------------------------------------------------------------
     A('<h2>9. The functions that matter most</h2>')
-    A('<p>If you read only thirty things in the code, read these. Paths are relative to <code>autotradebot/</code>.</p>')
+    A('<p>If you read only part of the code, read these. Paths are relative to <code>autotradebot/</code>.</p>')
     fns = [
-        ("engine/engine.py", "TradingEngine.start()", "binds the broker, reads the account, launches the nine loops"),
+        ("engine/engine.py", "TradingEngine.start()", "binds the broker, reads the account, launches the eleven loops"),
         ("engine/engine.py", "_due_scan()", "decides which scan is due (full / gappers / cycle / fast / plays)"),
         ("engine/engine.py", "_run_scan(kind)", "runs it, records the scan_runs row, replaces the board, notes changes, "
          "hands the board to Autopilot"),
         ("engine/engine.py", "snapshot()", "the dict the dashboard renders from; everything else is derived from it"),
         ("engine/engine.py", "assess_play(id)", "session validity, PDT, sizing, arm state, R:R - the yes/no before "
          "any order"),
-        ("engine/engine.py", "approve_play(id)", "executes a play and books the trade"),
+        ("engine/engine.py", "approve_play(id, shown)", "sends a play's entry: refused when the order is no longer the "
+         "one the panel showed, or when its row can't be saved first"),
+        ("engine/engine.py", "_chase_check(), _repriced_check()", "the last look at the live quote before an entry "
+         "goes out: refused through the stop, on a wide spread or a chase, or with no price; a limit the price has "
+         "run past is re-priced off the ask (a short's off the bid), and its reward:risk and size are judged again"),
+        ("engine/engine.py", "open_risk_usd(), open_losses_usd()", "the risk already at work, which a new trade's size "
+         "leaves room for; and what the open trades have lost today, which the daily loss stop counts"),
         ("engine/engine.py", "_reconcile_open_trades()", "compares records with the broker's positions; settles a "
-         "gone position from its fills (_settle_gone, _exit_fill); reports size mismatches"),
+         "gone position from its fills, or on an estimate the record's notes say is one (_settle_gone, _exit_fill); "
+         "reports size mismatches; leaves the records of another IBKR account alone (_other_account)"),
         ("engine/engine.py", "_refresh_account()", "reads the account; keeps the last snapshot when IBKR is slow (a "
          "slow answer never reads as an empty account)"),
         ("scanner/scanner.py", "Scanner.run_full() / run_cycle() / run_gappers()", "the three scans (section 3)"),
@@ -1455,9 +1627,12 @@ def build() -> str:
          "the stop and the target resting at IBKR for each open trade, in one one-cancels-all group: placed, moved with "
          "the record, rebuilt after the scale-out, stood down before the app's own exits, booked when they fill, swept "
          "when their trade is gone"),
-        ("execution/order_builder.py", "plan_order(), build_entry_order()", "which order type and session a play "
-         "may use; the limit offset"),
-        ("brokers/ibkr_adapter.py", "IbkrBroker (get_account, history_many, place_bracket, get_fills, "
+        ("execution/protective_stops.py", "_fit_to_shares(), _look_for_unseen_fills()", "stops are cut down to the "
+         "shares the account really holds, so they can't sell more than is there; and after a start, what the open "
+         "trades' own orders filled while the app was off is booked before anything rests or moves for them"),
+        ("execution/order_builder.py", "plan_order(), build_entry_order(), crossing_limit()", "which order type and "
+         "session a play may use; the limit that crosses the spread, never beyond the most the entry may pay"),
+        ("brokers/ibkr_adapter.py", "IbkrBroker (get_account, history_many, place_order, get_fills, "
          "news_headlines)", "everything IBKR, on one asyncio loop thread with timeouts"),
         ("brokers/paper_adapter.py", "PaperBroker.place_order(), poll()", "the simulator's fills on real prices"),
         ("execution/autopilot.py", "kind_slots(), _kind_full(), settings_changed()", "Autopilot's positions and daily "
@@ -1505,6 +1680,9 @@ def build() -> str:
         ("execution/autopilot.py", "entry_unfilled(), _reserve(), _release(), SENT_CEILING", "a day's entry slot is "
          "taken before the order goes out and handed back, once, when it bought nothing (not when the broker lost "
          "it); the ids that can come back persist as counted_today; at most twice the cap in orders a day"),
+        ("execution/autopilot.py", "rolling_loss_reason(), rearm(), limit_ranges()", "the several-session loss stop, "
+         "which holds until the owner re-arms Autopilot; and how far the dashboard may set each limit "
+         "(autopilot.ceilings in config.yaml)"),
         ("execution/exit_manager.py", "stop_locked(), intraday_time_stop", "a day trade past its setup's window whose "
          "stop isn't at break-even is closed (time-stop); the replay's _step does the same"),
         ("engine/engine.py", "_settle_short()", "a record over the broker's count because one of its own orders sold "
@@ -1541,6 +1719,14 @@ def build() -> str:
         ("persistence/repository.py", "save_sim_trades(), save_shadow_trades()", "the learning tables' writers"),
         ("research/journal.py", "build_review(), opened_rows(), find_mistakes(), shadow_outcomes(), lessons()",
          "the daily review: positions opened, trades closed, mistakes, plays not taken, lessons"),
+        ("research/results.py", "build_results(), session_rows(), yardsticks()", "the Results page: each account's "
+         "sessions before and after commissions, beside the market over the same ones; a record marked by "
+         "set_trade_excluded() is left out unless the page is asked to count it"),
+        ("research/event_study.py", "register(), run(), verdict()", "a rule tested on daily candles around dated "
+         "events: written to the ledger first, run once, and judged against a bar that every earlier test on the same "
+         "sessions lowers"),
+        ("research/ledger.py", "Ledger", "the append-only file of those tests; each line carries the hash of the one "
+         "before, and a changed file is refused"),
         ("pairs/desk.py", "PairDesk.refresh(), watch(), enter(), manage(), close()", "the pairs desk: both legs, "
          "the z-score bands, the time stop"),
         ("quant/*", "adf(), hurst(), half_life(), fit_garch11(), fit_markov_switching(), johansen(), best_band()",
@@ -1566,11 +1752,11 @@ def build() -> str:
         ("Reward-to-risk (R:R)", "(target - entry) / (entry - stop). Aziz requires >= 2; the ranking uses expected "
          "value instead so a tightened stop cannot game it."),
         ("Position sizing, the 2% rule", "shares = (equity x risk%) / R. Risk 1% per trade here (Aziz allows 2%), "
-         "at most 4% open across positions."),
+         "at most 4% open across positions and pairs."),
         ("Half-Kelly", "the Kelly criterion gives the bet fraction that maximises log growth from win rate and "
          "payoff; half of it is the conventional safe version. It can only lower the configured risk %."),
         ("Slippage, commission, bps", "the cost of a fill vs the quoted price, and the broker's fee. 1 bp = 0.01%. "
-         "The replay charges 5 bps slippage and 1 bp commission on every fill, and IBKR's $0.005 a share "
+         "The replay charges 5 bps slippage on a market fill, 1 bp commission on every fill, and IBKR's $0.005 a share "
          "(at least $1, at most 1% of the order) on top."),
         ("Bracket order", "an entry order with a stop order and a target order attached; the broker cancels one "
          "when the other fills. IBKR supports it natively."),
@@ -1611,8 +1797,13 @@ def build() -> str:
         ("MFE / MAE", "maximum favourable / adverse excursion: the best and worst the trade went while open."),
         ("Form 4, 8-K, EDGAR", "SEC filings: insider trades (Form 4), material events including earnings (8-K "
          "item 2.02), and EDGAR is the SEC's free API for them."),
+        ("Yardstick", "what the market gave over the same sessions: holding the S&amp;P 500 fund, or buying it at each "
+         "open and selling it at each close - the only part of its move a bot that is flat by every close can have."),
+        ("Event study, test ledger", "what stocks did over the sessions after something became known, averaged over "
+         "many events with the market's move and the costs taken off. The ledger counts every test made on the same "
+         "sessions: the more rules are tried, the luckier the best one looks."),
     ]))
-    A('<p class="small">Generated from the code as of 16 September 2026 (master plus the learning storage). '
+    A('<p class="small">Generated from the code as of 27 December 2026 (master). '
       'When the code changes, the README and this guide should be updated together.</p>')
     return "".join(parts)
 
