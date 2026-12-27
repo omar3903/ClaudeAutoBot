@@ -621,6 +621,32 @@ def test_candles_that_cant_be_read_for_a_moment_dont_decide_what_closed_it(engin
     assert "couldn't be read" not in t["notes"]
 
 
+def test_an_error_for_the_candles_isnt_ibkrs_word_that_it_has_none(engine, monkeypatch):
+    """The real adapter: IBKR refuses the first request for going too fast, and answers the next."""
+    from ib_async import BarDataList
+
+    tid, asked = _went(engine, monkeypatch), []
+    _rested(engine, tid, "stop", 95.0)
+    _rested(engine, tid, "target", 110.0)
+
+    async def candles(ib, contract, **kw):
+        bars = BarDataList()
+        bars.reqId = 40 + len(asked)
+        asked.append(contract)
+        if len(asked) == 1:
+            ib.errorEvent.emit(bars.reqId, 162, "Historical Market Data Service error message:Historical data request "
+                                                "pacing violation", contract)
+        else:
+            bars.append(SimpleNamespace(date=_ago(2), open=109.0, high=110.5, low=108.0, close=109.0, volume=1000.0))
+        return bars
+
+    monkeypatch.setattr(TwoAccounts, "reqHistoricalDataAsync", candles)
+    assert _minutes_pass(engine) == [] and engine.repo.get_trade(tid)["status"] == "OPEN"
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"], len(asked)) == ("target", 110.0, 2)
+
+
 def test_candles_that_stay_unreadable_leave_it_to_the_stop_after_a_while(engine, monkeypatch):
     tid = _went(engine, monkeypatch)
     _rested(engine, tid, "stop", 95.0)

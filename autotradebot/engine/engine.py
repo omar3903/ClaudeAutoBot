@@ -2318,7 +2318,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         except Exception as e:  # noqa: BLE001
             raise _CandlesUnread(str(e) or type(e).__name__) from e
         if sym in getattr(got, "failed", ()) or self.md.refused:
-            raise _CandlesUnread(self.md.refused or "no answer in time")
+            raise _CandlesUnread(self.md.refused or "no answer in time, or an error")
         return []
 
     #: seconds before a booking from the broker's fills that the database keeps refusing is said on the dashboard again

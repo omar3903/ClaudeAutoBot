@@ -827,9 +827,10 @@ reached it. A target that rested for only a part of the shares (the half taken
 off at the first of two) sold only that part: the rest is priced at the stop, and
 the record's exit price is the average of the two by their shares, its reason the
 stop's. When both orders are gone and IBKR can't give the candles just then (no
-answer in time, or the login is in use elsewhere), the record is kept and they are
-asked for again on the next checks; after ten minutes without them it is closed at
-its stop, and the notes say the candles couldn't be read. When neither order can
+answer in time, the login is in use elsewhere, or any error but its word that it
+has none for the stock), the record is kept and they are asked for again on the
+next checks; after ten minutes without them it is closed at its stop, and the
+notes say the candles couldn't be read. When neither order can
 have closed it (sold by hand in TWS, say), it is
 closed at the price of its last exit booked — a part taken off earlier — or, with
 none, of its entry. An estimate leaves out the exit's fee, and what a gap through
@@ -1864,8 +1865,9 @@ new sessions; `day_stocks: 0` brings the old way back. IBKR answers a request fo
 far more slowly than one for the latest - measured at seconds each, with some timing out, against
 a dozen a second - so one replay downloads for at most `replay.day_download_minutes` (20), the
 latest sessions first, replays the stock-days it has, and says how many requests are left; the
-next replays go on from there until the sixty sessions are covered. A request that timed out is
-asked again; a session IBKR really has nothing for is remembered and isn't.
+next replays go on from there until the sixty sessions are covered. A request that timed out, or
+that IBKR answered with an error (asked too fast, the login in use elsewhere), is asked again; a
+session IBKR says it has nothing for is remembered and isn't.
 
 Every day setup is followed twice: **entered on sight** (the record of all trades) and **entered
 after it has shown two bars in a row**, one bar later - which is how Autopilot enters when it asks a
