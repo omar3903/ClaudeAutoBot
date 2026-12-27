@@ -117,7 +117,7 @@ strategies:
     gap_reversion:          { enabled: true,  weight: 1.0, params: { sigma_days: 90, ma_days: 20, max_minutes: 30, min_gap_sigmas: 1.0 } }
     earnings_drift:         { enabled: true,  weight: 1.0, params: { sigma_days: 90, min_gap_sigmas: 0.5, max_minutes: 30, target_r: 2.0 } }
   fundamental:
-    relative_value_comps:   { enabled: true,  weight: 1.2, params: { peer_count: 8, discount_trigger: 0.20, premium_trigger: 0.20 } }
+    relative_value_comps:   { enabled: true,  weight: 1.2, params: { discount_trigger: 0.20, premium_trigger: 0.20 } }
     dcf_fair_value_gap:     { enabled: true,  weight: 1.2, params: { projection_years: 5, perpetuity_growth: 0.025, mos: 0.25 } }
     valuation_football_field: { enabled: true, weight: 1.0, params: {} }
 

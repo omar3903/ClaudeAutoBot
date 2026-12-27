@@ -231,10 +231,6 @@ class CapitalOps:
         self._publish("capital.updated", capital=state)
         return {"ok": True, "capital": state, "note": note + self._over_share_note(state)}
 
-    def _resize_plays(self) -> None:
-        self._size_plays([p for p in self.board.plays.values() if p.status not in _ACTED_ON])
-        self._publish_plays()
-
     def _size_plays(self, plays: Iterable[Play]) -> None:
         """Suggested sizes for plays on the board, each against its own share of the trading capital and what's left
         under the open-risk ceiling after the trades and entries already at work - none, while the open trades
