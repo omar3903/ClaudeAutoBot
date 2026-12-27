@@ -111,7 +111,7 @@ from .reconcile import PositionCheck
 from .runtime import (RuntimeFile, load_capital, load_capital_mode, load_day_trade_pct, load_filters,
                       load_position_pct, load_size_factor, load_strategy_overrides)
 
-from .support import _ACTED_ON, duration
+from .support import _ACTED_ON, ACCOUNT_UNREAD, duration
 log = logging.getLogger(__name__)
 #: a scan that can't run is tried again every minute: its line is written once a quarter of an hour (RepeatFilter)
 SKIPPED = logging.getLogger("autotradebot.engine.scan_skipped")
@@ -328,6 +328,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._away_logged: FrozenSet[str] = frozenset()   # the records of another account logged (_log_other_account)
         self._candles_unread: Dict[str, float] = {}       # trade -> since when its estimate waits (_resting_exit)
         self._armed = False
+        self._arm_waits = False                 # the live floor is still to be judged: the account wasn't read yet
 
         # hands-off entry (exits are always automatic)
         self.autopilot = AutoPilot(self, cfg.autopilot, bus=BUS, persist=self._save_runtime)
@@ -1177,7 +1178,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 if self._refresh_account():
                     self._reconcile_if_due()
                 state = self.snapshot()
-                if self._account:
+                if self._account and self.account_is_current():
                     self.repo.snapshot_account(self._account, self._venue,
                                                realized_day=state["pnl"].get("realized_today", 0.0))
                 self._publish("account.snapshot", state=state)
@@ -2045,6 +2046,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     return False
                 self._account, self._account_broker = account, broker
                 self._account_at = time.monotonic()
+                if self._arm_waits:
+                    self._check_arm()
                 return True
         except Exception as e:  # noqa: BLE001
             now = time.monotonic()
@@ -2062,12 +2065,13 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return self._account_broker in (None, self._broker)
 
     def _check_arm(self) -> None:
+        self._arm_waits = False
         if self.mode == "paper":
             self._armed = True                         # paper has no equity floor
             return
-        acc = self._account
+        acc = self._account if self.account_is_current() else None      # another account's equity isn't this one's
         floor = self.settings.config.account.min_start_equity
-        self._armed = bool(acc and acc.equity >= floor)
+        self._armed, self._arm_waits = bool(acc and acc.equity >= floor), acc is None
         if acc and not self._armed:
             self._publish("engine.disarmed",
                         reason=(f"no {acc.base_currency}->USD exchange rate yet" if not acc.usd_per_base
@@ -2899,7 +2903,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             reasons.append(f"engine not armed - live equity below ${cfg.account.min_start_equity:,.0f} floor")
         if not decision.allowed:
             reasons.append(decision.reason)
-        if not acc.usd_per_base:
+        if not (self.account_is_current() or isinstance(self._broker, Unreachable)):     # (that one refuses it itself)
+            waits = ACCOUNT_UNREAD
+            reasons.append(waits)
+        elif not acc.usd_per_base:
             reasons.append(f"no {acc.base_currency}->USD exchange rate yet, so the trade can't be sized")
         elif open_risk is None:
             waits = OPEN_RISK_UNREAD

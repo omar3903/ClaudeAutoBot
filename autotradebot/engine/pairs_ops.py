@@ -20,7 +20,7 @@ from ..pairs.model import KEY as PAIRS_KEY, PairRules
 from ..scanner import schedule
 from ..util import clock
 from . import capital
-from .support import attempt
+from .support import ACCOUNT_UNREAD, attempt
 
 log = logging.getLogger(__name__)
 
@@ -177,6 +177,8 @@ class PairsOps:
             acc = self._account
             if acc is None:
                 return {"ok": False, "reason": "no account data"}
+            if not self.account_is_current():
+                return {"ok": False, "reason": ACCOUNT_UNREAD}
             if self.mode == "live":
                 if not self._armed:
                     return {"ok": False, "reason": f"engine not armed - live equity below "

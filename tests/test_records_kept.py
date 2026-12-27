@@ -724,6 +724,42 @@ def test_no_entries_while_the_account_orders_go_to_hasnt_been_read(engine, monke
     assert len([r for r in caplog.records if "skipped the pass" in r.getMessage()]) == 1
 
 
+def test_nothing_is_sized_on_the_account_before_while_the_new_one_hasnt_been_read(engine, monkeypatch):
+    _equity(monkeypatch, a0001=100_000.0, a0002=5_000.0)
+    monkeypatch.setattr(clock, "current_session", lambda *a, **k: clock.Session.REGULAR)
+    engine._refresh_account()
+    play = _play("AAA", Side.LONG)
+    engine.board.replace([play], None)
+    engine.set_filters(timeframes=["INTRADAY", "SWING"])
+    real, unread, saved = engine._refresh_account, [True], []
+    monkeypatch.setattr(engine, "_refresh_account", lambda: False if unread else real())
+    _log_in(engine, monkeypatch, SECOND)
+    engine._broker.place_order = lambda req: pytest.fail("sized on the other account")
+    seen = engine.assess_play(play.id)
+    assert not seen["can_execute"] and seen["transient"]
+    assert [r for r in seen["reasons"] if "hasn't been read" in r]
+    out = engine.approve_play(play.id)
+    assert not out["ok"] and "hasn't been read" in out["reason"]
+    monkeypatch.setattr(engine.pairs, "enter", lambda pid, **kw: pytest.fail("sized on the other account"))
+    monkeypatch.setattr(engine.pairs, "model", lambda pid: SimpleNamespace(first="AAA", second="BBB"))
+    monkeypatch.setattr(engine.settings.config.pairs, "enabled", True)
+    out = engine.enter_pair("AAA/BBB")
+    assert not out["ok"] and "hasn't been read" in out["reason"]
+    monkeypatch.setattr(engine, "mode", "live")                             # the live floor isn't the other's to meet
+    engine._check_arm()
+    assert not engine._armed
+
+    monkeypatch.setattr(engine.repo, "snapshot_account", lambda acc, venue, **kw: saved.append(acc.equity))
+    monkeypatch.setattr(engine._snapshot_wake, "wait", lambda s: engine._stop.set())
+    engine._snapshot_loop()
+    assert saved == []                                                      # nor is its equity kept as this one's
+    unread.clear()
+    engine._stop.clear()
+    engine._snapshot_loop()
+    assert saved == [5_000.0] and engine._armed                             # judged once it has been read, unasked
+    assert not [r for r in engine.assess_play(play.id)["reasons"] if "hasn't been read" in r]
+
+
 def test_the_results_page_has_a_block_for_each_account(engine, monkeypatch):
     _made_in_both(engine, monkeypatch)
     out = engine.results()["venues"]

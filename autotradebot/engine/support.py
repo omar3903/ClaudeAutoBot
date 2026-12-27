@@ -14,6 +14,9 @@ log = logging.getLogger(__name__)
 _ACTED_ON = frozenset({PlayStatus.ACCEPTED, PlayStatus.SUBMITTED, PlayStatus.WORKING,
                        PlayStatus.PARTIAL, PlayStatus.FILLED, PlayStatus.ERROR})
 
+#: why a new position is refused from a switch until the new account answers (TradingEngine.account_is_current)
+ACCOUNT_UNREAD = "the account orders go to now hasn't been read yet, so nothing is sized until it has"
+
 
 def attempt(action: Callable[..., Dict[str, Any]], *args: Any, **kwargs: Any) -> Dict[str, Any]:
     """Run an operator action; an unexpected error comes back as a reason instead of escaping."""

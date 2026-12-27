@@ -316,6 +316,9 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   account is seen to hold its shares, or one of its own orders is seen working in
   another account of the login; until then it is taken for the connected one's,
   unless other open records are another account's.
+- From a switch, or a **Reconnect**, until the new account has answered, no play
+  and no pair can be entered: its equity isn't known yet, and the one shown is
+  the account's before. The reason says so, and it clears by itself.
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the
@@ -1131,7 +1134,8 @@ shown so you can see where live would stop you.
 
 - **Equity floor** — if account equity `< min_start_equity` ($2,000), *no new
   entries*. The dashboard shows a red banner with the reason; the engine checks
-  again on a start, a switch of account or **↻ Refresh**.
+  again on a start, a switch of account or **↻ Refresh** — when the account
+  doesn't answer just then, as soon as it does.
 - **PDT** — FINRA flags a *pattern day trader* at **4 day trades in 5 business
   days** on a **margin** account; flagged accounts must hold **$25,000**. Below
   that line you get **3 day trades per rolling 5 sessions**. The guard counts
