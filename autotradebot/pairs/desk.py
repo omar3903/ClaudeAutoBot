@@ -240,7 +240,8 @@ class PairDesk:
             stale = time.monotonic() - since > ENTRY_TIMEOUT_S
             if not (failed or stale):
                 continue
-            loose = self._unrecorded(executor, rec, set(legs) | set(working))
+            ended = {p.symbol for p in plays or () if self._ended_unfilled(p.id)}
+            loose = self._unrecorded(executor, rec, set(legs) | set(working) | ended)
             if loose is None or loose:
                 if loose and pid not in self._loose_said:
                     self._loose_said.add(pid)
@@ -257,10 +258,18 @@ class PairDesk:
                        "The legs didn't both fill in time, so what did fill is being closed again.")
         self._close_left_over(executor)
 
+    def _ended_unfilled(self, play_id: str) -> bool:
+        """A leg's order ended with nothing bought for certain, by its play row: shares held of its stock with no
+        record aren't the leg's. An order lost track of (UNKNOWN) may have filled, so it isn't one."""
+        row = self.repo.get_play(play_id) or {}
+        outcome = (row.get("evidence") or {}).get("entry_outcome") or {}
+        return outcome.get("status") in ("CANCELED", "EXPIRED", "REJECTED", "NOT_SENT")
+
     @staticmethod
     def _unrecorded(executor, rec: Mapping[str, Any], known: Set[str]) -> Optional[List[str]]:
-        """The stocks of an entering pair whose leg has neither a record nor an order followed (not among ``known``)
-        though the account holds shares of it, on the leg's side, that no record explains; None when that can't be read.
+        """The stocks of an entering pair whose leg isn't accounted for (not among ``known``: those with a record, with
+        an order followed, or known to have ended unfilled) though the account holds shares of it, on the leg's side,
+        that no record explains; None when that can't be read.
         The leg filled and the broker's executions no longer say so: IBKR lists only the day's, and the app was started
         on a later one. Closing the other leg then would leave these shares alone. They hedge it while both are held,
         and it is closed once they have been exited (Shares without a record)."""
