@@ -55,6 +55,8 @@ class PairsOps:
         # was given up, whose close was refused, would be held for good with no stop
         self.pairs.sync(self.executor)
         if not cfg.enabled:
+            # ...and one being closed, or with a leg gone, is finished: with no prices no other pair is judged
+            self.pairs.manage(self.executor, {}, self.md.daily_frame, in_window=False)
             return
         self._refresh_pairs()
         now = clock.now_ny()

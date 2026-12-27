@@ -212,6 +212,26 @@ def test_an_unanswered_target_filling_before_the_broker_lists_it_is_booked_once_
     assert repo.paid == [("t1", "EXIT", "2", 1.0)] and [o.quantity for o in broker.exits()] == [5]
 
 
+@pytest.mark.parametrize("reason", ["manual", "quit", "stop"])
+def test_no_exit_goes_beside_a_stop_that_got_no_answer_until_the_brokers_orders_can_be_read(reason):
+    broker, _, ex, _ = _setup()
+    place, listing = broker.place_order, broker.list_orders
+
+    def unanswered_stop(req):                                                  # it reaches the broker all the same
+        place(req)
+        broker.place_order, broker.list_orders = place, _unreadable
+        raise OrderOutcomeUnknown("IBKR didn't answer the order within 10 s", order_ref=req.client_tag)
+
+    broker.place_order = unanswered_stop
+    ex.sync_open_orders()
+    assert len(broker.stops()) == 1 and ex.protective_stops() == []
+    out = ex.close_trade("t1", reason=reason)
+    assert out["wait"] and broker.exits() == []                                # both could sell the shares
+    broker.list_orders = listing
+    assert ex.close_trade("t1", reason=reason)["ok"]
+    assert "1" in broker.cancelled and _resting(broker) == [] and [o.quantity for o in broker.exits()] == [10]
+
+
 def test_a_position_that_exits_whole_gets_a_target_for_all_of_it():
     broker, _, ex, _ = _setup(_trade(target_price=104.0))                      # no second target: no scale-out
     ex.sync_open_orders()

@@ -1341,9 +1341,31 @@ def test_an_entry_an_earlier_run_sent_that_filled_while_the_app_was_off_is_booke
     assert [(s.symbol, s.quantity, s.stop_price, s.client_tag) for s in broker.stops()] == [
         ("AAA", 10, 98.0, f"stop:{t['id']}"), ("FFF", 3, 98.0, f"stop:{part['id']}")]
     ex.sync_open_orders()
-    assert len(repo.open_trades()) == 2 and len(asked) == 1                    # once
+    ex.sync_open_orders()
+    assert len(repo.open_trades()) == 2 and len(asked) == 2                    # once more, for the one taken over since
     since, until = asked[0]
     assert until - since == dt.timedelta(hours=ex.ENTRY_LOOKBACK_H)
+
+
+def test_an_entry_that_fills_between_the_look_for_it_and_its_take_over_is_booked_too():
+    from test_order_follow_up import _working
+
+    working = _working("31", side=Side.LONG, tag="play_late")
+    broker, repo = _StopBroker(working=[working]), _Repo([])
+    repo.submitted_plays = lambda since, until: [_sent("play_late", working.symbol)]
+    broker.get_fills = lambda symbol=None: list(fills)
+    fills, listing = [], broker.list_orders
+    ex = _executor(broker, repo)
+    broker.list_orders = lambda status=None: []
+    ex.adopt_working_orders()                                                  # the list is still incomplete
+    broker.list_orders = listing
+    ex.sync_open_orders()                                                      # seen working: to be taken over next
+    broker.list_orders = lambda status=None: []                                # ...but it fills first
+    fills.append(Fill(order_id="31", symbol=working.symbol, side=Side.LONG, quantity=10, price=100.0, tag="play_late"))
+    broker.positions[working.symbol] = 10
+    ex.sync_open_orders()
+    [t] = repo.open_trades()
+    assert (t["quantity"], t["entry_price"]) == (10, 100.0) and [s.quantity for s in broker.stops()] == [10]
 
 
 def _day_trade_sent(repo, symbol):

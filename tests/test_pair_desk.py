@@ -477,6 +477,55 @@ def test_a_pair_being_entered_as_the_connection_is_made_again_waits_for_its_legs
     assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
 
 
+def test_a_legs_exit_waits_while_the_account_cant_be_read(setup, repo, monkeypatch):
+    """The exit may have been sent before a restart, and have filled: a second one would open the other side."""
+    s = setup("PSV", "PSW")
+    pid = s.enter()["pair_trade_id"]
+    read = s.broker.get_account
+
+    def unread(*a, **k):
+        raise BrokerError("the account couldn't be read")
+
+    monkeypatch.setattr(s.broker, "get_account", unread)
+    monkeypatch.setattr(s.executor, "_held_quantity", lambda symbol: None)
+    out = s.desk.close(pid, s.executor)
+    assert not out["ok"] and "account" in out["reason"]
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["OPEN", "OPEN"]
+    monkeypatch.undo()
+    monkeypatch.setattr(desk_module.clock, "current_session", lambda *a: clock.Session.REGULAR)
+    monkeypatch.setattr(desk_module, "EXIT_RETRY_S", -1.0)
+    assert s.broker.get_account == read
+    s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["CLOSED", "CLOSED"]
+
+
+@pytest.mark.parametrize("refused", ["PSX", "PSY"])
+def test_a_leg_that_never_went_out_isnt_looked_for_as_one_that_may_have_filled(setup, repo, monkeypatch, refused):
+    import datetime as dt
+
+    s = setup("PSX", "PSY")
+    place = s.broker.place_order
+
+    def one_refused(req):
+        if req.is_entry and req.symbol == refused:
+            raise OrderRejected(f"{req.symbol} can't be traded")
+        return place(req)
+
+    monkeypatch.setattr(s.broker, "place_order", one_refused)
+    assert not s.enter()["ok"]
+    now = dt.datetime.now(dt.timezone.utc)
+    unheard = repo.submitted_plays(now - dt.timedelta(hours=1), now + dt.timedelta(seconds=5))
+    assert [r["symbol"] for r in unheard if r["symbol"] in ("PSX", "PSY")] == []
+
+
+def test_a_pair_still_being_entered_on_another_venue_takes_no_place_here(setup, repo):
+    s = setup("PSZ", "PTA")
+    repo.create_pair_trade({"id": "pair_elsewhere", "pair": "PSZ/PTA", "first": "PSZ", "second": "PTA",
+                            "side": LONG_SPREAD, "status": "ENTERING", "venue": "another-venue", "dollar_risk": 1.0})
+    s.desk.cfg.max_open_pairs = 1
+    assert s.enter()["ok"]
+
+
 def test_a_pair_left_half_entered_elsewhere_waits_for_its_venue_and_its_account(setup, repo, tmp_path, monkeypatch):
     monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
     s = _left_entering(setup, "PSM", "PSN")

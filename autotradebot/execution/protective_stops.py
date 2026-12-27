@@ -313,7 +313,10 @@ class ProtectiveStops:
         """The ids of ``trades`` that a stop order resting at the broker protects: one this run follows, or - in
         the minute after a start, before the first pass has taken them over - one an earlier run left, tagged
         for the trade and still working for all its shares. The broker is asked only when a trade isn't
-        followed yet; when it can't be asked, only the followed ones count."""
+        followed yet; when it can't be asked, only the followed ones count. Not one the app has asked the broker to
+        cancel (stops_going)."""
+        going = self.stops_going(trades)
+        trades = [t for t in trades if t["id"] not in going]
         ids = {t["id"] for t in trades}
         protected = {s["trade_id"] for s in self.protective_stops()} & ids
         rest = [t for t in trades if t["id"] not in protected]
@@ -329,9 +332,18 @@ class ProtectiveStops:
                 protected.add(t["id"])
         return protected
 
+    def stops_going(self, trades: List[Dict[str, Any]]) -> set:
+        """The ids of ``trades`` with an order the app has asked the broker to cancel, its word on it still to come:
+        their stop may be gone a moment from now, and is placed again then."""
+        return {t["id"] for t in trades if self._cancel_asked(t["id"])}
+
     def resting_targets(self) -> List[Dict[str, Any]]:
         return [{"trade_id": s.trade_id, "symbol": s.symbol, "order_id": s.order_id, "qty": s.qty, "limit_price": s.price}
                 for s in list(self._targets.values())]
+
+    def target_unanswered(self, trade_id: str) -> bool:
+        """Whether a target placed for this trade got no answer in time and is still looked for at the broker."""
+        return trade_id in self._targets_unknown
 
     def target_resting(self, trade_id: str) -> bool:
         """Whether the broker is working this trade's target - the exit manager then leaves it to it."""
@@ -1166,6 +1178,11 @@ class ProtectiveStops:
             # first looks for it among the broker's orders by its tag and takes it over (_follow_left), never doubles it
             self._audit("PLACE", req, {"error": str(e), "outcome": "not sent" if isinstance(e, OrderNotSent)
                                        else "unknown"}, ok=False, trade_id=tid, msg=str(e), ts=sent_at)
+            if not isinstance(e, OrderNotSent):
+                # ...nor does an exit go out beside it before the broker's orders have been read (_take_over_for_exit),
+                # or what it filled by then has been booked
+                self._left_looked.discard(tid)
+                self._look_again(tid)
             self._stop_retry[tid] = time.monotonic() + self.SHARES_RETRY_S
             log.warning("PROTECTIVE STOP  %s: the stop got no answer from the broker in time (%s) - looked for there "
                         "before another is placed", symbol, e)

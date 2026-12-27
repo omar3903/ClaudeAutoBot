@@ -1584,6 +1584,23 @@ class _EntryAccount(_StopBroker):
         return [f for f in self.fills if symbol in (None, f.symbol)]
 
 
+def test_a_quit_that_keeps_a_swing_whose_stop_is_being_cancelled_asks_to_try_again(engine):
+    """Quit, Stop quitting, then Quit again: the first one's cancel may land once the app is off."""
+    engine._venue = "ibkr-paper"
+    kept = _open(engine, "AAPL", venue="ibkr-paper")
+    engine.executor.native_stops_on = lambda: True
+    engine.executor.protective_stops = lambda: [{"trade_id": kept, "symbol": "AAPL"}]
+    asked = {kept}
+    engine.executor._cancel_asked = lambda tid: tid in asked
+    closed = _closes_fill(engine)
+    assert engine.quit_preview()["keepable"] == []
+    r = engine.begin_quit(close_all=True, keep=True)
+    assert not r["ok"] and "AAPL" in r["reason"] and "try again" in r["reason"]
+    assert engine.quit_state is None and closed == []
+    asked.clear()                                                           # it is placed again, and rests
+    assert engine.begin_quit(close_all=True, keep=True)["ok"] and closed == []
+
+
 def _entry_working(engine, monkeypatch, broker=None):
     """An entry for 10 AAA sent to the IBKR paper account and working there, its shutdown watched. Returns the
     account, the event the shutdown sets, and what the dashboard hears."""
@@ -1884,6 +1901,28 @@ def test_a_quit_right_after_a_start_doesnt_wait_when_every_entry_is_accounted_fo
     assert engine.quit_preview()["looking"] == []
     assert "No open positions" in engine.begin_quit()["note"]
     assert _quit_notes(heard) == ["All positions are closed."] and done.wait(3)
+
+
+def test_the_platform_isnt_switched_while_an_entry_sent_before_the_start_is_looked_for(engine, monkeypatch):
+    play = _play_sent(engine)
+    broker = _EntryAccount({"AAA": 4}, fills=[_bought(play)])               # it filled while the app was off
+    _just_connected(engine, monkeypatch, broker)
+    refused = engine._switch_blocked("paper")
+    assert "AAA" in refused and "looked for" in refused
+    with monkeypatch.context() as m:
+        m.setattr(engine.repo, "submitted_plays", _unread)
+        assert "Couldn't read" in engine._switch_blocked("paper")
+        m.setattr(broker, "is_connected", False)                            # nothing can be looked for there
+        assert engine._switch_blocked("paper") is None
+    broker.connected_since = 0.0
+    engine._sync_orders()
+    assert "1 open position" in engine._switch_blocked("paper")             # on record now
+    engine.repo.close_trade(engine.repo.open_trades()[0]["id"], 101.0)
+    assert engine._switch_blocked("paper") is None
+
+
+def _unread(*args):
+    raise RuntimeError("database is locked")
 
 
 def test_a_quit_of_the_simulator_never_waits_for_an_entry_sent_before(engine):
@@ -2469,6 +2508,20 @@ def test_a_stop_or_target_the_order_sync_follows_is_left_to_it_and_its_fills_are
     engine.executor._stops[tid] = _Stop("s1", tid, "AAA", 10, 95.0)         # still working: it books its fills itself
     assert engine._settle_short(engine.repo.open_trades(), {"AAA": 4.0}) == []
     assert engine.repo.get_trade(tid)["quantity"] == 10
+
+
+def test_a_part_a_target_still_being_looked_for_has_sold_is_left_to_the_order_sync(engine):
+    """The target got no answer as it was placed: once found it is followed, and books what it sold itself."""
+    from autotradebot.execution.protective_stops import _Stop
+
+    tid = _open(engine, "AAA", qty=10)
+    engine._broker.get_fills = lambda symbol=None: [
+        Fill(order_id="g1", symbol="AAA", side=Side.SHORT, quantity=3, price=110.0, tag=f"tgt:{tid}",
+             ts=dt.datetime.now(dt.timezone.utc))]
+    engine.executor._targets_unknown[tid] = _Stop("", tid, "AAA", 5, 110.0)
+    assert engine._settle_short(engine.repo.open_trades(), {"AAA": 7.0}) == []
+    del engine.executor._targets_unknown[tid]                               # never found: booked here after all
+    assert [b["qty"] for b in engine._settle_short(engine.repo.open_trades(), {"AAA": 7.0})] == [3]
 
 
 def test_a_part_the_database_refuses_to_book_off_a_record_over_the_account_is_booked_on_the_next_check(engine,
@@ -3083,8 +3136,9 @@ def test_a_pair_counts_toward_the_open_risk_once_for_what_it_was_sized_to_risk(e
 def test_a_pair_left_being_entered_is_settled_with_the_pairs_switched_off_too(engine, monkeypatch):
     """The app stopped between sending the legs and their fills, and pairs were switched off before the next start."""
     monkeypatch.setattr(engine.settings.config.pairs, "enabled", False)
-    for other in ("refresh", "manage"):                                         # the desk itself stays off
-        monkeypatch.setattr(engine.pairs, other, lambda *a, **k: pytest.fail("the pairs desk is off"))
+    monkeypatch.setattr(engine.pairs, "refresh", lambda *a, **k: pytest.fail("the pairs desk is off"))
+    monkeypatch.setattr(engine.pairs, "_exit_reason", lambda rec, prices, *a: (None, None, 0.0) if not prices else
+                        pytest.fail("no pair is judged with the pairs off"))
     _pair_record(engine, "never_filled", 3_900.0, status="ENTERING")
     _pair_record(engine, "both_on", 200.0, status="ENTERING", legs=("AAA", "BBB"))
     assert engine.open_risk_usd() == pytest.approx(3_900.0 + 200.0)
@@ -3109,6 +3163,18 @@ def test_a_half_entered_pairs_leg_is_closed_with_the_pairs_switched_off_however_
     assert asked == [(leg["id"], "pair-unwind")] * 4
     assert engine.repo.get_pair_trade("half_on")["status"] == "FAILED"
     assert engine.open_risk_usd() == pytest.approx(300.0)                       # still held: its risk still counts
+
+
+def test_a_pair_being_closed_or_with_a_leg_gone_is_finished_with_the_pairs_switched_off(engine, monkeypatch):
+    monkeypatch.setattr(engine.settings.config.pairs, "enabled", False)
+    _pair_record(engine, "exiting", 200.0, status="CLOSING", legs=("AAA",))      # Exit pair: this leg's was refused
+    _pair_record(engine, "broken", 200.0, legs=("BBB",))                         # the other leg was closed by hand
+    _pair_record(engine, "whole", 200.0, legs=("AAA", "BBB"))
+    legs = {t["id"]: t["pair_id"] for t in engine.repo.open_trades()}
+    asked = []
+    monkeypatch.setattr(engine.executor, "close_trade", lambda tid, reason: asked.append(legs[tid]) or {"ok": True})
+    engine._pairs_pass()
+    assert sorted(asked) == ["broken", "exiting"] and engine.repo.get_pair_trade("whole")["status"] == "OPEN"
 
 
 def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):

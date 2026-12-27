@@ -268,6 +268,10 @@ def test_the_plays_sent_whose_ending_was_never_heard_are_listed_for_the_start(re
     until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=1)
     found = {r["id"]: r for r in repo.submitted_plays(start, until)}
     assert sent.id in found and filled.id not in found and cancelled.id not in found
+    unsaid = _play(symbol="T94")                                       # it went out, and the word of it wasn't saved
+    repo.record_play(unsaid)
+    repo.set_play_status(unsaid.id, "ACCEPTED", "autopilot")
+    assert unsaid.id in {r["id"] for r in repo.submitted_plays(start, until)}
     assert (found[sent.id]["symbol"], found[sent.id]["status"]) == ("T90", "SUBMITTED")
     assert sent.id not in {r["id"] for r in repo.submitted_plays(start - dt.timedelta(days=1), start)}
 

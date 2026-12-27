@@ -143,7 +143,7 @@ class PairDesk:
         if clock.current_session() is not clock.Session.REGULAR:
             return _no("Pairs are entered in the regular session only - both legs go in at the market.")
         away = self._away()
-        active = [r for r in self.repo.pair_trades(statuses=ACTIVE) if r["id"] not in away]
+        active = [r for r in self.repo.pair_trades(statuses=ACTIVE) if r["id"] not in away and r["venue"] == venue]
         if any(r["pair"] == m.id for r in active):
             return _no(f"{m.id} is already on.")
         if len(active) >= int(self.cfg.max_open_pairs):
@@ -183,10 +183,12 @@ class PairDesk:
             self.repo.record_play(leg)                  # a trade's play must be on record before the trade opens
         sent = self._send(executor, first, account)
         if not sent.get("ok"):
+            self._never_sent([p for p in (first, second) if p is second or p.status is PlayStatus.ERROR])
             self._unwind(executor, [first])             # unanswered, it may have reached the broker all the same
             return self._fail(pid, f"The {m.first} order {_not_sent(sent)}: {sent.get('reason')}")
         sent = self._send(executor, second, account)
         if not sent.get("ok"):
+            self._never_sent([second] if second.status is PlayStatus.ERROR else [])
             self._unwind(executor, [first, second])
             return self._fail(pid, f"The {m.second} order {_not_sent(sent)} ({sent.get('reason')}), so the {m.first} "
                                    "leg is being closed again.")
@@ -436,6 +438,16 @@ class PairDesk:
             return False
         qty = min(abs(position.quantity), float(leg.suggested_qty))
         return executor.flatten_untracked(leg.symbol, "LONG" if position.quantity > 0 else "SHORT", qty)
+
+    def _never_sent(self, plays: Iterable[Play]) -> None:
+        """Say on the play rows of legs that never went out - refused, or not sent as the other was - that they bought
+        nothing: a leg's row still on offer is looked for at the next start as one that may have filled
+        (Repository.submitted_plays)."""
+        for p in plays:
+            try:
+                self.repo.settle_play(p.id, PlayStatus.ERROR.value, {"status": "NOT_SENT", "at": _now().isoformat()})
+            except Exception:  # noqa: BLE001 - it is only looked for once too often
+                log.debug("couldn't note that the %s leg never went out", p.symbol, exc_info=True)
 
     def _unwind(self, executor, plays: Iterable[Play]) -> None:
         """Take the legs off again. One the app hasn't heard filled yet - at IBKR a send never comes back filled - is

@@ -86,6 +86,16 @@ class QuitOps:
         """Ask the dashboard to show the quit choices (Ctrl+C with live positions open)."""
         self._publish("quit.requested", **self.quit_preview())
 
+    def _stops_going(self, held: List[Dict[str, Any]]) -> List[str]:
+        """The stocks among the swing trades ``held`` whose stop the app has asked the broker to cancel, with no word on
+        it yet (Executor.stops_going) - a quit stopped a moment ago, say. Kept now, the position would lose its stop
+        once the app is off; closed instead, it would be sold though the owner asked to keep it."""
+        if self.executor is None or not self.executor.native_stops_on():
+            return []
+        swing = [t for t in held if t.get("timeframe") == "SWING" and not t.get("pair_id")]
+        going = self.executor.stops_going(swing)
+        return sorted({t["symbol"] for t in swing if t["id"] in going})
+
     def _keepable_ids(self, held: List[Dict[str, Any]]) -> set:
         """Which of the positions ``held`` may stay open while the app is off: swing trades (a day trade must be flat
         by the close), not pair legs (they have no stop of their own), each with its stop order
@@ -115,6 +125,11 @@ class QuitOps:
             if self._entries_looked_for() is None:
                 return {"ok": False, "reason": "Couldn't read which entries were sent before - try again."}
             here = self._held_here(trades)
+            going = self._stops_going(here) if keep else []
+            if going:
+                return {"ok": False, "reason": f"The stop order of {', '.join(going)} is being cancelled at the broker, "
+                                               "after an exit that was called off. It is placed again in a moment - try "
+                                               "again in half a minute."}
             kept = self._keepable_ids(here) if keep else set()
             held = [t for t in here if t["id"] not in kept]
             shut = self._exits_cant_fill()

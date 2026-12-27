@@ -211,6 +211,7 @@ class Executor(ProtectiveStops):
         #: looked for in the broker's executions (_book_entries_filled_while_off)
         self._entries_due, self._bound_at = True, dt.datetime.now(dt.timezone.utc)
         self._entries_retry_at = 0.0
+        self._left_working: set = set()     # the plays that look last saw working with nobody following them
         #: when (monotonic) the day's fills are next looked up in the broker's executions for fees reported after their
         #: booking, and the fills (row ids) whose fees are settled - looked up FEES_WAIT_S after it (_top_up_fees)
         self._fees_due_at, self._fees_settled = 0.0, set()
@@ -233,7 +234,7 @@ class Executor(ProtectiveStops):
             self._unknown_said.clear()
             self._unbooked.clear()
             self._unbooked_said.clear()
-            self._entries_retry_at = 0.0
+            self._entries_retry_at, self._left_working = 0.0, set()
             self._fees_due_at = 0.0     # the new venue's fills are looked up on the next pass
             self._init_stops()          # the other venue's stops stay where they are; found again by their tags
 
@@ -707,12 +708,17 @@ class Executor(ProtectiveStops):
             # it is no "none", or the entry would never be looked for again)
             self._entries_retry_at = time.monotonic() + self.ENTRY_LOOK_RETRY_S
             return []
-        working_for, found = {o.tag for o in working}, []
+        # still working, with nobody following it: the list it was to be taken over from, just after the connect, didn't
+        # show it yet. It is taken over at the next order sync, and may fill before that, so the look is done once more
+        # after it - and at the pace of a failed read from then on, should the take-over not get it either
+        left, found = {o.tag for o in working} & {r["id"] for r in rows}, []
+        self._adopt_due = self._adopt_due or bool(left)
+        self._entries_due = bool(left)
+        if left & self._left_working:
+            self._entries_retry_at = time.monotonic() + self.ENTRY_LOOK_RETRY_S
+        self._left_working = left
         for row in rows:
-            if row["id"] in working_for:
-                # still working, with nobody following it: the list it was to be taken over from, just after the
-                # connect, didn't show it yet - taken over at the next order sync
-                self._adopt_due = True
+            if row["id"] in left:
                 continue
             side = Side(row["side"])
             mine = [f for f in fills if (getattr(f, "tag", "") or "") == row["id"] and f.side is side
@@ -720,7 +726,6 @@ class Executor(ProtectiveStops):
             qty, price = shares_and_price(mine)
             if qty > 1e-9:
                 found.append((row, side, qty, price, str(mine[-1].order_id), fees_of(mine), filled_at(mine)))
-        self._entries_due = False
         booked: List[str] = []
         for row, side, qty, price, order_id, fee, when in found:
             try:
@@ -1048,6 +1053,12 @@ class Executor(ProtectiveStops):
             self._cancel_brackets(trade_id, "stood down for the app's own exit")
         qty = min(float(qty), wanted) if partial else wanted
         held = self._held_quantity(t["symbol"])
+        if held is None and t.get("pair_id"):
+            # an exit an earlier run sent may have filled while the app was off, and nothing else looks for a leg's
+            # fills: a second one would open the other side. The desk and a quit ask again
+            return {"ok": False, "wait": True,
+                    "reason": f"The account couldn't be read, so it isn't known whether the {t['symbol']} shares are "
+                              "still there - trying again shortly."}
         if held is not None:
             if abs(held) < 1e-9 or (held > 0) != (t["side"] == "LONG"):
                 # closed or removed outside the app - an exit now would open the other side

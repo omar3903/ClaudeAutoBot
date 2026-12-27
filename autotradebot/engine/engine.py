@@ -850,17 +850,28 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def _switch_blocked(self, target_venue: str) -> Optional[str]:
         """Refuse to move orders to another venue while positions are open on the
         current one - their automatic exits would go to the wrong account - or while an
-        entry order still works there (_move_blocked)."""
+        entry order still works there, or one sent before the last connect is still looked for (_move_blocked)."""
         return None if target_venue == self._venue else self._move_blocked()
 
     def _move_blocked(self, connected: bool = True) -> Optional[str]:
         """Why orders can't be moved away from the account they go to now: an entry order still working there - nothing
         would follow it any more, and the shares it bought would have no record and no stop - or the positions open in
-        it. ``connected`` False: only the positions with no account on record count (see _save_blocked)."""
+        it. So does an entry sent before the app last connected, while the executor looks for it: it may have bought
+        shares that have no record yet. That takes a minute or so, and is left out with the broker not connected, as
+        nothing can be found then. ``connected`` False: only the positions with no account on record count (see
+        _save_blocked)."""
         entries = sorted({w["symbol"] for w in self.working_entries()}) if connected else []    # before the records:
         if entries:                                                         # one booked meanwhile is found in them
             return (f"An entry order for {', '.join(entries)} is still working on {venue_label(self._venue)}. Wait for "
                     "it to finish, or cancel it (Cancel working orders, under Active orders), before switching.")
+        if connected and self._broker is not None and self._broker.is_connected:
+            looked = self._entries_looked_for()
+            if looked is None:
+                return "Couldn't read which entries were sent before, so the switch was cancelled."
+            if looked:
+                return (f"An entry order for {', '.join(looked)} sent before the app last connected is still being "
+                        f"looked for on {venue_label(self._venue)}, as it may have bought shares. Try again in a "
+                        "minute.")
         try:
             held = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self._venue
                     and not t.get("other_account") and (connected or not t.get("account"))]
@@ -2497,7 +2508,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         already (not_booked): each order's at its own price, with its own reason - "exit", the stop's (stop or
         trailing-stop) or "target-1" - and never more than the record is over by. Never while an exit for it is
         still working, nor from a stop or target this run follows (the order sync books those when they finish, and
-        what they have filled meanwhile comes off what is booked here), and only for a symbol with one record. A
+        what they have filled meanwhile comes off what is booked here), nor while a target that got no answer is
+        looked for (it is followed once found), and only for a symbol with one record. A
         booking the database refuses is tried again on the next check (_booking_refused). Returns what it booked, a
         row per order."""
         get = getattr(self._broker, "get_fills", None)
@@ -2530,7 +2542,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # neither book one of them at the same moment nor miss one it has booked since the check began - a record
             # changed since then is looked at afresh on the next check
             with self.executor.lock:
-                if tid in self.executor.pending_exit_trade_ids() or sym in self.executor.symbols_in_flight():
+                if (tid in self.executor.pending_exit_trade_ids() or sym in self.executor.symbols_in_flight()
+                        or self.executor.target_unanswered(tid)):
                     continue
                 rec = self.repo.trade_record(tid) or {}
                 fresh = rec.get("trade") or {}

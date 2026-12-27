@@ -687,7 +687,7 @@ The app is built to be left running:
   dashboard hears of an unanswered exit at once - its stop at the broker may already be cancelled for it -
   and of any order still not found a minute and a half on (but for such a target: the stop protects the
   position meanwhile), again every five minutes, even while IBKR's orders can't be read or the Gateway is
-  down.
+  down. An unanswered *stop* holds every exit back until IBKR's orders can be read: it is most likely resting there.
 * **A fill the trade log can't save is saved on the next pass, never lost.** A busy database is waited
   on first: SQLite waits up to 30 s for another writer to finish (sqlite3 alone waits 5), and a trade's
   opening, close, part taken off or stop move it still turns away as locked is tried twice more, a moment
@@ -763,7 +763,8 @@ position's stop off the broker for an exit that can't go out. An automatic exit 
 the open (the dashboard says so once) without counting as a failed try, and the first pass of the regular session
 starts every exit's retries afresh, so each goes at the open rather than minutes into it. **Close all & quit**
 is refused while the market is closed; **Keep them open & quit** then keeps every position. A quit that can't
-finish can be stopped from the banner (**Stop quitting**): the positions still open stay open and managed, and
+finish can be stopped from the banner (**Stop quitting**; quitting again with positions kept waits until a stop it
+had begun to cancel is placed again): the positions still open stay open and managed, and
 the app unlocks.
 
 **On IBKR a quit also waits for the entry orders it cancels.** An entry may have filled in part, or fill before
@@ -2213,6 +2214,8 @@ the open risk until nothing of it is held. A connection made afresh while a pair
 way. IBKR lists only the day's executions, so a leg that filled just after the app stopped can't be booked at a start
 on a later day: while the account holds its shares with no record, the other leg isn't closed, as the two still hedge
 each other - exit them under **Shares without a record** and it is closed within a minute.
+With pairs switched off, a pair that is on is left as it is: no rule closes it, the emergency loss included. One you
+exit, or that has lost a leg, is still finished. A leg's exit waits while the account can't be read.
 The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. A pair opened in another IBKR account than the one connected - or half entered there, one leg

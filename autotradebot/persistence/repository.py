@@ -285,10 +285,11 @@ class Repository:
     def submitted_plays(self, since: dt.datetime, until: dt.datetime) -> List[Dict[str, Any]]:
         """The plays sent to a broker from ``since`` to ``until`` (when they were decided, else recorded) whose
         ending was never heard: still SUBMITTED, with no trade record - an entry that may have filled while the
-        app was off (Executor._book_entries_filled_while_off). Oldest first. A pair's leg still PROPOSED is among them:
-        the desk writes a leg only to send it, so the word that it was sent didn't reach its row (a busy database)."""
+        app was off (Executor._book_entries_filled_while_off). Oldest first. One still ACCEPTED is among them, and a
+        pair's leg still PROPOSED: a play is accepted, and a leg written, only to be sent the next moment, so the word
+        that it was sent didn't reach its row (a busy database)."""
         sent = func.coalesce(PlayLog.decided_at, PlayLog.created_at)
-        unheard = or_(PlayLog.status == "SUBMITTED",
+        unheard = or_(PlayLog.status.in_(("SUBMITTED", "ACCEPTED")),
                       and_(PlayLog.status == "PROPOSED", PlayLog.strategy == PAIRS_KEY))
         with session_scope() as s:
             rows = s.execute(select(PlayLog).where(unheard, ~PlayLog.trade.has(),
