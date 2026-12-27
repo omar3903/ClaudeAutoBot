@@ -1120,6 +1120,27 @@ def test_a_position_the_account_shows_no_price_for_is_named_not_left_out_in_sile
     assert engine.open_losses_note == "the account shows no price for BBB, so what it is losing isn't counted"
 
 
+def test_a_price_missing_for_a_moment_isnt_logged_as_a_loss_not_counted(engine, monkeypatch, caplog):
+    """The account has sold the shares a second or two before their record closes: nothing goes uncounted then."""
+    from autotradebot.execution import autopilot as autopilot_module
+
+    ap, now = engine.autopilot, [1000.0]
+    monkeypatch.setattr(autopilot_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(clock, "is_market_open", lambda *a: True)
+    _carried(engine, monkeypatch, [("AAA", "LONG", 10.0, 100, _at(clock.session_date(), 9, 45), None)], {}, {})
+
+    def logged():
+        ap._open_losses(fresh=True)
+        return sum("shows no price for AAA" in r.message for r in caplog.records)
+
+    with caplog.at_level("WARNING"):
+        assert logged() == 0 and "AAA" in ap._open_loss_note                      # the strip shows it at once
+        now[0] += ap.OPEN_LOSS_NOTE_S
+        assert logged() == 1
+        now[0] += ap.OPEN_LOSS_NOTE_S
+        assert logged() == 1                                                      # said once
+
+
 def test_a_carried_loss_counts_once_in_the_several_session_stop_whole_when_it_closes(engine):
     from autotradebot.persistence.db import session_scope
     from autotradebot.persistence.models_orm import Trade
@@ -3718,6 +3739,29 @@ def test_an_approval_sends_the_size_re_priced_at_the_last_look_and_says_so(engin
     assert not refused["ok"] and "Autopilot's minimum of 2" in refused["reason"] and len(sent) == 1
 
 
+def test_a_last_look_with_the_broker_gone_is_no_answer_about_the_play(engine, monkeypatch):
+    _plain_sizing(engine, monkeypatch)
+    p = _play("T07")
+    p.targets, p.suggested_qty = [112.0], 120
+    engine.board.replace([p])
+    plan = {"executable": True, "order_type": "LIMIT", "limit_price": 100.05, "order_session": "REGULAR"}
+    monkeypatch.setattr(engine, "assess_play", lambda pid: {"ok": True, "can_execute": True, "reasons": [],
+                                                            "order_plan": dict(plan)})
+    _live_tape(engine, monkeypatch, 104.0)
+    out = engine.approve_play(p.id, operator="autopilot")
+    assert not out["ok"] and "not chasing" in out["reason"] and not out.get("transient")
+
+    def gone(symbol):
+        raise RuntimeError("IBKR not connected")
+
+    monkeypatch.setattr(engine.md, "quote", gone)
+    out = engine.approve_play(p.id, operator="autopilot")                    # connected, and no price: that is final
+    assert not out["ok"] and "not entering blind" in out["reason"] and not out.get("transient")
+    monkeypatch.setattr(type(engine._broker), "is_connected", property(lambda self: False))
+    out = engine.approve_play(p.id, operator="autopilot")
+    assert not out["ok"] and "not entering blind" in out["reason"] and out["transient"]
+
+
 def _drawn(engine, p):
     """The order as the detail panel draws it from an assessment - what its Execute sends along."""
     a = engine.assess_play(p.id)
@@ -4014,9 +4058,14 @@ def test_a_play_refused_only_for_want_of_room_under_the_open_risk_ceiling_is_tra
     def locked():
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(engine.repo, "open_trades", locked)
-    pre = engine.assess_play(play.id)
+    with monkeypatch.context() as m:
+        m.setattr(engine.repo, "open_trades", locked)
+        pre = engine.assess_play(play.id)
     assert not pre["can_execute"] and pre["transient"]
+    monkeypatch.setattr(engine, "_refresh_account", lambda *a, **k: True)    # keep this account
+    engine._account = dataclasses.replace(engine._account, base_currency="CAD", usd_per_base=0.0)
+    pre = engine.assess_play(play.id)                                       # the exchange rate is on its way
+    assert not pre["can_execute"] and pre["transient"] and "exchange rate" in pre["reasons"][0]
 
 
 def test_autopilot_takes_only_what_the_filters_and_its_own_boxes_both_allow(engine):

@@ -1059,6 +1059,20 @@ def test_a_play_refused_only_for_want_of_room_under_the_open_risk_ceiling_is_tak
     assert _run(ap2, q) == [] and other.assess_calls == [q.id]
 
 
+def test_a_play_whose_last_look_failed_for_want_of_a_connection_is_asked_about_again():
+    """IB Gateway gone for a few seconds says nothing about the play: it isn't dropped for the day."""
+    eng, heard = FakeEngine(), []
+    approve = eng.approve_play
+    eng.approve_play = lambda pid, operator="operator": {"ok": False, "transient": True,
+                                                         "reason": "no current price for AAA - not entering blind"}
+    ap = AutoPilot(eng, _cfg(), bus=SimpleNamespace(publish=lambda topic, **kw: heard.append(topic)))
+    p = mkplay()
+    assert _run(ap, p) == [] and "not entering blind" in ap.verdict(p)
+    assert "autopilot.skipped" not in heard and ap.status()["auto_trades_today"] == 0
+    eng.approve_play = approve                             # it is back
+    assert [a["play_id"] for a in _run(ap, p)] == [p.id]
+
+
 def test_a_failed_read_of_todays_trades_keeps_the_last_figures_and_the_stop(monkeypatch):
     """A zero, or a part-sum, would read as a day without its losses: the figures read last stand, and the
     next call reads again. Moving a limit judges the day afresh - on those figures, so the stop holds. A new

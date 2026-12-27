@@ -1349,7 +1349,8 @@ Two rules keep it safe:
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
 * **Never a stop without a position.** A stop is placed only while the account shows
-  the shares and the broker's orders could be read - the shares left once the orders
+  the shares and the broker's orders could be read (IBKR may show them a few seconds
+  after the fill: for the first minute it is asked every five) - the shares left once the orders
   resting for the stock's other records are counted: with two records in one stock
   and an account holding fewer shares than the two add up to, the stops together
   never cover more than it holds (a record left without one is reported, and the
@@ -1536,7 +1537,8 @@ assessment (say as too thin to trade), the last look at the quote (the spread, a
 chase) or the broker - gets the faded robot with the refusal, and a note in
 **Autopilot notes**; it isn't tried again that day unless a setting changes (one
 refused only for want of room under the open-risk ceiling is tried on each pass
-until room frees). The
+until room frees, and so is one that met an unread account, a missing exchange
+rate or IB Gateway gone for a moment). The
 refusal is logged too, and kept on the play's row (`evidence.autopilot_refused`)
 with the play's confidence, reward:risk, confirmations and noise flags then.
 

@@ -1700,7 +1700,8 @@ class Executor(ProtectiveStops):
         if res.status == "REJECTED":
             self._cancel_quietly(res.order_id, "rejected - an inactive order must stay dead", p)
         what = "is no longer known to the broker" if res.status == "UNKNOWN" else f"was {res.status.lower()}"
-        part = f" after {filled:,.0f} of {p.qty:,.0f} shares filled" if filled else ""
+        whole = max(p.qty, float(res.submitted_qty or 0.0))     # one taken over is followed for what it had left
+        part = f" after {filled:,.0f} of {whole:,.0f} shares filled" if filled else ""
         msg = f"{p.play.symbol} {p.kind} order {res.order_id} {what}{part}: {reason}"
         log.warning("ORDER NOT FILLED  %s", msg)
         self.bus.publish("order.failed", kind=p.kind, order_id=res.order_id, status=res.status,

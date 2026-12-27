@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -337,6 +338,18 @@ def test_orders_that_couldnt_be_listed_after_a_restart_are_taken_over_by_a_later
     assert told == [["play_left"]]                      # Autopilot hears of the entry it sent
     ex.sync_open_orders()
     assert told == [["play_left"]] and broker.cancelled == []                   # taken over once
+
+
+def test_an_entry_taken_over_partly_filled_is_said_to_have_filled_so_many_of_its_whole_size():
+    left = OrderResult(order_id="21", status="PARTIALLY_FILLED", symbol="AAA", submitted_qty=29, filled_qty=22,
+                       avg_fill_price=100.0, side=Side.LONG, tag="play_left")
+    broker, heard = _Broker({"AAA": 22}, working=[left]), []
+    ex = _executor(broker, _Repo([]), bus=SimpleNamespace(publish=lambda topic, **p: heard.append((topic, p))))
+    ex.adopt_working_orders()
+    broker.reports["21"] = replace(left, status="CANCELED")
+    ex.sync_open_orders()
+    [failed] = [p for topic, p in heard if topic == "order.failed"]
+    assert "after 22 of 29 shares filled" in failed["msg"]
 
 
 def test_an_entry_being_placed_is_never_taken_over_as_an_earlier_runs_beside_it():

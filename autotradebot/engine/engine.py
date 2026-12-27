@@ -3019,7 +3019,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             waits = ACCOUNT_UNREAD
             reasons.append(waits)
         elif not acc.usd_per_base:
-            reasons.append(f"no {acc.base_currency}->USD exchange rate yet, so the trade can't be sized")
+            waits = f"no {acc.base_currency}->USD exchange rate yet, so the trade can't be sized"
+            reasons.append(waits)
         elif open_risk is None:
             waits = OPEN_RISK_UNREAD
             reasons.append(waits)
@@ -3123,7 +3124,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             chased = self._chase_check(p, pre["order_plan"], seen, operator=operator, sized=sized)
             if chased:
                 self._keep_last_look(p, chased, seen, operator)
-                return {"ok": False, "reason": chased}
+                # with the broker gone for a moment that is no answer about the play: Autopilot asks again
+                return {"ok": False, "reason": chased,
+                        "transient": getattr(self._broker, "is_connected", True) is False}
 
             try:
                 p.evidence["at_entry"] = at_entry = self._entry_context(p, operator, sizing=sized or None)

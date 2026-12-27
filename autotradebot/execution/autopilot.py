@@ -221,8 +221,10 @@ class AutoPilot:
         self._rolling_since: Optional[dt.datetime] = None
         self._rolling: tuple = (float("-inf"), 0.0)    # (monotonic time read, realized P/L over the sessions counted)
         self._open_loss: tuple = (float("-inf"), 0.0)  # (monotonic time read, what the open positions lost today)
-        #: what that reading couldn't measure as it should, in words (engine.open_losses_note), and the last one logged
+        #: what that reading couldn't measure as it should, in words (engine.open_losses_note), since when it has said
+        #: so (monotonic), and the last one logged
         self._open_loss_note: str = ""
+        self._open_loss_seen: tuple = ("", 0.0)
         self._open_loss_said: str = ""
         #: what the last save's limits were brought to, and why - for its answer (engine.set_autopilot) and the
         #: dashboard (status) - and what saved limits were brought to at the start, by limit: those numbers were the
@@ -1206,7 +1208,7 @@ class AutoPilot:
                 reason = "; ".join(pre.get("reasons", [])) or pre.get("reason") or "not executable"
                 self._refuse(p, "open_risk" if pre.get("transient") else "assessment", reason)
                 if pre.get("transient"):
-                    # refused for nothing but a full open-risk ceiling (or open trades it couldn't read): room frees
+                    # refused for nothing but a full open-risk ceiling, or something it couldn't read yet: room frees
                     # as trades close, so it is asked again on the next pass, like the open-risk check below
                     continue
                 self._note_refusal(p, "assessment", reason)
@@ -1291,8 +1293,11 @@ class AutoPilot:
             else:
                 self._release(p.id)                   # nothing went out
                 self._persist()
-                self._refused.add(p.id)
                 self._refuse(p, "last_look", out.get("reason", "execution failed"))
+                if out.get("transient"):
+                    self._acted.discard(p.id)         # the broker was gone for a moment: asked again on the next pass
+                    continue
+                self._refused.add(p.id)
                 self._note_refusal(p, "last look", self._last_reason[p.id])
                 self.bus.publish("autopilot.skipped", play_id=p.id, symbol=p.symbol,
                                  strategy=p.strategy, reason=self._last_reason[p.id])
@@ -1492,7 +1497,9 @@ class AutoPilot:
             log.debug("could not read the open losses", exc_info=True)
             value = 0.0
         self._open_loss_note = note = str(getattr(self.engine, "open_losses_note", "") or "")
-        if note and note != self._open_loss_said:
+        if note != self._open_loss_seen[0]:
+            self._open_loss_seen = (note, mono)
+        if note and note != self._open_loss_said and mono - self._open_loss_seen[1] >= self.OPEN_LOSS_NOTE_S:
             self._open_loss_said = note
             log.warning("autopilot's daily loss stop: %s", note)
         with self._figures_lock:
@@ -1502,6 +1509,9 @@ class AutoPilot:
 
     #: seconds the open losses are kept for the status strip, which asks every second or so
     OPEN_LOSS_CACHE_S = 5.0
+    #: seconds something must have gone unmeasured before the log says so: the account drops a stock it has just sold a
+    #: moment before its record closes
+    OPEN_LOSS_NOTE_S = 10.0
 
     #: how long the several sessions' realized P/L is kept before it is read again
     ROLLING_CACHE_S = 60.0
