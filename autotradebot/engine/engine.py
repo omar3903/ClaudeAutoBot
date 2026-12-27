@@ -46,7 +46,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from .. import secrets_store
 from ..brokers import get_broker
@@ -319,6 +319,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._stream_wake = threading.Event()
         # the stocks of the plays Autopilot would take, as of the last board push: they stream ahead of the rest
         self._ap_candidates: Tuple[str, ...] = ()
+        #: plays whose order never went out and whose row in the play log still says it was on its way: the database
+        #: refused to put it back (_back_on_offer)
+        self._not_sent: Set[str] = set()
         # a streamed tick on a stock the exits manage: the stocks, and the sync loop's wake (_on_stream_ticks)
         self._exit_wake = threading.Event()
         self._ticked: set = set()
@@ -3122,13 +3125,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 self._keep_last_look(p, chased, seen, operator)
                 return {"ok": False, "reason": chased}
 
+            try:
+                p.evidence["at_entry"] = at_entry = self._entry_context(p, operator, sizing=sized or None)
+                context = play_features(p, now=clock.now_ny(), market=self.regime.context(), at_entry=at_entry,
+                                        by=operator)
+                context["sizing"] = at_entry.get("sizing")    # the trade's own record says how it was sized, too
+                self.repo.record_play(p)                  # as on offer: only the next write says an order goes out
+                self.repo.set_play_status(p.id, PlayStatus.ACCEPTED.value, operator)
+            except Exception as e:  # noqa: BLE001 - the database busy, say
+                why = (str(e).strip().splitlines() or [type(e).__name__])[0][:200]    # its first line, not its SQL
+                log.warning("%s (play %s) couldn't be saved before its order, so none was sent: %s", p.symbol, p.id,
+                            why)
+                self._back_on_offer(p, operator)
+                return {"ok": False, "reason": f"it couldn't be saved first, so no order was sent - try again ({why})"}
             p.status = PlayStatus.ACCEPTED
-            p.evidence["at_entry"] = at_entry = self._entry_context(p, operator, sizing=sized or None)
-            context = play_features(p, now=clock.now_ny(), market=self.regime.context(), at_entry=at_entry,
-                                    by=operator)
-            context["sizing"] = at_entry.get("sizing")    # the trade's own record says how it was sized, too
-            self.repo.record_play(p)
-            self.repo.set_play_status(p.id, p.status.value, operator)
+            self._not_sent.discard(p.id)
             try:
                 out = self.executor.execute_play(p, self._account, plan=pre["order_plan"], context=context,
                                                  decision=seen or None)
@@ -3139,8 +3150,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 self._publish("play.decided", play_id=p.id, decision="error", result={"reason": str(e)})
                 return {"ok": False, "reason": f"execution error: {e}"}
             if not out.get("ok") and not out.get("sent_unknown"):
-                p.status = PlayStatus.PROPOSED            # let them try again once the reason clears
-                self.repo.set_play_status(p.id, p.status.value, operator)
+                self._back_on_offer(p, operator)          # let them try again once the reason clears
             # (one the broker didn't answer in time may be working: it stays SUBMITTED, as the executor saved it, and
             # is never offered again - the order syncs look for it at the broker)
             # sent: the executor has saved it SUBMITTED (or the fill FILLED) - and the sync loop may already
@@ -3160,6 +3170,17 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # preview's are not always what went out (a fill's own count, in ``out``, wins)
             return {"ok": out.get("ok", False), "qty": p.suggested_qty, "est_risk": round(p.dollar_risk, 2), **out}
 
+    def _back_on_offer(self, p: Play, operator: str) -> None:
+        """Offer a play again whose order never went out. When the database refuses to say so in its row, the play is
+        remembered: the row goes on reading as if an order were out for it (_note_sent_before, reject_play)."""
+        p.status = PlayStatus.PROPOSED
+        try:
+            self.repo.set_play_status(p.id, p.status.value, operator)
+        except Exception:  # noqa: BLE001
+            self._not_sent.add(p.id)
+            log.warning("%s (play %s) is on offer again, but its row couldn't be put back", p.symbol, p.id,
+                        exc_info=True)
+
     def _note_sent_before(self, p: Play) -> None:
         """Mark a play the board still offers that went out before - by its trade record, open or closed, or its row in
         the play log (the app stopped before it saved the board again, say) - so it isn't offered again, nor sent: a
@@ -3169,6 +3190,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return
         trade = self.repo.get_trade(trade_id_of(p.id))
         status = PlayStatus.FILLED.value if trade else (self.repo.get_play(p.id) or {}).get("status")
+        if trade is None and p.id in self._not_sent:
+            return                                        # the row couldn't be put back: nothing went out
         if status in {s.value for s in _ACTED_ON}:
             log.warning("%s (play %s) was sent before - it isn't offered or sent again", p.symbol, p.id)
             p.status, p.trade_id = PlayStatus(status), trade["id"] if trade else p.trade_id
@@ -3469,7 +3492,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 return {"ok": False, "reason": DECIDING}
             row = self.repo.get_play(play_id)
             sent = (p is not None and p.status in _ACTED_ON) or (
-                row is not None and row.get("status") in {s.value for s in _ACTED_ON})
+                row is not None and row.get("status") in {s.value for s in _ACTED_ON} and play_id not in self._not_sent)
             if sent:
                 return {"ok": False, "reason": "an order has already gone out for this play - it can't be dismissed"}
             if p:

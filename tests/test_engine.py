@@ -4365,6 +4365,84 @@ def test_an_approval_the_broker_didnt_answer_in_time_stays_sent_and_is_never_sen
     assert not again["ok"] and again["already_executed"]
 
 
+def _approvable(engine, monkeypatch, answers=()):
+    """A play the checks let through, whose orders are answered with ``answers`` in turn, then as sent. Returns it and
+    the orders that went to the broker."""
+    p, orders, answers = _play("AAA"), [], list(answers)
+    p.suggested_qty = 5
+    engine.board.replace([p])
+    monkeypatch.setattr(engine, "assess_play",
+                        lambda pid: {"ok": True, "can_execute": True, "reasons": [], "order_plan": {}})
+    monkeypatch.setattr(engine, "_chase_check", lambda p, plan, seen, **kw: None)
+
+    def execute(play, account, **kw):
+        out = answers.pop(0) if answers else {"ok": True, "status": "SUBMITTED"}
+        orders.append(out["ok"])
+        return out
+
+    monkeypatch.setattr(engine.executor, "execute_play", execute)
+    return p, orders
+
+
+def _busy(engine, monkeypatch, name, let_through=0):
+    """The database refuses the repository's ``name`` after ``let_through`` more writes, while the returned dict's
+    "busy" is on."""
+    real, state = getattr(engine.repo, name), {"busy": True, "left": let_through}
+
+    def write(*args, **kwargs):
+        if state["busy"] and state["left"] <= 0:
+            raise RuntimeError("database is locked")
+        state["left"] -= 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine.repo, name, write)
+    return state
+
+
+@pytest.mark.parametrize("operator", ["operator", "autopilot"])
+@pytest.mark.parametrize("write", ["record_play", "set_play_status"])
+def test_a_play_that_couldnt_be_saved_before_its_order_is_back_on_offer_and_says_why(engine, monkeypatch, write,
+                                                                                    operator):
+    from autotradebot.core.enums import PlayStatus
+
+    p, orders = _approvable(engine, monkeypatch)
+    database = _busy(engine, monkeypatch, write)
+    out = engine.approve_play(p.id, operator=operator)
+    assert not out["ok"] and "no order was sent" in out["reason"] and "database is locked" in out["reason"]
+    assert orders == [] and engine.board.get(p.id).status is PlayStatus.PROPOSED
+    assert (engine.repo.get_play(p.id) or {}).get("status") in (None, "PROPOSED")           # nor after a restart
+    database["busy"] = False
+    assert engine.approve_play(p.id, operator=operator)["ok"] and orders == [True]          # nothing went out: it can
+    assert engine.repo.get_play(p.id)["status"] == "ACCEPTED"
+    assert engine.approve_play(p.id, operator=operator)["already_executed"] and orders == [True]   # ...once
+
+
+def test_a_play_whose_order_was_refused_stays_on_offer_though_its_status_cant_be_saved(engine, monkeypatch):
+    p, orders = _approvable(engine, monkeypatch, [{"ok": False, "reason": "the broker refused the order"}])
+    database = _busy(engine, monkeypatch, "set_play_status", let_through=1)      # accepted is saved, its undoing isn't
+    out = engine.approve_play(p.id)
+    assert not out["ok"] and out["reason"] == "the broker refused the order"
+    database["busy"] = False
+    assert engine.repo.get_play(p.id)["status"] == "ACCEPTED"                    # what the row still says
+    assert engine.approve_play(p.id)["ok"] and orders == [False, True]
+    assert engine.approve_play(p.id)["already_executed"] and not engine.reject_play(p.id)["ok"]
+
+
+def test_a_play_that_never_went_out_can_be_dismissed_though_its_row_couldnt_be_put_back(engine, monkeypatch):
+    p, orders = _approvable(engine, monkeypatch, [{"ok": False, "reason": "the broker refused the order"}])
+    database = _busy(engine, monkeypatch, "set_play_status", let_through=1)
+    assert not engine.approve_play(p.id)["ok"]
+    database["busy"] = False
+    assert engine.reject_play(p.id)["ok"] and engine.repo.get_play(p.id)["status"] == "REJECTED" and orders == [False]
+
+
+def test_a_play_with_a_trade_record_is_never_sent_again_whatever_couldnt_be_saved(engine, monkeypatch):
+    p, orders = _approvable(engine, monkeypatch)
+    engine.repo.open_trade(p, 100.0, 5, "ibkr-paper", "1")
+    engine._not_sent.add(p.id)
+    assert engine.approve_play(p.id)["already_executed"] and orders == []
+
+
 def _rescan(engine, symbol, targets=None):
     """The quick re-check finds the setup on ``symbol`` again: a scan always makes a new play for it."""
     again = _play(symbol)
