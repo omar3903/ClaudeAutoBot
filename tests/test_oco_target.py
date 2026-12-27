@@ -638,3 +638,35 @@ def test_a_booking_the_database_refuses_holds_the_exit_back_until_it_is_saved():
     assert ex.close_trade("t1", reason="stop")["wait"] and broker.exits() == [] and broker.cancelled == []
     em.run_once()
     assert [o.quantity for o in broker.exits()] == [5] and len(repo.paid) == 1
+
+
+def _two_records_one_short():
+    """Two records of ten in one stock, and ten shares held: the second's stop rests at the broker for all ten, and
+    the first's own shares are gone - which, the executions being out of reach, nothing says."""
+    broker, repo, ex, _ = _back_on(held=10, status="CANCELED")
+    repo.t["t2"] = _trade(id="t2", stop_price=95.0, initial_stop_price=95.0)
+    broker.live["80"] = OrderResult(order_id="80", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
+                                    tag="stop:t2", order_type="STOP", stop_price=95.0)
+    broker.get_fills = _unreadable
+    _reloaded(broker, ex)
+    return broker, repo, ex
+
+
+def test_an_exit_leaves_the_shares_that_another_records_resting_stop_covers():
+    broker, repo, ex = _two_records_one_short()
+    out = ex.close_trade("t1", reason="stop")
+    assert out["wait"] and "another record" in out["reason"] and broker.exits() == []
+    ex.sync_open_orders()                                                      # the other's stop followed by now
+    assert ex.close_trade("t1", reason="stop")["wait"] and broker.exits() == []
+    broker.positions["AAA"] = 14                                               # four of its own are there after all
+    assert ex.close_trade("t1", reason="stop")["ok"]
+    assert [(o.client_tag, o.quantity) for o in broker.exits()] == [("exit:t1", 4)]
+
+
+def test_what_another_records_stop_has_sold_already_takes_nothing_off_an_exit():
+    broker, repo, ex = _two_records_one_short()
+    broker.positions["AAA"] = 20
+    ex.sync_open_orders()                                                      # both stops rest, ten each...
+    broker.live["80"].filled_qty, broker.positions["AAA"] = 6, 14              # ...and the second's is filling
+    assert ex.close_trade("t1", reason="stop")["ok"]
+    assert [o.quantity for o in broker.exits()] == [10]

@@ -987,10 +987,22 @@ class Executor(ProtectiveStops):
                                   f"position (closed or removed outside the app?) - no exit sent."}
             # never sell more than is there, counting exits already working on the same shares -
             # the app's own, and any other closing orders at the broker (a close of shares without a record too)
-            qty = min(qty, abs(held) - self._closing_quantity(t["symbol"], _exit_side(t["side"]), working))
+            closing = self._closing_quantity(t["symbol"], _exit_side(t["side"]), working)
+            qty = min(qty, abs(held) - closing)
             if qty <= 0:
                 return {"ok": False, "reason": f"Exit orders already working cover all {abs(held):,.0f} "
                                                f"{t['symbol']} shares held - no exit sent."}
+            if not self._shares_all_there(t):
+                # some shares on record are gone and nothing said whose. Not those another record's stop still rests
+                # for: a resting order hasn't sold them, and an exit taking them would leave that stop to sell shares
+                # that aren't there. What it covers is protected at the broker, so an exit at the stop waits here too
+                others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working)
+                qty = min(qty, abs(held) - closing - others)
+                if qty <= 1e-9:
+                    return {"ok": False, "wait": True,
+                            "reason": f"The account holds {abs(held):,.0f} {t['symbol']} shares, fewer than are on "
+                                      f"record, and the stop resting for another record covers them - none are left "
+                                      f"for this one to sell."}
             if not partial and qty < wanted - 1e-9:
                 # fewer shares to sell than the record holds - some went without the record hearing (a stop that filled
                 # while the app was off, say), or another exit is selling them: the exit books what it sells, never the

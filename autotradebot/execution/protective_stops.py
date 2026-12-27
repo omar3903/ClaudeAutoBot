@@ -1058,28 +1058,31 @@ class ProtectiveStops:
         back). A stop is placed, or grown, only for shares these leave: with two records in one stock and an
         account holding fewer shares than the two add up to (some sold in the broker's own window, say), every
         stop passed the check against the whole position, and both triggering would have left the account short.
+        An exit leaves them too while the account is short of the records (Executor._send_exit).
 
         Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
-        the target fills, so the stop is what the pair can still close. A target with no stop beside it counts
-        for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
+        the target fills, so the stop is what the pair can still close, less what it has filled itself. A target with
+        no stop beside it counts for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
         earlier in this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders
         of other records that this run doesn't follow - an earlier run's, not taken over yet. A record on the
         other side of the stock is no claim on these shares; one whose side can't be read is counted, the
         cautious way."""
         stops: Dict[str, float] = {}
         targets: Dict[str, float] = {}
+
+        def left(o: _Stop) -> float:
+            """What an order this run follows has still to fill."""
+            try:
+                return max(0.0, float(o.qty or 0.0) - float(self.broker.get_order(o.order_id).filled_qty or 0.0))
+            except Exception:  # noqa: BLE001 - the broker can't say: all of it, the cautious way
+                return float(o.qty or 0.0)
+
         for other, st in list(self._stops.items()):
             if other != trade_id and st.symbol == symbol:
-                stops[other] = float(st.qty or 0.0)
+                stops[other] = left(st)
         for other, tg in list(self._targets.items()):
-            if other == trade_id or tg.symbol != symbol or other in stops:
-                continue
-            left = float(tg.qty or 0.0)
-            try:                                         # a target alone: what it has still to fill
-                left = max(0.0, left - float(self.broker.get_order(tg.order_id).filled_qty or 0.0))
-            except Exception:  # noqa: BLE001 - the broker can't say: all of it, the cautious way
-                pass
-            targets[other] = left
+            if other != trade_id and tg.symbol == symbol and other not in stops:
+                targets[other] = left(tg)                # a target alone
         followed = {o.order_id for book in (self._stops, self._targets) for o in list(book.values())}
         for o in working or []:
             tag = o.tag or ""
@@ -1089,9 +1092,8 @@ class ProtectiveStops:
                     or o.order_id in followed or other in self._stops
                     or (o.side is not None and o.side is not exit_side)):
                 continue
-            left = max(0.0, float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
             book = stops if is_stop else targets
-            book[other] = max(book.get(other, 0.0), left)
+            book[other] = max(book.get(other, 0.0), float(o.submitted_qty or 0.0) - float(o.filled_qty or 0.0))
         total = 0.0
         for other in {*stops, *targets}:
             shares = stops[other] if other in stops else targets[other]

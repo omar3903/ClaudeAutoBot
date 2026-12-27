@@ -1271,7 +1271,9 @@ Two rules keep it safe:
   proves nothing: the first target's part waits that minute out (and longer, while the executions
   can't be read and the account shows fewer shares than are on record), and so does any other exit
   when shares on record are missing from the account - but never the exit at the stop. That one
-  goes for the shares the account holds, as a missed stop is worse. An exit still
+  goes for the shares the account holds, as a missed stop is worse. With two records in one
+  stock and fewer shares held than the two add up to, an exit of one leaves the shares the stop
+  resting for the other covers: that stop hasn't sold them, and would sell them again. An exit still
   waiting after a minute and a half - however far apart its tries - is reported on the
   dashboard like a failed one. A partial exit first shrinks the stop to the
   shares that remain, and is never sent while a target rests at IBKR.
