@@ -1588,26 +1588,24 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         refresh = self.settings.config.scanner.plays_refresh_seconds
         return bool(refresh and mono - self._last_plays_at >= refresh and self._board_symbols())
 
-    def _between_wide_chunks(self) -> List[str]:
+    def _between_wide_chunks(self) -> None:
         """Scanner.run_wide's pause between two chunks, on the scan thread the wide scan holds: a candle-close or
         early-mover check that came due runs now, else the quick re-check of the plays if it is due - each ends in
         Autopilot's pass, so a sweep of minutes holds up neither the check (CLOSE_STALE_S would drop it) nor an
         entry. Only those light checks run here: never a cycle, a full scan or another wide scan, and a scan asked
-        for waits for the sweep to end. A failure is logged and the sweep goes on. Returns the stocks it read."""
+        for waits for the sweep to end. A failure is logged and the sweep goes on."""
         if self.quit_state or not clock.is_market_open():
-            return []
+            return
         mono = time.monotonic()
         due, waiting = self._close_check_due(mono)
         kind = "close" if due else "plays" if not waiting and self._plays_due(mono) else None
         if kind is None:
-            return []
+            return
         try:
-            result = self._run_scan(kind)
+            self._run_scan(kind)
         except Exception:  # noqa: BLE001 - the check's failure, not the sweep's
             log.exception("the %s between the wide scan's chunks failed",
                           "candle-close check" if kind == "close" else "quick re-check")
-            return []
-        return list(result.symbols) if result is not None else []
 
     def _settings_changed(self) -> None:
         """Called by everything that changes a setting while the app runs - the day/swing split, the
@@ -1660,7 +1658,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 result = self.scanner.run_gappers()
             elif kind == "wide":
                 result = self.scanner.run_wide(self.scan_settings.wide_stocks, self.scan_settings.movers,
-                                               between=self._between_wide_chunks)
+                                               between=self._between_wide_chunks, found=self._take_plays)
             elif kind == "close":
                 result = self._close_check(queued)
                 if result is None:
@@ -1724,25 +1722,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self._day_changed()
             self._publish("watchlist.updated", **self.watchlist_state())
             return
-        self._size_plays(result.plays)
-        # the cycles don't re-check valuation setups, so those stay. A quick re-check isn't a scan confirming
-        # a setup - but with confirm_on_new_candle a day play counts candles, not scans, and a newer candle
-        # counts whichever scan read it. A day play reaching Autopilot's confirmations is stamped confirmed:
-        # the review follows a play not taken from then
-        self._score_plays(result.plays)
-        changes = self.board.replace(result.plays, None if kind == "full" else result.symbols,
-                                     keep=lambda p: p.kind.value == "FUNDAMENTAL", confirm=not quick,
-                                     new_candle=self.autopilot.confirm_on_new_candle,
-                                     min_confirmations=self.autopilot.min_confirmations)
+        # a wide scan's plays are on the board and in the log already, each chunk's since it was worked out
+        changes = [] if kind == "wide" else self._put_on_board(result, everything=kind == "full", confirm=not quick)
         self._last_scans[kind] = result.summary()
         self._day_changed()
         if not quick:
-            try:
-                held = [p for p in result.plays if self.board.holds(p)]      # not the setups already acted on
-                self.repo.record_scan(result, keep_rejected=self.settings.config.database.record_rejected_plays,
-                                      plays=held)
-            except Exception:  # noqa: BLE001
-                log.exception("could not save the scan")
+            self._save_scan(result, [] if kind == "wide" else result.plays)
         if not light:                                      # the light checks make no watchlist decision
             self._publish("watchlist.updated", **self.watchlist_state())
         if not self.quit_state and not self._stop.is_set():
@@ -1756,6 +1741,36 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self._thin_live_names(result)
         self._note_changes(changes)
         return result
+
+    def _put_on_board(self, result: ScanResult, everything: bool = False, confirm: bool = True) -> List[Any]:
+        """Size and score a scan's plays and put them on the board, for the stocks it read (``everything``: for all).
+        Returns what was added and removed."""
+        self._size_plays(result.plays)
+        # the cycles don't re-check valuation setups, so those stay. A quick re-check isn't a scan confirming
+        # a setup - but with confirm_on_new_candle a day play counts candles, not scans, and a newer candle
+        # counts whichever scan read it. A day play reaching Autopilot's confirmations is stamped confirmed:
+        # the review follows a play not taken from then
+        self._score_plays(result.plays)
+        return self.board.replace(result.plays, None if everything else result.symbols,
+                                  keep=lambda p: p.kind.value == "FUNDAMENTAL", confirm=confirm,
+                                  new_candle=self.autopilot.confirm_on_new_candle,
+                                  min_confirmations=self.autopilot.min_confirmations)
+
+    def _take_plays(self, part: ScanResult) -> None:
+        """One chunk of a wide scan is worked out (Scanner.run_wide): its plays go on the board now, not when the sweep
+        ends minutes later. The light checks between the chunks re-check them like any other, and end in Autopilot's
+        pass."""
+        changes = self._put_on_board(part)
+        self._save_scan(part, part.plays)
+        self._publish_plays()
+        self._note_changes(changes)
+
+    def _save_scan(self, result: ScanResult, plays: List[Play]) -> None:
+        try:
+            self.repo.record_scan(result, keep_rejected=self.settings.config.database.record_rejected_plays,
+                                  plays=[p for p in plays if self.board.holds(p)])   # not the setups already acted on
+        except Exception:  # noqa: BLE001
+            log.exception("could not save the scan")
 
     def _take_close_queue(self) -> Tuple[Optional[dt.datetime], Dict[str, dt.datetime], Dict[str, str],
                                          Optional[List[str]]]:

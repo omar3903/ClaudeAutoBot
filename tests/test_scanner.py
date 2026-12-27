@@ -177,15 +177,14 @@ class _EveryStock:
                      targets=[ctx.price * 1.03])]
 
 
-def test_the_wide_scan_hands_the_thread_over_between_its_chunks_and_leaves_newer_reads_to_the_check(scanner,
-                                                                                                    monkeypatch):
+def test_the_wide_scan_hands_over_each_chunks_plays_and_then_the_thread(scanner, monkeypatch):
     monkeypatch.setattr(clock, "is_market_open", lambda *a, **k: True)
     scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
     ranked = scanner.watchlist.ranked
     monkeypatch.setattr(scanner, "WIDE_CHUNK", 10)
     scanner.set_strategies([_EveryStock()])
     asked = len(scanner.md.source.requests)
-    pauses = []
+    pauses, parts = [], []
     skew = {"s": 0.0}
     monotonic = time.monotonic
     monkeypatch.setattr("autotradebot.scanner.scanner.time",
@@ -193,15 +192,17 @@ def test_the_wide_scan_hands_the_thread_over_between_its_chunks_and_leaves_newer
 
     def between():
         pauses.append({r[0] for r in scanner.md.source.requests[asked:] if r[0] != BENCHMARK})
+        assert len(parts) == len(pauses)                           # ...and has the chunk's plays before it
         skew["s"] += 100.0                                         # each check stepped aside for takes 100 s
-        # the first pause's check reads the first stock, which the sweep has read, and the last, which it hasn't yet
-        return [ranked[0], ranked[-1]] if len(pauses) == 1 else []
 
-    result = scanner.run_wide(between=between)
+    result = scanner.run_wide(between=between, found=parts.append)
     chunks = math.ceil(len(ranked) / 10)
     assert chunks >= 3 and pauses == [set(ranked[:10 * n]) for n in range(1, chunks)]     # between chunks only
-    assert result.scanned == len(ranked) and set(result.symbols) == set(ranked) - {ranked[0]}
-    assert {p.symbol for p in result.plays} == set(ranked) - {ranked[0]}           # the check's play on it stands
+    assert [p.symbols for p in parts] == [ranked[10 * n:10 * n + 10] for n in range(chunks)]    # the hottest first
+    assert {(p.kind, p.run_id) for p in parts} == {("wide", result.run_id)}
+    for part in parts:
+        assert {p.symbol for p in part.plays} == set(part.symbols) and all(p.sector for p in part.plays)
+    assert result.symbols == ranked and result.scanned == len(ranked) and len(result.plays) == len(ranked)
     # the checks are timed apart from the sweep's own setups, not in them as well
     assert result.timings["between_chunks"] == pytest.approx(100.0 * (chunks - 1), abs=1.0)
     assert 0 < result.timings["setups"] < 100.0

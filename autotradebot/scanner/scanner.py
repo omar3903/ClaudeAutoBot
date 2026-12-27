@@ -107,7 +107,8 @@ class Scanner:
     SWING_LEADERS = 400
     PEERS = 6
     #: the wide scan reads candles this many stocks at a time, so a chunk that fails is skipped, not the sweep
-    WIDE_CHUNK = 250
+    #: the wide scan's plays reach the board, and the light checks that came due run, after each chunk: every 10-15 s
+    WIDE_CHUNK = 100
 
     def __init__(self, settings: Settings, market_data: MarketData, symbols: SymbolMaster,
                  listings: UsListings, fundamentals: FundamentalsProvider, watchlist_dir: Path,
@@ -384,16 +385,16 @@ class Scanner:
 
     # ---- the wide scan: every liquid stock ------------------------------- #
     def run_wide(self, stocks: int = 0, movers: int = 0,
-                 between: Optional[Callable[[], Collection[str]]] = None) -> ScanResult:
-        """Every liquid stock the full scan ranked - or the hottest ``stocks`` of them - on its
-        5-minute candles: the day-trade and swing setups the filters allow run on all of them, with
-        today's partial candle, and the hot list is refreshed from what has heated up since the
-        morning; today's ``movers`` biggest movers on volume hold slots outright. One request per
-        stock, in chunks; a chunk that fails is noted and skipped. Between two chunks ``between``
-        has the thread - the engine's light checks that came due, so a sweep of minutes holds none of
-        them up - and returns the stocks it read: one this sweep had read before is left out of its
-        plays and the stocks it says it looked at, so the check's plays on the newer candles stand.
-        Its heat still counts for the hot list."""
+                 between: Optional[Callable[[], Any]] = None,
+                 found: Optional[Callable[["ScanResult"], Any]] = None) -> ScanResult:
+        """Every liquid stock the full scan ranked - or the hottest ``stocks`` of them, the hottest
+        first either way - on its 5-minute candles: the day-trade and swing setups the filters allow
+        run on all of them, with today's partial candle, and the hot list is refreshed from what has
+        heated up since the morning; today's ``movers`` biggest movers on volume hold slots outright.
+        One request per stock, in chunks; a chunk that fails is noted and skipped. Each chunk worked
+        out goes to ``found`` at once - a result of its own, with the stocks read and their plays - so a
+        play isn't kept for the minutes the rest of the sweep takes. Then ``between`` has the thread:
+        the engine's light checks that came due, which read newer candles than the sweep did."""
         cfg = self.settings.config.scanner
         filters, strategies = self.filters, list(self.strategies)
         result = ScanResult("wide")
@@ -412,13 +413,11 @@ class Scanner:
         benchmark = self._benchmark(True)
         heat: Dict[str, float] = {}
         seen: Dict[str, Any] = {}                       # each stock's intraday metrics, for the movers
-        scanned: List[str] = []
-        fresher: set = set()                            # stocks a check between the chunks read after this sweep
         with self._timed(result, "setups"):
             for start in range(0, len(symbols), self.WIDE_CHUNK):
                 if start and between is not None:
                     paused = time.monotonic()
-                    fresher.update(set(between()) & set(scanned))
+                    between()
                     result.timings["between_chunks"] = (result.timings.get("between_chunks", 0.0)
                                                         + time.monotonic() - paused)
                 chunk = symbols[start:start + self.WIDE_CHUNK]
@@ -432,10 +431,11 @@ class Scanner:
                     log.warning("wide scan: candles for stocks %d-%d failed: %s", start + 1, start + len(chunk), e)
                     continue
                 daily = self.md.daily(chunk)
+                part = ScanResult("wide", run_id=result.run_id)
                 for symbol in chunk:
                     if symbol not in intraday or symbol not in daily:
                         continue
-                    scanned.append(symbol)
+                    part.symbols.append(symbol)
                     candles = with_today(daily[symbol], intraday[symbol])
                     activity = intraday_metrics(symbol, intraday[symbol], candles)
                     plays = evaluate(symbol, active, candles, intraday[symbol], run_id=result.run_id,
@@ -444,14 +444,18 @@ class Scanner:
                                      evidence_weights=self.evidence_weights,
                                      records=self.strategy_records, benchmark=benchmark,
                                      premarket=self.premarket.get(symbol), failures=result.strategy_errors)
-                    result.plays += plays
+                    part.plays += plays
                     if activity is not None:
                         heat[symbol] = activity.heat + (_PLAY_BONUS if plays else 0.0)
                         seen[symbol] = activity
+                self._ready(part, filters)
+                result.symbols += part.symbols
+                result.plays += part.plays
+                if found is not None:
+                    found(part)
         # the sweep's own time: the checks it stepped aside for are timed apart, under between_chunks
         result.timings["setups"] -= result.timings.get("between_chunks", 0.0)
-        result.symbols, result.scanned = [s for s in scanned if s not in fresher], len(scanned)
-        result.plays = [p for p in result.plays if p.symbol not in fresher]
+        result.scanned = len(result.symbols)
         with self._watchlist_lock:
             result.decisions = wl.apply_wide(heat, self.symbols.sector, cfg.kept_per_sector)
             if movers:
@@ -645,13 +649,18 @@ class Scanner:
     def con_ids(self, symbols: Iterable[str]) -> Dict[str, int]:
         return {s: info.con_id for s in symbols if (info := self.symbols.get(s)) is not None and info.found}
 
-    def _finish(self, result: ScanResult, filters: TradeFilters, quiet: bool = False) -> ScanResult:
+    def _ready(self, result: ScanResult, filters: TradeFilters) -> None:
+        """The plays as the board takes them: with their sector, none under the reward:risk minimum or outside the
+        filters, the best first."""
         min_rr = float(self.settings.config.risk.min_reward_risk)
         for p in result.plays:
             p.sector = self.symbols.sector(p.symbol)
         result.plays = sorted((p for p in result.plays
                                if (p.reward_risk >= min_rr or p.kind is StrategyKind.FUNDAMENTAL) and filters.allows(p)),
                               key=lambda p: p.score, reverse=True)
+
+    def _finish(self, result: ScanResult, filters: TradeFilters, quiet: bool = False) -> ScanResult:
+        self._ready(result, filters)
         result.finished_at = clock.now_ny()
         result.elapsed_s = (result.finished_at - result.started_at).total_seconds()
         if quiet:

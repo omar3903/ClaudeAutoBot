@@ -12,12 +12,16 @@ import time
 
 import pandas as pd
 import pytest
+from sqlalchemy import select
 
 import fakes
 from autotradebot.core.enums import Side, StrategyKind, Timeframe
 from autotradebot.core.models import Play
+from autotradebot.data.market_data import NoDataSource
 from autotradebot.engine import TradingEngine
 from autotradebot.indicators import ta
+from autotradebot.persistence.db import session_scope
+from autotradebot.persistence.models_orm import PlayLog, ScanRun
 from autotradebot.scanner.scanner import BENCHMARK
 from autotradebot.scanner.watchlist import Candidate, DayWatchlist
 from autotradebot.util import clock
@@ -359,11 +363,47 @@ def test_a_close_check_due_during_the_wide_scan_runs_between_its_chunks_and_its_
     [check] = checks
     assert check.symbols == WATCH and engine._close_due is None
     assert passes == [("wide", WATCH), (None, WATCH)]
-    assert "close check 10:05 ET: 6 of 6 stocks read, 6 plays (6 new)" in caplog.text
-    # the sweep's older read of T01 and T02 doesn't undo the check's plays on the candle that closed at 10:05
+    # the sweep's older read of T01 and T02 was on the board by then: the check's, on the candle that closed at
+    # 10:05, took its place - and nothing the sweep read before undoes them when it ends
+    assert "close check 10:05 ET: 6 of 6 stocks read, 6 plays (4 new)" in caplog.text
     assert engine._last_scans["wide"]["scanned"] == len(WATCH)
     assert sorted(p.symbol for p in engine.board.plays.values()) == WATCH
     assert {pd.Timestamp(p.evidence["bar_at"]) for p in engine.board.plays.values()} == {pd.Timestamp(_at(10, 0))}
+
+
+def test_the_wide_scans_plays_are_on_the_board_as_soon_as_their_chunk_is_worked_out(engine, gateway, now, monkeypatch):
+    """They used to wait for the end of the sweep, five or six minutes for the hottest stocks', which it reads first."""
+    _bars_until(gateway, monkeypatch, _at(10, 5))
+    monkeypatch.setattr(engine.scanner, "WIDE_CHUNK", 2)
+    engine._last_plays_at = time.monotonic() + 60
+    saved, pushed, seen, pauses = [], [], [], []
+    record = engine.repo.record_scan
+    monkeypatch.setattr(engine.repo, "record_scan", lambda result, plays=None, **k: saved.append(
+        (result.run_id, [p.symbol for p in plays])) or record(result, plays=plays, **k))
+    monkeypatch.setattr(engine, "_publish_plays", lambda: pushed.append(len(engine.board.plays)))
+
+    def between():
+        pauses.append([p.symbol for p in engine.board.plays.values()])
+        if len(pauses) == 2:
+            raise NoDataSource("the Gateway is gone")                # ...and the rest of the sweep with it
+
+    monkeypatch.setattr(engine, "_between_wide_chunks", between)
+    assert engine._run_scan("wide") is None
+    assert [sorted(on) for on in pauses] == [WATCH[:2], WATCH[:4]] and pushed[:2] == [2, 4]
+    assert [sorted(symbols) for _, symbols in saved] == [WATCH[:2], WATCH[2:4]] and len({run for run, _ in saved}) == 1
+    assert sorted(p.symbol for p in engine.board.plays.values()) == WATCH[:4]    # what it found before is kept
+
+    pauses.clear()
+    monkeypatch.setattr(engine, "_between_wide_chunks", lambda: None)
+    saved.clear()
+    result = engine._run_scan("wide")
+    assert sorted(p.symbol for p in engine.board.plays.values()) == sorted(result.symbols) == WATCH
+    assert saved[-1] == (result.run_id, []) and len(saved) == 4                 # the scan's own row last, its plays once
+    with session_scope() as s:
+        row = s.get(ScanRun, result.run_id)
+        assert (row.n_plays, row.scanned) == (6, 6) and row.finished_at is not None
+        logged = s.execute(select(PlayLog.symbol).where(PlayLog.scan_run_id == result.run_id)).scalars().all()
+    assert sorted(logged) == WATCH
 
 
 def test_between_the_wide_scans_chunks_only_a_due_quick_recheck_or_close_check_runs(engine, gateway, now,
@@ -381,16 +421,20 @@ def test_between_the_wide_scans_chunks_only_a_due_quick_recheck_or_close_check_r
     engine._last_cycle_at = float("-inf")                        # a cycle is due too
     engine._run_scan("wide")
     # the quick re-check was due at the first pause and not again 2 stocks later; the scan asked for still waits
-    assert rechecks == [["T06"]] and engine._scan_request == "full"
+    [rechecked] = rechecks
+    assert sorted(rechecked) == ["T01", "T02", "T06"] and engine._scan_request == "full"
 
     # a pause while quitting, with the market shut, or with nothing due runs nothing
     engine._close_due, engine._last_plays_at = (_at(10, 5), time.monotonic()), float("-inf")
     engine.quit_state = {"by": "operator"}
-    assert engine._between_wide_chunks() == [] and engine._close_due is not None
+    engine._between_wide_chunks()
+    assert engine._close_due is not None
     engine.quit_state, now["t"] = None, _at(16, 5)
-    assert engine._between_wide_chunks() == [] and engine._close_due is not None
+    engine._between_wide_chunks()
+    assert engine._close_due is not None
     now["t"], engine._close_due, engine._last_plays_at = _at(10, 5, 9), None, time.monotonic()
-    assert engine._between_wide_chunks() == [] and rechecks == [["T06"]]
+    engine._between_wide_chunks()
+    assert len(rechecks) == 1
 
     # a check that fails between the chunks is logged, and the sweep goes on
     def broken(kind):
@@ -399,7 +443,7 @@ def test_between_the_wide_scans_chunks_only_a_due_quick_recheck_or_close_check_r
     monkeypatch.setattr(engine, "_run_scan", broken)
     engine._close_due = (_at(10, 5), time.monotonic())
     with caplog.at_level(logging.ERROR, logger="autotradebot.engine.engine"):
-        assert engine._between_wide_chunks() == []
+        engine._between_wide_chunks()
     assert "the candle-close check between the wide scan's chunks failed" in caplog.text
 
 
