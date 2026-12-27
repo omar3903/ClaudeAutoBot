@@ -158,7 +158,7 @@ class PairsOps:
             "trades": self.pairs.trade_rows(prices, self.md.daily_frame),
             "recent": self.pairs.trade_rows({}, self.md.daily_frame, statuses=["CLOSED", "FAILED"], limit=20),
             "record": self.strategy_record(PAIRS_KEY),
-            "autopilot": {"on": bool(ap.enabled and "PAIRS" in ap.trade_types), "proof": ap.proof_missing(PAIRS_KEY)},
+            "autopilot": {"on": bool(ap.enabled and "PAIRS" in ap.trade_types), "proof": ap.proof_missing(PAIRS_KEY) if ap.proof_required else None},
             "limits": {"max_open_pairs": cfg.max_open_pairs, "max_new_per_day": cfg.max_new_per_day,
                        "emergency_loss_r": cfg.emergency_loss_r},
         }
@@ -254,7 +254,7 @@ class PairsOps:
 
     def _autopilot_pairs(self, prices: Mapping[str, float]) -> None:
         """Autopilot's pairs: only with PAIRS among its trade types, only once the replay has proven
-        the pair rules, a few a day, inside its exposure cap - and never while one of its loss stops holds."""
+        the pair rules (at practice size until then, when it takes unproven setups), a few a day, inside its exposure cap - and never while one of its loss stops holds."""
         ap, cfg = self.autopilot, self.settings.config.pairs
         status = ap.status()
         if not (status["enabled"] and status["effective"] and "PAIRS" in ap.trade_types):

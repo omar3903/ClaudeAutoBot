@@ -21,6 +21,7 @@ from autotradebot.valuation import (
     relative_value_signal,
     wacc,
 )
+from autotradebot.valuation.multiples import implied_price_from_multiple
 
 
 def _fin(**kw) -> Financials:
@@ -42,6 +43,16 @@ def test_enterprise_value_bridge():
     # EV = mkt cap + net debt (+ MI + pref)
     ev = enterprise_value(market_cap=5e9, net_debt=0.6e9, minority_interest=0.1e9)
     assert ev == pytest.approx(5.7e9)
+
+
+def test_a_stock_valued_at_its_own_multiple_is_worth_its_price():
+    """The bridge there and back: finance leases were added to the enterprise value and never taken off again."""
+    fin = _fin(minority_interest=0.1e9, preferred_equity=0.05e9, capital_leases=0.8e9)
+    own = compute_multiples(fin)
+    for metric in ("ev_ebitda", "ev_ebit", "ev_sales"):
+        assert implied_price_from_multiple(fin, metric, getattr(own, metric)) == pytest.approx(fin.price)
+    r = dcf_fair_value(fin, DcfInputs(exit_multiple=8.0))
+    assert r.price_multiple == pytest.approx((r.ev_multiple - fin.net_debt - 0.95e9) / fin.shares_out)
 
 
 def test_capm_and_wacc_monotonic():

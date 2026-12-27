@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
+import pandas as pd
 import pytest
 
 import fakes
@@ -9,7 +12,7 @@ from autotradebot.data import symbols as symbols_module
 from autotradebot.data.bars import FULL_HISTORY, KEEP_SESSIONS, DailyBarStore
 from autotradebot.data.market_data import MarketData, NoDataSource
 from autotradebot.data.symbols import SymbolMaster
-from autotradebot.research.history import IntradayHistory
+from autotradebot.research.history import IntradayHistory, on_daily_scale
 from autotradebot.scanner import schedule
 from autotradebot.util import clock
 
@@ -49,6 +52,70 @@ def test_the_bar_store_never_keeps_an_unfinished_session(tmp_path):
     through = full.index[-2].date()
     store.merge("BBB", full, through)
     assert store.last_session("BBB") == through
+
+
+# ---------------------------------------------------------------- a stock splits
+def _before_the_split(frame, factor, first_day):
+    """Candles as they were downloaded before a ``factor``-for-1 split on ``first_day``; IBKR restates them after it."""
+    out, early = frame.copy(), frame.index.date < first_day
+    out.loc[early, ["open", "high", "low", "close"]] *= factor
+    out.loc[early, "volume"] /= factor
+    return out
+
+
+@pytest.mark.parametrize("factor", [10.0, 2.0, 1.5, 0.1, 0.02])
+def test_a_split_puts_the_stored_candles_on_the_new_scale(tmp_path, factor):
+    now = fakes.daily_bars("SPL")                                  # as IBKR gives them after the split
+    days = list(now.index.date)
+    split = days[-3]
+    store = DailyBarStore(tmp_path)
+    store.merge("SPL", _before_the_split(now, factor, split).iloc[:-3], days[-4])
+    store.merge("SPL", now.tail(6), days[-1])                      # the next top-up overlaps by three sessions
+    pd.testing.assert_frame_equal(store.frame("SPL"), now.tail(KEEP_SESSIONS), check_freq=False)
+
+    # an old close that is off by itself isn't a split, and neither is a stock that just moved
+    odd = now.iloc[:-3].copy()
+    odd.iloc[-3, odd.columns.get_loc("close")] *= 1.3
+    store.merge("ODD", odd, days[-4])
+    store.merge("ODD", now.tail(6), days[-1])
+    pd.testing.assert_frame_equal(store.frame("ODD"), now.tail(KEEP_SESSIONS), check_freq=False)
+
+
+def test_after_a_month_away_the_whole_year_is_asked_for_again(tmp_path):
+    full = fakes.daily_bars("AAA")
+    store, last = DailyBarStore(tmp_path), full.index[-1].date()
+    store.merge("AAA", full, last)
+    assert store.duration_needed("AAA", last + dt.timedelta(days=30)) == "33 D"
+    assert store.duration_needed("AAA", last + dt.timedelta(days=31)) == FULL_HISTORY
+
+
+def test_a_false_step_in_the_long_history_goes_when_the_year_is_right(tmp_path):
+    now = fakes.daily_bars("SPL", sessions=600)
+    days = list(now.index.date)
+    md = MarketData(DailyBarStore(tmp_path / "live"), deep=DailyBarStore(tmp_path / "deep", keep_sessions=700))
+    # an earlier version left both stores with the split's step in them; the live one has been downloaded again since
+    md.deep.merge("SPL", _before_the_split(now, 10.0, days[-40]).iloc[:-2], days[-3])
+    md.bars.merge("SPL", now.tail(252), days[-1])
+    pd.testing.assert_frame_equal(md.deep_frame("SPL"), now, check_freq=False)
+    assert md.deepen_daily(["SPL"], days[-1]) == 0                 # from the live store: no request
+    pd.testing.assert_frame_equal(md.deep.frame("SPL"), now, check_freq=False)
+
+
+def test_five_minute_sessions_from_before_a_split_follow_the_daily_candles():
+    five = fakes.intraday_bars("SPL")
+    each = five.groupby(five.index.date)
+    daily = pd.DataFrame({"open": each["open"].first(), "high": each["high"].max(), "low": each["low"].min(),
+                          "close": each["close"].last() * 1.004, "volume": each["volume"].sum()})     # its closing auction
+    daily.index = pd.DatetimeIndex(daily.index).tz_localize("America/New_York")
+    days = list(daily.index.date)
+    assert on_daily_scale(five, daily) is five and on_daily_scale(five, None) is five
+    old = _before_the_split(five, 4.0, days[3])
+    fixed = on_daily_scale(old, daily)
+    assert fixed[["open", "close"]].to_numpy() == pytest.approx(five[["open", "close"]].to_numpy(), rel=0.005)
+    assert fixed["volume"].to_numpy() == pytest.approx(five["volume"].to_numpy(), rel=0.005)
+    # a session cut short, on a day the stock then fell by a third, is a real move
+    daily.iloc[1, daily.columns.get_loc("close")] *= 0.66
+    assert on_daily_scale(five, daily) is five
 
 
 # ---------------------------------------------------------------- only a stock symbol names a candle file

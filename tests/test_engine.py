@@ -26,7 +26,7 @@ from autotradebot.engine.reconcile import PositionCheck
 from autotradebot.engine.runtime import load_filters
 from autotradebot.risk.position_sizing import size_play
 from autotradebot.scanner.filters import TradeFilters
-from autotradebot.scanner.scanner import BENCHMARK
+from autotradebot.scanner.scanner import BENCHMARK, ScanResult
 from autotradebot.util import clock
 
 
@@ -603,7 +603,7 @@ def test_the_size_factor_resizes_the_plays_is_remembered_and_refuses_what_is_out
     engine._size_plays([p])
     usual = p.suggested_qty
     out = engine.set_size_factor(2)
-    assert out["ok"] and out["capital"]["size_factor"] == 2.0 and "2 times the usual size" in out["note"]
+    assert out["ok"] and out["capital"]["size_factor"] == 2.0 and "2 times the usual risk" in out["note"]
     assert p.suggested_qty > usual                                              # the board is sized again at once
     assert engine.runtime.read()["sizing"] == {"factor": 2.0}                   # remembered
     for bad in (-0.1, 5.5, "lots", None, float("nan")):
@@ -1220,6 +1220,10 @@ def test_a_loss_stop_holds_autopilots_pair_entries_back_too(engine, monkeypatch)
     monkeypatch.setattr(engine, "enter_pair", lambda pid, operator="operator": entered.append(pid) or {"ok": True})
     engine._autopilot_pairs({})
     assert entered == ["P1"]                                                    # nothing stops it: the pair is entered
+    assert engine.pairs_state(prices={})["autopilot"] == {"on": True, "proof": None}    # and the Pairs tab says so
+    ap.require_proven = True
+    assert "proven" in engine.pairs_state(prices={})["autopilot"]["proof"]
+    ap.require_proven = False
     ap._roll_day()
     ap._loss_stop_day, ap._loss_stop_reason = ap._day, "today's closed trades have lost 2,500"
     engine._autopilot_pairs({})
@@ -1398,6 +1402,28 @@ def test_paper_quit_closes_everything_resets_and_shuts_down(engine):
     assert engine._account.cash == pytest.approx(engine.settings.config.account.paper_start_cash)
     assert "quit" not in engine.runtime.read()
     assert done.wait(3)
+
+
+def test_once_a_quit_is_done_nothing_is_entered_while_the_app_is_still_ending(engine, monkeypatch):
+    """The process takes a moment to end, and the quit has just freed Autopilot's slots."""
+    _open(engine, "T08")
+    _closes_fill(engine)
+    waiting = _play("T09")
+    engine.board.replace([waiting], ["T09"])
+    sent, looked = [], []
+    monkeypatch.setattr(engine.executor, "submit", lambda *a, **k: sent.append(a), raising=False)
+    monkeypatch.setattr(engine.autopilot, "consider", lambda plays: looked.append(plays))
+    monkeypatch.setattr(engine.scanner, "run_cycle",
+                        lambda *a, **k: ScanResult(kind="cycle", symbols=["T09"], plays=[waiting]))
+    engine._run_scan("cycle")
+    assert len(looked) == 1                                                # the scan does reach Autopilot
+    engine.on_shutdown = lambda: None
+    assert engine.begin_quit(close_all=True)["ok"] and engine.quit_state is None
+    refused = engine.approve_play(waiting.id, operator="autopilot")
+    assert not refused["ok"] and "shut down" in refused["reason"]
+    assert "shut down" in engine.enter_pair("AAA/BBB")["reason"]
+    engine._run_scan("cycle")                                              # one that was already on its way
+    assert len(looked) == 1 and sent == []
 
 
 def test_a_quit_can_keep_the_swing_positions_that_have_a_stop_at_the_broker(engine):
@@ -2163,6 +2189,34 @@ def test_close_all_sends_every_exit(engine):
     assert [t["id"] for t in engine.repo.open_trades()] == [parked]         # other platforms untouched
 
 
+def test_an_exit_asked_for_on_the_page_is_sent_once_the_stops_cancel_is_confirmed(engine, monkeypatch):
+    """IBKR took longer than the three seconds an exit waits for it: the click was dropped, the stop went all the same,
+    and nothing sent the exit."""
+    first, second = _open(engine, "AAA"), _open(engine, "BBB")
+    engine.EXIT_AGAIN_S, asked = 0.0, []
+    waits = {"ok": False, "wait": True, "reason": "Waiting for the broker to confirm the cancel."}
+
+    def close(tid, reason="manual"):
+        asked.append(tid)
+        return {"ok": True, "status": "SUBMITTED"} if asked.count(tid) >= needed else waits
+
+    monkeypatch.setattr(engine.executor, "close_trade", close)
+    needed = 3
+    assert engine.close_position(first)["ok"] and asked == [first] * 3
+    asked.clear()
+    assert engine.close_all_positions()["ok"] and sorted(asked) == sorted([first, second] * 3)
+
+    asked.clear()
+    needed = 99                                                             # it never comes: said, not left hanging
+    out = engine.close_position(first)
+    assert not out["ok"] and len(asked) == engine.EXIT_AGAIN_TRIES + 1
+    assert out["reason"] == "Waiting for the broker to confirm the cancel - no exit was sent: ask for it again in a moment."
+    for answer in ({**waits, "sent_unknown": True}, {"ok": False, "reason": "no quote"}):
+        asked.clear()                                                       # one that may be working, or was refused
+        monkeypatch.setattr(engine.executor, "close_trade", lambda tid, reason="manual": asked.append(tid) or answer)
+        assert engine.close_position(first) == answer and asked == [first]
+
+
 def test_an_exit_all_that_couldnt_close_everything_says_what_was_sent_and_why_the_rest_wasnt(engine, monkeypatch):
     """The page reads why something was refused in ``reason``: without one it said only that the app had answered with
     an error - as if nothing had been sent."""
@@ -2246,6 +2300,23 @@ def test_a_position_of_another_size_than_its_records_is_reported_and_left_alone(
     engine._account.positions[0].quantity = 5                               # back in agreement
     engine._reconcile_open_trades()
     assert engine.snapshot()["mismatches"] == []
+
+
+def test_what_a_resting_target_has_sold_so_far_is_no_difference_from_the_account(engine, monkeypatch):
+    """It comes off the record when the order is done: the page told the owner to check the position meanwhile."""
+    tid = _open(engine, "AAA", qty=200)
+    engine.position_check.SETTLE_S = 0.0
+    engine._refresh_account()
+    engine._account.positions = [Position(symbol="AAA", quantity=160, avg_price=100.0)]
+    monkeypatch.setattr(engine.executor, "resting_filled", lambda trade_id: 40.0 if trade_id == tid else None)
+    for _ in range(3):
+        engine._reconcile_open_trades()
+    assert engine.snapshot()["mismatches"] == [] and engine.repo.get_trade(tid)["quantity"] == 200
+    engine._account.positions[0].quantity = 130                             # thirty more that nothing here sold
+    for _ in range(2):
+        engine._reconcile_open_trades()
+    [m] = engine.snapshot()["mismatches"]
+    assert (m["recorded"], m["held"]) == (160.0, 130.0)
 
 
 def test_an_account_that_cant_be_read_keeps_the_last_snapshot_and_touches_nothing(engine, monkeypatch):
@@ -3452,12 +3523,17 @@ def test_an_entry_never_chases_the_price_past_the_play(engine, monkeypatch):
     def dead(symbol):
         raise RuntimeError("no price")
 
-    live_quote = engine.md.quote
+    live_quote, seen = engine.md.quote, {}
     monkeypatch.setattr(engine.md, "quote", dead)                           # a price source that answers nothing
-    assert "not entering blind" in engine._chase_check(p, plan)
+    assert "not entering blind" in engine._chase_check(p, plan, seen) and seen["unread"]
+    monkeypatch.setattr(engine.md, "quote", lambda s: Quote(symbol=s, bid=100.4, ask=0.0, last=100.5))
+    assert "no live ask" in engine._chase_check(p, plan, seen) and seen["unread"]     # what a buy pays isn't known
+    monkeypatch.setattr(engine.md, "quote", lambda s: wide)
+    assert "spread" in engine._chase_check(p, plan, seen) and not seen["unread"]      # read, and too wide: an answer
     monkeypatch.setattr(engine.md, "quote", live_quote)
     tape["px"] = 102.0                                                      # 0.4R past the entry: the R:R is gone
-    assert "not chasing" in engine._chase_check(p, plan)
+    assert "not chasing" in engine._chase_check(p, plan, seen) and not seen["unread"]
+    assert engine._chase_check(p, plan)                                     # (without a record of the quote too)
     tape["px"], plan["limit_price"] = 99.0, 100.05                          # a pullback under the entry is no chase
     assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.05
     short = Play(symbol="MSFT", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
@@ -5242,7 +5318,7 @@ def test_a_last_look_that_refuses_an_entry_is_kept_with_its_play(engine, monkeyp
     monkeypatch.setattr(engine, "_chase_check", refuse)
     monkeypatch.setattr(engine.executor, "execute_play", lambda *a, **k: pytest.fail("a refused entry never goes out"))
     out = engine.approve_play(p.id, operator="autopilot")
-    assert not out["ok"] and out["reason"] == "the spread is too dear to cross"
+    assert not out["ok"] and out["reason"] == "the spread is too dear to cross" and not out["unread"]
     look = engine.repo.get_play(p.id)["evidence"]["last_look"]
     assert (look["by"], look["why"], look["bid"], look["ask"], look["spread_bps"]) == (
         "autopilot", "the spread is too dear to cross", 99.9, 100.1, 20.0)

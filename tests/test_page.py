@@ -294,3 +294,20 @@ def test_the_quit_dialog_and_banner_say_an_entry_sent_before_the_start_is_looked
     assert "still looking at the broker for the entry order sent before it last connected (AAA)" in out["dialog"]
     assert "looking" not in out["plain"]
     assert "cancelling an entry order (BBB) and looking for an entry order (AAA)" in out["banner"]
+
+
+# ---- the Strategies panel ------------------------------------------------------------------------ #
+def test_a_replay_in_progress_leaves_a_weight_being_typed_alone(page):
+    out = page("""
+        const { S } = await load("state.js"), { onReplayEvent } = await load("strategies.js");
+        const { openDrawer } = await load("ui.js");
+        S.state = { autopilot: {} }; S.strategies = [];
+        openDrawer("strategies", "Strategies", "");
+        await onReplayEvent("replay.started", { ok: true });
+        const body = el("#drawer-body"), drawn = body.innerHTML;
+        body.innerHTML = "a weight is being typed";
+        await onReplayEvent("replay.progress", { stage: "day trades", done: 3, total: 40 });
+        return { drawn, kept: body.innerHTML, progress: el("#replay-progress").textContent };
+    """)
+    assert 'id="replay-progress"' in out["drawn"]
+    assert out["kept"] == "a weight is being typed" and out["progress"] == "day trades 3/40…"

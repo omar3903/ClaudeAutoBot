@@ -1,8 +1,10 @@
 """Daily candles for the whole universe, kept on disk and topped up incrementally.
 
-A stock's past daily bars never change, so each symbol is downloaded in full
-once (a year of history) and afterwards only the sessions it's missing - one
-small request per symbol per trading day, and none when it's already current.
+A stock's past daily bars change only when it splits, so each symbol is downloaded
+in full once (a year of history) and afterwards only the sessions it's missing - one
+small request per symbol per trading day, and none when it's already current. IBKR
+restates every earlier price and volume at a split; each top-up overlaps what is stored,
+which shows it, and the stored sessions are put on the new scale (joined).
 Only completed sessions are stored; today's partial bar is built from intraday
 candles when a strategy needs it.
 
@@ -21,6 +23,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Iterable, Optional
 
+import numpy as np
 import pandas as pd
 
 log = logging.getLogger(__name__)
@@ -28,6 +31,9 @@ log = logging.getLogger(__name__)
 FULL_HISTORY = "1 Y"
 KEEP_SESSIONS = 300           # enough for a 200-day average and a 52-week range
 _FRAMES_IN_MEMORY = 800       # the hot list, the buffers and the swing leaders
+#: after this many days away the whole year is asked for again: a request costs the same whatever it covers
+_ANEW_DAYS = 30
+_PRICES = ["open", "high", "low", "close"]
 #: a stock symbol as IBKR writes it ("AAA", "BBB B"). Only these name a candle file: a symbol can
 #: come from outside data (an insider filing), and one holding a drive letter or backslashes would
 #: point the read at a file elsewhere - and reading a pickle runs whatever code it carries.
@@ -41,6 +47,29 @@ def symbol_path(directory: Path, symbol: str, suffix: str) -> Path:
     if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol):
         raise ValueError(f"not a stock symbol: {symbol!r}")
     return directory / f"{symbol.replace(' ', '_')}{suffix}"
+
+
+def rescaled(frame: pd.DataFrame, factor) -> pd.DataFrame:
+    """Candles with every price times ``factor`` (one number, or one per candle) and the volume divided by it."""
+    out = frame.copy()
+    out[_PRICES] = out[_PRICES].mul(factor, axis=0)
+    out["volume"] = out["volume"] / factor
+    return out
+
+
+def joined(old: Optional[pd.DataFrame], new: pd.DataFrame) -> pd.DataFrame:
+    """The ``old`` daily candles with the ``new`` ones added; the new one counts where both have a session.
+    When the first two sessions they share have closes apart by the same factor, the stock has split since
+    the old ones were downloaded, and the sessions before those are put on the new scale."""
+    if old is None:
+        old = new.iloc[:0]
+    both = old.index.intersection(new.index)[:2]
+    ratio = (new.loc[both, "close"] / old.loc[both, "close"]).to_numpy(dtype=float)
+    if (len(both) == 2 and np.isfinite(ratio).all() and (ratio > 0).all()
+            and abs(np.log(ratio[0])) > 0.04 and abs(np.log(ratio[1] / ratio[0])) < 0.02):
+        old = rescaled(old, float(ratio.mean()))
+    added = pd.concat([old, new]) if len(old) else new
+    return added[~added.index.duplicated(keep="last")].sort_index()
 
 
 class DailyBarStore:
@@ -84,14 +113,12 @@ class DailyBarStore:
         if last >= through:
             return None
         gap_days = (through - last).days
-        return self.full_history if gap_days > 250 else f"{gap_days + 3} D"
+        return self.full_history if gap_days > _ANEW_DAYS else f"{gap_days + 3} D"
 
     def merge(self, symbol: str, bars: pd.DataFrame, through: dt.date) -> pd.DataFrame:
         """Add freshly downloaded bars (dropping any session after ``through``) and save."""
         new = bars[bars.index.date <= through]
-        old = self.frame(symbol)
-        combined = new if old is None else pd.concat([old, new])
-        combined = combined[~combined.index.duplicated(keep="last")].sort_index().tail(self.keep_sessions)
+        combined = joined(self.frame(symbol), new).tail(self.keep_sessions)
         try:
             path = self._path(symbol)
         except ValueError:

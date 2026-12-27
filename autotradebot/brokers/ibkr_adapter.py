@@ -234,7 +234,9 @@ class IbkrBroker(BrokerAdapter):
     #: 700 requests, none refused); 32 timed out
     HISTORY_CONCURRENCY = 12
     DETAILS_CONCURRENCY = 16
-    #: waits between reconnect attempts: quick at first - a Gateway restart takes a minute or two - then every 2 min
+    #: how often a Gateway that is away is looked for: a look at its port costs nothing and asks IBKR nothing
+    PORT_LOOK_S = 5
+    #: waits between connects that failed once it answers (it may still be loading the account), then every 2 min
     RECONNECT_DELAYS_S = (5, 10, 15, 30, 30, 60, 60, 120)
     #: how long IB Gateway may stay up without IBKR's servers before its socket is dropped and made again
     SERVER_OUTAGE_RECONNECT_S = 600.0
@@ -611,15 +613,17 @@ class IbkrBroker(BrokerAdapter):
                     log.warning("IBKR: the Gateway session isn't usable - dropping it and connecting again")
                     self._servers_lost_at, self._servers_lost_code = None, 0
                     self._drop_socket()
-                if port_is_open(self.host, self.port, timeout=2):
-                    try:
-                        self._do_connect()
-                        log.info("IBKR reconnected")
-                        return
-                    except Exception as e:  # noqa: BLE001
-                        if isinstance(e, WrongAccount) and self._last_error != f"reconnect: {e}":
-                            log.warning("IBKR: %s", e)           # once, not at every retry
-                        self._last_error = f"reconnect: {e}"
+                if not port_is_open(self.host, self.port, timeout=2):
+                    time.sleep(self.PORT_LOOK_S)
+                    continue
+                try:
+                    self._do_connect()
+                    log.info("IBKR reconnected")
+                    return
+                except Exception as e:  # noqa: BLE001
+                    if isinstance(e, WrongAccount) and self._last_error != f"reconnect: {e}":
+                        log.warning("IBKR: %s", e)           # once, not at every retry
+                    self._last_error = f"reconnect: {e}"
                 time.sleep(self.RECONNECT_DELAYS_S[min(attempt, len(self.RECONNECT_DELAYS_S) - 1)])
                 attempt += 1
         finally:
@@ -1734,12 +1738,6 @@ def _commission(report: Any) -> float:
     return x if abs(x) < 1e300 else 0.0
 
 
-def _price(v: Any) -> float:
-    """IBKR marks a missing price as NaN or -1."""
-    x = _num(v)
-    return x if x > 0 else 0.0
-
-
 def _default_fx(currency: str) -> Optional[float]:
     from ..data.fx import usd_per
 
@@ -1756,7 +1754,8 @@ _ORDER_TYPES = {"LMT": "LIMIT", "MKT": "MARKET", "STP": "STOP", "STP LMT": "STOP
 
 
 def _price(value) -> Optional[float]:
-    """An order's price, or None where IBKR leaves it unset (zero, or its huge "unset" number)."""
+    """A price of an order or a quote, or None where IBKR has none: unset is zero or its huge "unset" number, and a
+    price it doesn't have is NaN or -1."""
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -1782,7 +1781,7 @@ def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
         when = dt.datetime.now(dt.timezone.utc)
     elif when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
-    return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume),
+    return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume) or 0.0,
                  ts=when, source=source, made_up=made_up)
 
 

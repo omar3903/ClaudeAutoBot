@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from ..data.fundamentals import Financials
-from .enterprise_value import enterprise_value
+from .enterprise_value import enterprise_value, equity_value
 from .projections import project_series
 
 
@@ -224,9 +224,7 @@ def dcf_fair_value(fin: Financials, inp: DcfInputs) -> DcfResult:
     def _price(pv_tv: float) -> float:
         if math.isnan(pv_tv):
             return math.nan
-        ev = pv_explicit + pv_tv
-        equity = ev - net_debt - fin.minority_interest - fin.preferred_equity
-        return equity / shares if shares > 0 else math.nan
+        return equity_value(pv_explicit + pv_tv, fin) / shares if shares > 0 else math.nan
 
     r.ev_multiple = pv_explicit + r.pv_tv_multiple
     r.ev_perpetuity = pv_explicit + r.pv_tv_perpetuity

@@ -85,7 +85,7 @@ function sourcesHTML(d) {
           `${d.calendar.reports.toLocaleString()} reports kept · every ${num(d.calendar.hours, 0)} h`)}
       ${lag ? card("Insiders filed", `${num(lag.median_days, lag.median_days % 1 ? 1 : 0)} business day${lag.median_days === 1 ? "" : "s"}`, `median after the trade · ${Math.round(lag.on_time * 100)}% within SEC's 2 days`) : ""}
     </div>
-    ${errors.length ? `<ul class="warnings">${errors.map(([what, e]) => `<li>The last ${escapeHtml(what)} check failed: ${escapeHtml(e)}</li>`).join("")}</ul>` : ""}
+    ${errors.length ? `<ul class="warnings">${errors.map(([what, e]) => `<li>The last ${escapeHtml(what)} check had a problem: ${escapeHtml(e)}</li>`).join("")}</ul>` : ""}
     <p class="muted small">How they count: unusual insider buying adds up to ${signed(d.boosts.insider_buying)} to a long play's score and
       takes as much from a short; unusual selling takes up to ${num(d.boosts.insider_selling, 2)} from a long; the news moves a play by up to
       ${num(d.boosts.news, 2)} either way once ${d.boosts.min_headlines}+ headlines are scored. ${strategies}

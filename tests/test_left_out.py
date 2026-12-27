@@ -8,12 +8,15 @@ import datetime as dt
 import os
 
 import pytest
+from sqlalchemy import update
 
 import fakes
 from test_journal import DAY, _review, _trade
 from autotradebot.core.enums import Side, StrategyKind, Timeframe
 from autotradebot.core.models import Play
 from autotradebot.engine import TradingEngine
+from autotradebot.persistence.db import session_scope
+from autotradebot.persistence.models_orm import Trade
 from autotradebot.persistence.repository import Repository
 from autotradebot.research.dataset import live_rows
 from autotradebot.research.journal import closed_stats, counted, live_records, without_left_out
@@ -85,6 +88,45 @@ def test_the_pl_summary_leaves_the_marked_records_out_of_its_statistics_and_says
 
     repo.set_trade_excluded(won, False)
     assert repo.pnl_summary() == whole
+
+
+def test_the_pl_summary_is_worked_out_again_only_when_something_it_is_made_from_changed(own_db, monkeypatch):
+    """Every snapshot asks for it, and beside a running scan reading every closed trade again took a second."""
+    repo, worked = own_db, []
+    won = _closed(repo, "AAA", 104.0)
+    real = repo._pnl_summary
+    monkeypatch.setattr(repo, "_pnl_summary", lambda venue=None: worked.append(venue) or real(venue))
+
+    def an_hour_passes():
+        with session_scope() as s:
+            s.execute(update(Trade).values(updated_at=dt.datetime.utcnow() - dt.timedelta(hours=1)))
+
+    def works_it_out(times, **kw):
+        worked.clear()
+        for _ in range(3):
+            got = repo.pnl_summary(**kw)
+        assert len(worked) == times
+        return got
+
+    works_it_out(3)                                                            # one just closed: read each time
+    an_hour_passes()
+    first = works_it_out(1)
+    first["by_type"]["INTRADAY"]["closed"] = 99                                # what a caller does to it stays its own
+    assert works_it_out(0)["by_type"]["INTRADAY"]["closed"] == 1
+    works_it_out(1, venue="paper")                                             # another account's figures: their own
+    _closed(repo, "BBB", 99.0)
+    an_hour_passes()
+    assert works_it_out(1)["n_closed"] == 2
+    repo.set_trade_excluded(won, True)
+    an_hour_passes()
+    assert works_it_out(1)["n_closed"] == 1
+    repo.accounts["paper"] = "DU0000001"                                       # orders go to another account now
+    works_it_out(1)
+    repo.delete_trade(won)
+    assert works_it_out(1)["left_out"]["trades"] == 0
+    tomorrow = clock.now_ny() + dt.timedelta(days=5)
+    monkeypatch.setattr(clock, "now_ny", lambda *a, **k: tomorrow)
+    assert works_it_out(1)["realized_today"] == 0.0
 
 
 def test_the_trades_by_type_and_the_records_left_out_are_the_accounts_own(own_db):

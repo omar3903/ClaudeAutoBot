@@ -8,6 +8,7 @@ tz-aware DatetimeIndex. Pure pandas / numpy - no TA-Lib.
 from __future__ import annotations
 
 import math
+from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -24,13 +25,21 @@ def ema(s: pd.Series, length: int) -> pd.Series:
     return s.ewm(span=length, adjust=False, min_periods=length).mean()
 
 
+def _smooth(columns: dict, length: int) -> np.ndarray:
+    """Wilder's smoothing of several columns at once."""
+    return pd.DataFrame(columns).ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean().to_numpy()
+
+
 def rsi(close: pd.Series, length: int = 14) -> pd.Series:
     """Wilder's RSI."""
-    delta = close.diff()
-    up = delta.clip(lower=0.0).ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean()
-    down = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean()
-    out = 100.0 - 100.0 / (1.0 + up / down.replace(0.0, np.nan))
-    return out.fillna(100.0).where(down != 0, 100.0)
+    x = close.to_numpy(float)
+    delta = np.full(len(x), np.nan)
+    delta[1:] = x[1:] - x[:-1]
+    s = _smooth({"up": np.clip(delta, 0.0, None), "down": -np.clip(delta, None, 0.0)}, length)
+    up, down = s[:, 0], s[:, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = 100.0 - 100.0 / (1.0 + up / np.where(down == 0, np.nan, down))
+    return pd.Series(np.where((down == 0) | np.isnan(out), 100.0, out), index=close.index, name=close.name)
 
 
 def macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
@@ -41,9 +50,10 @@ def macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> p
 
 # ---- range and volatility -------------------------------------------------- #
 def true_range(df: pd.DataFrame) -> pd.Series:
-    prev_close = df["close"].shift(1)
-    return pd.concat([df["high"] - df["low"], (df["high"] - prev_close).abs(),
-                      (df["low"] - prev_close).abs()], axis=1).max(axis=1)
+    high, low, close = (df[c].to_numpy(float) for c in ("high", "low", "close"))
+    prev = np.full(len(close), np.nan)
+    prev[1:] = close[:-1]
+    return pd.Series(np.fmax(high - low, np.fmax(np.abs(high - prev), np.abs(low - prev))), index=df.index)
 
 
 def atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
@@ -65,17 +75,17 @@ def keltner(df: pd.DataFrame, length: int = 20, mult: float = 1.5, atr_len: int 
 
 
 def adx(df: pd.DataFrame, length: int = 14) -> pd.DataFrame:
-    up, down = df["high"].diff(), -df["low"].diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-
-    def smooth(s: pd.Series) -> pd.Series:
-        return s.ewm(alpha=1.0 / length, adjust=False, min_periods=length).mean()
-
-    tr = smooth(true_range(df)).replace(0.0, np.nan)
-    plus_di, minus_di = 100.0 * smooth(plus_dm) / tr, 100.0 * smooth(minus_dm) / tr
-    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)
-    return pd.DataFrame({"adx": smooth(dx), "plus_di": plus_di, "minus_di": minus_di})
+    high, low = df["high"].to_numpy(float), df["low"].to_numpy(float)
+    up, down = np.full(len(high), np.nan), np.full(len(low), np.nan)
+    up[1:], down[1:] = high[1:] - high[:-1], low[:-1] - low[1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = _smooth({"plus": np.where((up > down) & (up > 0), up, 0.0),
+                     "minus": np.where((down > up) & (down > 0), down, 0.0), "tr": true_range(df).to_numpy()}, length)
+        tr = np.where(s[:, 2] == 0, np.nan, s[:, 2])
+        plus_di, minus_di = 100.0 * s[:, 0] / tr, 100.0 * s[:, 1] / tr
+        total = np.where(plus_di + minus_di == 0, np.nan, plus_di + minus_di)
+        dx = 100.0 * np.abs(plus_di - minus_di) / total
+    return pd.DataFrame({"adx": _smooth({"dx": dx}, length)[:, 0], "plus_di": plus_di, "minus_di": minus_di}, index=df.index)
 
 
 def beta(asset_close: pd.Series, market_close: pd.Series, sessions: int = 252) -> float:
@@ -89,21 +99,26 @@ def beta(asset_close: pd.Series, market_close: pd.Series, sessions: int = 252) -
 
 
 # ---- intraday -------------------------------------------------------------- #
+def _ny_clock(index: pd.DatetimeIndex) -> Tuple[np.ndarray, np.ndarray]:
+    """Each bar's New York day and minute of the day, as numbers (index.date builds a Python object per bar)."""
+    local = index.tz_convert(_NY).tz_localize(None).to_numpy()
+    day = local.astype("datetime64[D]")
+    return day.astype(np.int64), (local - day).astype("timedelta64[m]").astype(np.int64)
+
+
 def session_vwap(df: pd.DataFrame) -> pd.Series:
     """Volume-weighted average price, reset at each session."""
     typical = (df["high"] + df["low"] + df["close"]) / 3.0
-    day = df.index.tz_convert(_NY).date
+    day, _ = _ny_clock(df.index)
     pv = (typical * df["volume"]).groupby(day).cumsum()
-    volume = df["volume"].groupby(day).cumsum().replace(0.0, np.nan)
-    return pv / volume
+    volume = df["volume"].groupby(day).cumsum()
+    return pv / volume.where(volume != 0.0)
 
 
 def opening_range(df: pd.DataFrame, minutes: int = 15) -> pd.DataFrame:
     """Each session's first-``minutes`` high and low, aligned to every bar."""
-    ny = df.index.tz_convert(_NY)
-    since_open = (ny.hour - 9) * 60 + (ny.minute - 30)
-    in_range = (since_open >= 0) & (since_open < minutes)
-    day = ny.date
+    day, minute = _ny_clock(df.index)
+    in_range = (minute >= 570) & (minute < 570 + minutes)
     return pd.DataFrame({
         "or_high": df["high"].where(in_range).groupby(day).transform("max").ffill(),
         "or_low": df["low"].where(in_range).groupby(day).transform("min").ffill(),
@@ -118,9 +133,7 @@ def rel_volume_intraday(intraday: pd.DataFrame, lookback_days: int = 20) -> floa
     seconds since it began, so both sides are measured through today's last closed candle - today's
     closed candles against each earlier session's candles up to the same start. Counting it would
     read a normal stock as quiet just after every close."""
-    ny = intraday.index.tz_convert(_NY)
-    day = np.asarray(ny.date)
-    minute = np.asarray(ny.hour * 60 + ny.minute)
+    day, minute = _ny_clock(intraday.index)
     volume = intraday["volume"].to_numpy(dtype=float)
     today = day == day[-1]
     today[-1] = False                       # the candle still printing

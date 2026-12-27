@@ -133,10 +133,10 @@ class CapitalOps:
         self._settings_changed()
         state = self.capital_state()
         self._publish("capital.updated", capital=state)
-        note = (f"New positions are now {value:g} times the usual size" if value > 0 else
-                "New positions are now sized at nothing - no entries until the factor is above 0")
-        return {"ok": True, "capital": state,
-                "note": note + ". The caps on open risk, per stock, liquidity and buying power still hold."}
+        note = (f"New positions now take {value:g} times the usual risk, up to the caps. The Max % per position is "
+                "the one that sizes most day trades, so those may not change." if value > 0 else
+                "New positions are now sized at nothing - no entries until the factor is above 0.")
+        return {"ok": True, "capital": state, "note": note}
 
     def set_max_position_pct(self, pct: Any) -> Dict[str, Any]:
         """The most one position may hold, 1-100% of the account's value, or of the amount set as trading capital
@@ -230,10 +230,6 @@ class CapitalOps:
         state = self.capital_state()
         self._publish("capital.updated", capital=state)
         return {"ok": True, "capital": state, "note": note + self._over_share_note(state)}
-
-    def _resize_plays(self) -> None:
-        self._size_plays([p for p in self.board.plays.values() if p.status not in _ACTED_ON])
-        self._publish_plays()
 
     def _size_plays(self, plays: Iterable[Play]) -> None:
         """Suggested sizes for plays on the board, each against its own share of the trading capital and what's left

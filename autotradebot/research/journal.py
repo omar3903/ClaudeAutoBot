@@ -394,9 +394,10 @@ def _ny(stamp: Any) -> Optional[pd.Timestamp]:
 
 def _offered_at(row: Mapping[str, Any], seen_at: pd.Timestamp) -> pd.Timestamp:
     """When a play row was on the board with the values it holds. A row keeps the values of the last scan
-    that wrote it, and a scan's plays reach the board only when it finishes - a wide scan takes minutes -
-    so the later of the setup's first sighting and that finish (the first sighting alone when the scan
-    wasn't recorded). A row that was sent holds what it was sent on, so it starts when it went out."""
+    that wrote it, and a scan's plays reach the board only when it finishes - a wide scan's with their
+    chunk, each a scan of its own on record - so the later of the setup's first sighting and that finish
+    (the first sighting alone when the scan wasn't recorded). A row that was sent holds what it was sent
+    on, so it starts when it went out."""
     later = [_ny(row.get("scan_finished_at"))]
     if _sent(row):
         later.append(_ny(((row.get("evidence") or {}).get("at_entry") or {}).get("at")))
@@ -830,6 +831,13 @@ def build_review(day: dt.date, *, trades: Sequence[Mapping[str, Any]], plays: Se
     strategies = strategy_table(live_records(rolling), replay_records, evidence, titles)
     fills = execution_quality(rolling, settings.slippage_bps + settings.commission_bps)
     notes = lessons(day_stats, mistakes, shadows, strategies, regime, titles, breakeven_at_r)
+    refused = [(str(r.get("at")), p["symbol"], r.get("reason")) for p in plays
+               if (r := (p.get("evidence") or {}).get("autopilot_refused")) and p.get("id") not in booked]
+    if refused:
+        _, symbol, reason = max(refused, key=lambda row: row[0])
+        many = "1 play" if len(refused) == 1 else f"{len(refused)} plays"
+        notes.append(f"{many} passed Autopilot's checks and got no order: refused at the last look before it. "
+                     f"The last, {symbol}: {reason}.")
     if fills.get("latency_note"):
         notes.append(fills["latency_note"])
     if entered:

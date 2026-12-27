@@ -99,6 +99,7 @@ class SignalService:
                                         lambda url: self.sec.text(url, timeout=PAGE_TIMEOUT_S), now=now)
         self.book.set_earnings(self.calendar.by_symbol())
         self.report: Dict[str, Any] = {"insiders": {}, "news": {}, "calendar": {}, "errors": {}}
+        self._misses: List[str] = []             # the requests of the check now running that got no usable answer
 
     # ---- the loop ------------------------------------------------------------ #
     def run(self, stop: threading.Event) -> None:
@@ -137,12 +138,22 @@ class SignalService:
         return {"ok": True, "note": "Checking the insider filings and the news now - the page updates when it's done."}
 
     def _safely(self, what: str, step: Callable[[], Any]) -> None:
+        self._misses, note = [], ""
         try:
             step()
-            self.report["errors"].pop(what, None)
+            if self._misses:
+                note = f"{len(self._misses)} request(s) without an answer, the last one: {self._misses[-1]}"
         except Exception as e:  # noqa: BLE001
-            log.warning("signals: the %s check failed: %s", what, e)
-            self.report["errors"][what] = f"{type(e).__name__}: {e}"
+            note = f"{type(e).__name__}: {e}"
+        if not note:
+            self.report["errors"].pop(what, None)
+            return
+        if what not in self.report["errors"]:            # once, until the check works again
+            log.warning("signals: the %s check had a problem: %s", what, note)
+        self.report["errors"][what] = note
+
+    def _miss(self, what: str, error: Exception) -> None:
+        self._misses.append(f"{what} - {type(error).__name__}: {error}")
 
     def _stopping(self) -> bool:
         return self._stop is not None and self._stop.is_set()
@@ -169,8 +180,10 @@ class SignalService:
             try:
                 batch = latest_filings(self.sec.content(LATEST_URL.format(form="4", start=page * FEED_PAGE)))
             except Exception as e:  # noqa: BLE001
-                log.debug("SEC live feed page %d: %s", page, e)
+                self._miss(f"SEC live feed page {page}", e)
                 break
+            if page == 0 and not batch:                  # the feed always lists filings
+                self._miss("SEC live feed", ValueError("no filings in the answer"))
             form4s = [ref for ref in batch if ref.form == "4"]
             refs += form4s
             if not batch or len(self.store.unread(form4s)) < len(form4s):
@@ -284,7 +297,9 @@ class SignalService:
         now = self._now()
         since = now - dt.timedelta(days=self.cfg.news_lookback_days)
         symbols = list(dict.fromkeys([*self._watched(), *self.book.unusual_buying_symbols()]))[:MAX_WATCHED]
-        items = self._ibkr_news(symbols, since) + self._filings(symbols, since) + self._finnhub(symbols, since)
+        read: set = set()                                # the stocks at least one source answered for
+        items = (self._ibkr_news(symbols, since, read=read) + self._filings(symbols, since, read)
+                 + self._finnhub(symbols, since, read))
         new = self.store.save_news(items)
         scored = self._score_headlines()
         for signals in self.book.all():
@@ -295,6 +310,8 @@ class SignalService:
             rows = self.store.news([symbol], since)
             filings = [r for r in rows if r["kind"] == "filing" and is_material(r["items"])]
             self.book.set_news(symbol, symbol_sentiment(rows, now), filings[:5])
+            if not rows and symbol not in read:
+                continue                                 # nobody answered: its news isn't known, which isn't "no news"
             stories[symbol] = [{"at": r["published_at"], "kind": r["kind"], "headline": r["headline"],
                                 "source": r["provider"] or r["source"]}
                                for r in rows if r["kind"] != "filing" or is_material(r["items"])]
@@ -334,12 +351,14 @@ class SignalService:
         self.bus.publish("signals.updated", report=self.report["calendar"])
 
     def _ibkr_news(self, symbols: List[str], since: dt.datetime, until: Optional[dt.datetime] = None,
-                   per_symbol: int = 10) -> List[NewsItem]:
+                   per_symbol: int = 10, read: Optional[set] = None) -> List[NewsItem]:
         source = self._news_source()
         if source is None or not hasattr(source, "news_headlines") or not symbols:
             return []
         items: List[NewsItem] = []
         found = source.news_headlines(self._con_ids(symbols), since=since, until=until, per_symbol=per_symbol)
+        if read is not None:
+            read |= set(found)
         for symbol, rows in found.items():
             for when, provider, article, raw in rows:
                 headline, kind = ibkr_headline(raw)
@@ -348,7 +367,7 @@ class SignalService:
                                           published_at=_utc(when), kind=kind, ref=article))
         return items
 
-    def _filings(self, symbols: List[str], since: dt.datetime) -> List[NewsItem]:
+    def _filings(self, symbols: List[str], since: dt.datetime, read: Optional[set] = None) -> List[NewsItem]:
         ciks = self._company_ciks()
         items: List[NewsItem] = []
         for symbol in symbols:
@@ -357,11 +376,13 @@ class SignalService:
                 continue
             try:
                 items += eight_k_news(symbol, self.sec.json(SUBMISSIONS_URL.format(cik=cik)), since, self.accepted)
+                if read is not None:
+                    read.add(symbol)
             except Exception as e:  # noqa: BLE001
-                log.debug("SEC 8-K filings for %s: %s", symbol, e)
+                self._miss(f"SEC 8-K filings for {symbol}", e)
         return items
 
-    def _finnhub(self, symbols: List[str], since: dt.datetime) -> List[NewsItem]:
+    def _finnhub(self, symbols: List[str], since: dt.datetime, read: Optional[set] = None) -> List[NewsItem]:
         feed = FinnhubNews(self._finnhub_key())
         items: List[NewsItem] = []
         for symbol in symbols if feed.configured else []:
@@ -369,8 +390,10 @@ class SignalService:
                 break
             try:
                 items += feed.company_news(symbol, since.date(), self._today())
+                if read is not None:
+                    read.add(symbol)
             except Exception as e:  # noqa: BLE001
-                log.debug("Finnhub news for %s: %s", symbol, e)
+                self._miss(f"Finnhub news for {symbol}", e)
         return items
 
     def company_ciks(self) -> Dict[str, int]:
@@ -383,7 +406,7 @@ class SignalService:
             try:
                 self._ciks, self._ciks_on = company_tickers(self.sec.json(TICKERS_URL)), today
             except Exception as e:  # noqa: BLE001
-                log.debug("SEC ticker list: %s", e)
+                self._miss("SEC ticker list", e)
         return self._ciks
 
     def _score_headlines(self) -> int:

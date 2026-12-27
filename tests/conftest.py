@@ -4,6 +4,8 @@ so nothing in your own config.yaml changes how a test ends."""
 
 from __future__ import annotations
 
+import atexit
+import logging
 import os
 import shutil
 import tempfile
@@ -22,6 +24,15 @@ shutil.copy(os.path.join(os.path.dirname(__file__), "..", "config", "config.exam
 os.environ["OPEN_BROWSER_ON_START"] = "0"
 os.environ["PAPER_PERSIST"] = "0"
 os.environ["SIGNALS_ENABLED"] = "0"            # no test reaches SEC, IBKR news or Finnhub
+
+
+@atexit.register
+def _tidy() -> None:
+    from autotradebot.persistence.db import DB
+    logging.shutdown()                         # Windows keeps a file that is still open
+    if DB.engine is not None:
+        DB.engine.dispose()
+    shutil.rmtree(_RUN_DIR, ignore_errors=True)
 
 
 @pytest.fixture(scope="session", autouse=True)

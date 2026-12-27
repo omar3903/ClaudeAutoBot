@@ -187,6 +187,38 @@ def test_news_is_gathered_scored_and_summed_up_per_stock(tmp_path):
     assert service.report["news"]["new_stories"] == 3 and service.report["news"]["scored"] == 2
 
 
+def test_a_request_without_an_answer_is_told_and_isnt_no_news(tmp_path, caplog):
+    """The page said the check had worked, and a play said its stock had no news when nobody had answered."""
+    companies = {"0": {"cik_str": 631, "ticker": "SVCY"}, "1": {"cik_str": 632, "ticker": "SVCZ"}}
+    quiet = {"filings": {"recent": {}}}
+    sec = FakeSec({TICKERS_URL: companies, SUBMISSIONS_URL.format(cik=631): quiet})
+    book = SignalBook()
+    service = _service(sec, tmp_path, book, watched=lambda: ["SVCY", "SVCZ"])
+    for _ in range(2):
+        service._safely("news", service.poll_news)
+    assert book.news_reading("SVCY")["stories"] == [] and book.news_reading("SVCZ") is None
+    assert "1 request(s) without an answer, the last one: SEC 8-K filings for SVCZ" in service.report["errors"]["news"]
+    assert sum("check had a problem" in r.message for r in caplog.records) == 1                  # said once
+    # another source that did answer: IBKR has no headline about it, which is an answer
+    service._news_source = lambda: SimpleNamespace(news_headlines=lambda con_ids, **kw: {"SVCZ": []})
+    service._safely("news", service.poll_news)
+    assert book.news_reading("SVCZ")["stories"] == []
+    sec.pages[SUBMISSIONS_URL.format(cik=632)] = quiet
+    service._safely("news", service.poll_news)
+    assert "news" not in service.report["errors"]
+
+
+def test_a_live_feed_without_a_filing_is_told(tmp_path):
+    sec = FakeSec({TICKERS_URL: {}, daily_index_url(dt.date(2026, 9, 14)): "", LATEST_URL.format(form="4", start=0): _atom()})
+    service = _service(sec, tmp_path, SignalBook())
+    service._safely("insider filings", service.poll_insiders)
+    assert "no filings in the answer" in service.report["errors"]["insider filings"]
+    sec.pages[LATEST_URL.format(form="4", start=0)] = _atom((700, "0000000700-26-000001"), form="424B2")
+    sec.pages[LATEST_URL.format(form="4", start=100)] = _atom()                 # past the last page there are none
+    service._safely("insider filings", service.poll_insiders)
+    assert service.report["errors"] == {}
+
+
 def test_a_check_can_be_asked_for_while_the_signals_are_on(tmp_path):
     service = _service(FakeSec({}), tmp_path, SignalBook())
     service.cfg.enabled = False

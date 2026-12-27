@@ -52,6 +52,12 @@ def _pairs_as_marked(review: Dict[str, Any], marked: set) -> Dict[str, Any]:
             "lessons": [_pairs_sentence(rows) if line == said else line for line in review.get("lessons") or []]}
 
 
+def _unfollowed(review: Optional[Mapping[str, Any]]) -> bool:
+    """Whether a review says its plays not taken couldn't be followed: it was written while IB Gateway was away."""
+    shadows = (review or {}).get("shadows") or {}
+    return bool(shadows.get("note") and shadows.get("eligible"))
+
+
 class JournalOps:
     # ------------------------------------------------------------------ #
     #  The journal                                                       #
@@ -61,7 +67,7 @@ class JournalOps:
     #: how long after starting the review waits for IB Gateway, to follow the plays not taken
     JOURNAL_GATEWAY_WAIT_S = 600.0
 
-    #: how soon a session's movers are tried again when they couldn't be built (IB Gateway away)
+    #: how soon a session's movers, or the plays not taken, are tried again when IB Gateway was away
     MOVERS_RETRY_S = 900.0
 
     #: a mover's chart: daily candles before the session, and after it once they exist
@@ -89,13 +95,20 @@ class JournalOps:
             return
         review = self.journal.get(day)
         wants_movers = cfg.movers > 0 and not movers_built(review)
-        if review is not None and not wants_movers:
+        unfollowed = _unfollowed(review)
+        if review is not None and not wants_movers and not unfollowed:
             self._journal_checked = day
             return
-        if not self.md.attached and time.monotonic() - self._started_at < self.JOURNAL_GATEWAY_WAIT_S:
+        only_unfollowed = review is not None and not wants_movers
+        if not self.md.attached and (only_unfollowed
+                                     or time.monotonic() - self._started_at < self.JOURNAL_GATEWAY_WAIT_S):
             return
-        out = self.review_session(day) if review is None else self.add_movers(day)    # both read the candles first
-        if wants_movers and not movers_built(out.get("review")):
+        # both read the candles first. A review written while IB Gateway was away is built again once it is there:
+        # the plays not taken are followed then, and learned from
+        whole = review is None or (unfollowed and self.md.attached)
+        out = self.review_session(day) if whole else self.add_movers(day)
+        kept = out.get("review")
+        if (wants_movers and not movers_built(kept)) or _unfollowed(kept if kept is not None else review):
             self._movers_retry_at = time.monotonic() + self.MOVERS_RETRY_S
         else:
             self._journal_checked = day

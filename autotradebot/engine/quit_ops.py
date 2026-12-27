@@ -332,6 +332,8 @@ class QuitOps:
                 self._quit_looked = False
                 return
 
+            if self.on_shutdown is not None:
+                self._stop.set()                        # the app ends from here on: no scan, and no entry (_locked)
             state, self.quit_state = self.quit_state, None
             keeping = len(state.get("keeping") or ())
             note = ("All positions are closed." if not keeping else

@@ -193,6 +193,10 @@ class AutoPilot:
         #: the handled ids that were refusals a change of settings could lift (no room in the capital share,
         #: a size of zero, a last look that failed) - settings_changed() hands them back to the next pass
         self._refused: set[str] = set()
+        #: today's plays that passed every check here and were refused after it, by id: the stock and why
+        self._tried: Dict[str, str] = {}
+        #: the plays whose price couldn't be read at the last look, by id: when each is asked about again
+        self._ask_again: Dict[str, float] = {}
         self._count_by_kind: Dict[str, int] = {}   # today's entries, day trades and swing trades apart
         #: the entries counted today, by play id, with their kind: one that ends with nothing bought hands
         #: its slot back (entry_unfilled), once
@@ -603,6 +607,8 @@ class AutoPilot:
             self._open_loss, self._open_loss_note, self._open_loss_said = (float("-inf"), 0.0), "", ""
             self._acted.clear()
             self._refused.clear()
+            self._tried.clear()
+            self._ask_again.clear()
             self._last_reason.clear()
             # a new session: every play's first refusal is noted afresh
             self._first_noted.clear()
@@ -840,6 +846,8 @@ class AutoPilot:
         }
 
     # ---- the status strip under the dashboard's header ------------------- #
+    #: a play whose price couldn't be read at the last look is asked about again after this long
+    UNREAD_PRICE_S = 60.0
     #: the states Autopilot comes out of by itself later in the session - the ones the strip's text also
     #: says it trades at practice size, in a dry run, or skips the replay losers
     RESUMING = ("full", "closed", "kind-full", "late", "pacing", "taking")
@@ -858,6 +866,9 @@ class AutoPilot:
 
         def line(state: str, text: str, wait: float = 0.0) -> Dict[str, Any]:
             if state in self.RESUMING:
+                tried = list(self._tried.values())
+                if tried:
+                    text += f" · {len(tried)} tried and refused today, the last: {tried[-1]}"
                 text += " · dry run: it places nothing" if self.dry_run else ""
                 text += f" · unproven setups at practice size ({self._practice_note()})" if practice else ""
                 text += (" · skipping the replay losers: " + ", ".join(skipping)) if skipping else ""
@@ -912,6 +923,9 @@ class AutoPilot:
                             + "day and swing trades are switched off, in the Intraday / Swing filters or its own boxes")
             state = min((s for s, _ in waiting), key=("closed", "kind-full", "late").index)
             return line(state, why[:1].upper() + why[1:])
+        spent = self._ticked_setups_spent(opens)
+        if spent:
+            return line("full", f"No new entry: {spent}")
         rest = f" · {why}" if why else ""
         wait = min(self._next_entry_in(tf) for tf in free)
         if wait > 0:
@@ -920,6 +934,22 @@ class AutoPilot:
         kinds = " + ".join("day" if tf == DAY else "swing" for tf in free)
         return line("taking", f"Taking {kinds} trades - {len(opens)} of {self.max_auto_positions} positions, "
                     f"{self._count_today} of {cap} entries today{rest}")
+
+    def _ticked_setups_spent(self, opens: List[Dict[str, Any]]) -> str:
+        """Why none of the setups ticked under "Only these setups" can enter now: switched off in the Strategies
+        panel, or at positions per setup. "" while one of them can, and when none is ticked."""
+        scanned = getattr(getattr(self.engine, "scanner", None), "strategies", None)
+        on = {s.key for s in scanned} if scanned else None
+        why = []
+        for key in self.strategies:
+            held = sum(1 for t in opens if t.get("strategy") == key)
+            if on is not None and key not in on:
+                why.append(f"{key} is switched off in the Strategies panel")
+            elif held >= self.max_per_strategy:
+                why.append(f"{key} holds {held} of its {self.max_per_strategy} positions (positions per setup)")
+            else:
+                return ""
+        return "; ".join(why)
 
     def _practice_note(self) -> str:
         """What practice size comes to, in the engine's words (ResearchOps.practice_note)."""
@@ -1053,6 +1083,8 @@ class AutoPilot:
         row with how it stood then - its confidence, reward:risk, confirmations and noise flags - since the play is
         not looked at again until a setting changes: the row is how a review finds out why a setup that passed
         every check never became a trade."""
+        self._tried.pop(p.id, None)                   # the latest refusal comes last
+        self._tried[p.id] = f"{p.symbol} - {reason}"
         log.info("autopilot refused %s %s (%s) at the %s: %s", p.side.value, p.symbol, p.strategy, stage, reason)
         note = {"at": clock.now_ny().isoformat(timespec="seconds"), "stage": stage, "reason": reason,
                 "confidence": round(float(p.confidence), 3), "reward_risk": round(float(p.reward_risk), 2),
@@ -1154,6 +1186,8 @@ class AutoPilot:
         ordered = sorted(plays.values(), key=lambda p: getattr(p, "score", 0.0), reverse=True)
         for i, p in enumerate(ordered):
             if p.id in self._acted:
+                continue
+            if time.monotonic() < self._ask_again.get(p.id, 0.0):
                 continue
             if self._account_read() != here:
                 self._skip_pass(ordered[i:], self.UNREAD_ACCOUNT)
@@ -1270,6 +1304,7 @@ class AutoPilot:
             if out.get("ok") or out.get("sent_unknown"):
                 self._sent_today += 1
                 taken += 1
+                self._tried.pop(p.id, None)           # refused before for want of a price, and now sent
                 self._entries_at.append(time.monotonic())
                 self._auto_play_ids.add(p.id)
                 tid = out.get("trade_id") or getattr(p, "trade_id", None)
@@ -1296,6 +1331,12 @@ class AutoPilot:
                 self._refuse(p, "last_look", out.get("reason", "execution failed"))
                 if out.get("transient"):
                     self._acted.discard(p.id)         # the broker was gone for a moment: asked again on the next pass
+                    continue
+                if out.get("unread"):                 # no price for a moment: asked again in a while, and noted once
+                    self._acted.discard(p.id)
+                    self._ask_again[p.id] = time.monotonic() + self.UNREAD_PRICE_S
+                    if p.id not in self._tried:
+                        self._note_refusal(p, "last look", self._last_reason[p.id])
                     continue
                 self._refused.add(p.id)
                 self._note_refusal(p, "last look", self._last_reason[p.id])

@@ -246,5 +246,10 @@ def test_a_day_trade_sized_at_midday_risks_a_fraction_of_the_usual(monkeypatch):
     usual = size_play(_play(stop=90.0), _acct(100_000.0), RISK_CFG)         # $1,000 of risk at $10 a share
     smaller = size_play(_play(stop=90.0), _acct(100_000.0), cfg)
     assert usual.qty == 100 and smaller.qty == 60 and "Mid-day: a smaller size (Aziz)" in smaller.caps_hit
+    # a day trade's tight stop makes the per-position cap decide its size: that shrinks as well
+    tight = [size_play(_play(stop=99.0), _acct(100_000.0), c) for c in (RISK_CFG, cfg)]
+    assert [r.qty for r in tight] == [350, 210] and tight[1].notional <= 100_000.0 * 0.35 * 0.6
+    swing = size_play(_play(stop=99.0, tf=Timeframe.SWING), _acct(100_000.0), cfg)
+    assert swing.qty == 350
     monkeypatch.setattr(position_sizing.clock, "time_of_day", lambda now=None: "OPEN")
     assert size_play(_play(stop=90.0), _acct(100_000.0), cfg).qty == 100

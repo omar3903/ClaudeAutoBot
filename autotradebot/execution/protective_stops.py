@@ -271,6 +271,7 @@ class ProtectiveStops:
         self._group_seq = getattr(self, "_group_seq", 0)
         self._swept_at = 0.0
         self._cancels_sent: Dict[str, float] = {}   # order id -> when a stand-down first asked the broker to cancel it
+        self._replacing: set = set()                # trades whose stop the app cancels to place it afresh (_rebuild)
         #: trades whose resting orders an exit (or a rebuild) is standing down right now - the order sync leaves
         #: them alone meanwhile; a manual close or a quit can run beside it on another thread (_claim_resting)
         self._standing_down: set = set()
@@ -807,6 +808,7 @@ class ProtectiveStops:
         trades = [t for t in records if not t.get("pair_id")]
         open_ids = {t["id"] for t in trades + away if not t.get("pair_id")}
         self._cut &= open_ids
+        self._replacing &= open_ids
         for tid in [k for k in self._cut_said if k not in open_ids]:
             del self._cut_said[tid]
         for book in (self._stops, self._targets):
@@ -1148,13 +1150,16 @@ class ProtectiveStops:
             return
         size, why, arriving = self._coverable(t, qty, working)
         if size <= 0:
+            now = time.monotonic()
+            bare_s = now - self._bare_since.get(tid, now)
+            if bare_s < self.SHARES_RETRY_S and tid not in self._cut_said:
+                return                                   # the account hears of a fill a moment late: look next pass
             if tid in self._cut_said:
                 self._stop_notes[tid] = why              # the dashboard has heard that its stop was let go
             else:
                 self._note_once(tid, why)
             # a fill the account may only be about to show, whole or in pieces: look again soon
-            now = time.monotonic()
-            arriving = arriving or now - self._bare_since.get(tid, now) < self.SHARES_LAND_S
+            arriving = arriving or bare_s < self.SHARES_LAND_S
             self._stop_retry[tid] = now + (self.SHARES_RETRY_S if arriving else self.STOP_RETRY_S)
             return
         if size < qty - 1e-9:
@@ -1452,8 +1457,13 @@ class ProtectiveStops:
             if tid in self.pending_exit_trade_ids():
                 return False                             # an exit came and went since the pass began: it is the exit's
             gone = {o.order_id for o in (self._stops.get(tid), self._targets.get(tid)) if o is not None}
-            if self._stand_down(tid, "stood down to be placed afresh") in ("filled", "busy"):
-                return False                             # booked, or not confirmed yet: look again next pass
+            stood = self._stand_down(tid, "stood down to be placed afresh")
+            if stood == "busy":
+                self._replacing.add(tid)                 # the cancel lands later: no stop lost then (_lose)
+                return False
+            self._replacing.discard(tid)
+            if stood == "filled":
+                return False
             fresh = self.repo.get_trade(tid)
             if not fresh or fresh.get("status") == "CLOSED":
                 return False
@@ -1557,6 +1567,9 @@ class ProtectiveStops:
             # the app works the target itself meanwhile - nothing is unprotected, so this is no alarm
             self._target_retry[o.trade_id] = now + self.TARGET_RETRY_S
             log.info("the target order for %s is gone (%s)", o.symbol, why)
+            return
+        if o.trade_id in self._replacing and self._cancels_sent.pop(o.order_id, None) is not None:
+            self._replacing.discard(o.trade_id)          # the app's own cancel, confirmed late: placed afresh now
             return
         if o.group and o.group != "adopted" and now - o.moved_at < self.REFUSED_WITHIN_S:
             self._refused_pair(o.trade_id, o.symbol, why)

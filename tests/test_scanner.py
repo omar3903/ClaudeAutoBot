@@ -5,6 +5,7 @@ them: heat, today's candle, the listings directory and SEC financials."""
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import math
 import time
@@ -24,12 +25,13 @@ from autotradebot.data.market_data import MarketData
 from autotradebot.data.sec_edgar import SecEdgarFundamentals, annual_series, financials_from_facts, sec_ticker
 from autotradebot.data.sectors import SECTORS, sector_from_ibkr
 from autotradebot.data.symbols import SymbolMaster
-from autotradebot.scanner import evaluator, schedule
+from autotradebot.scanner import evaluator, scanner as scanner_module, schedule
 from autotradebot.scanner.evaluator import (evaluate, last_session, median_volume, prev_close, prev_close_known,
                                             stale_daily, with_today)
 from autotradebot.scanner.heat import daily_metrics, intraday_metrics, liquid, rank_by_daily_heat
 from autotradebot.scanner.scanner import BENCHMARK, Scanner
 from autotradebot.scanner.schedule import ScanSettings
+from autotradebot.signals.book import SignalBook
 from autotradebot.strategies.registry import build_strategies
 from autotradebot.util import clock
 
@@ -80,6 +82,48 @@ def test_a_cycle_scans_the_hot_list_and_the_next_buffer_names(scanner, monkeypat
 
     fast = scanner.run_cycle(fast=True)
     assert set(fast.symbols) == set(wl.hot_symbols()) and not fast.decisions
+
+
+def test_a_stock_whose_candles_didnt_come_isnt_one_the_cycle_looked_at(scanner, monkeypatch):
+    """Else its play leaves the board as if the setup had ended, its confirmations with it."""
+    monkeypatch.setattr(clock, "is_market_open", lambda *a, **k: True)
+    scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
+    hot, whole = scanner.watchlist.hot_symbols(), scanner.md.intraday
+    for missing in (hot[:1], hot):                                             # one request timed out; none was answered
+        monkeypatch.setattr(scanner.md, "intraday", lambda symbols, con_ids, gone=missing: {
+            s: frame for s, frame in whole(symbols, con_ids).items() if s not in gone})
+        result = scanner.run_cycle(fast=True)
+        assert set(result.symbols) == set(hot) - set(missing)
+        assert (result.universe_size, result.scanned) == (6, 6 - len(missing))
+
+
+def test_a_stock_with_insider_buying_is_looked_at_once_and_keeps_its_day_plays(scanner, monkeypatch):
+    """A cycle runs its swing setups on yesterday's candles, and no day setup: naming it as looked at took its day
+    plays off the board, and running them at every cycle put its swing plays back at yesterday's price."""
+    monkeypatch.setattr(clock, "is_market_open", lambda *a, **k: True)
+    monkeypatch.setattr(Scanner, "SWING_LEADERS", 20)                          # the stocks the morning scan looks at itself
+    scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
+    ranked, hot = scanner.watchlist.ranked, scanner.watchlist.hot_symbols()
+    leader, early, late = next(s for s in ranked[:20] if s not in hot), *ranked[-2:]
+    buying, looked, real = [leader, early], [], scanner_module.evaluate
+    monkeypatch.setattr(SignalBook, "unusual_buying_symbols", lambda self: buying)
+    monkeypatch.setattr(scanner_module, "evaluate", lambda symbol, *a, **k: looked.append(symbol) or real(symbol, *a, **k))
+    scanner.signals = SignalBook()
+
+    def times():
+        return [looked.count(s) for s in (leader, early, late)]
+
+    assert set(scanner.run_cycle(fast=True).symbols) == set(hot)
+    assert times() == [0, 1, 0]                                                # the leader was looked at this morning
+    buying = [leader, early, late]                                             # a filing that came in since
+    scanner.run_cycle(fast=True)
+    scanner.run_cycle(fast=True)
+    assert times() == [0, 1, 1]
+    looked.clear()
+    scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))      # the next morning
+    assert times() == [1, 1, 1]
+    scanner.run_cycle(fast=True)
+    assert times() == [1, 1, 1]
 
 
 def test_the_wide_scan_looks_at_every_liquid_stock(scanner, monkeypatch):
@@ -133,15 +177,14 @@ class _EveryStock:
                      targets=[ctx.price * 1.03])]
 
 
-def test_the_wide_scan_hands_the_thread_over_between_its_chunks_and_leaves_newer_reads_to_the_check(scanner,
-                                                                                                    monkeypatch):
+def test_the_wide_scan_hands_over_each_chunks_plays_and_then_the_thread(scanner, monkeypatch):
     monkeypatch.setattr(clock, "is_market_open", lambda *a, **k: True)
     scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
     ranked = scanner.watchlist.ranked
     monkeypatch.setattr(scanner, "WIDE_CHUNK", 10)
     scanner.set_strategies([_EveryStock()])
     asked = len(scanner.md.source.requests)
-    pauses = []
+    pauses, parts = [], []
     skew = {"s": 0.0}
     monotonic = time.monotonic
     monkeypatch.setattr("autotradebot.scanner.scanner.time",
@@ -149,15 +192,19 @@ def test_the_wide_scan_hands_the_thread_over_between_its_chunks_and_leaves_newer
 
     def between():
         pauses.append({r[0] for r in scanner.md.source.requests[asked:] if r[0] != BENCHMARK})
+        assert len(parts) == len(pauses)                           # ...and has the chunk's plays before it
         skew["s"] += 100.0                                         # each check stepped aside for takes 100 s
-        # the first pause's check reads the first stock, which the sweep has read, and the last, which it hasn't yet
-        return [ranked[0], ranked[-1]] if len(pauses) == 1 else []
 
-    result = scanner.run_wide(between=between)
+    result = scanner.run_wide(between=between, found=parts.append)
     chunks = math.ceil(len(ranked) / 10)
     assert chunks >= 3 and pauses == [set(ranked[:10 * n]) for n in range(1, chunks)]     # between chunks only
-    assert result.scanned == len(ranked) and set(result.symbols) == set(ranked) - {ranked[0]}
-    assert {p.symbol for p in result.plays} == set(ranked) - {ranked[0]}           # the check's play on it stands
+    assert [p.symbols for p in parts] == [ranked[10 * n:10 * n + 10] for n in range(chunks)]    # the hottest first
+    assert len({p.run_id for p in parts} | {result.run_id}) == chunks + 1            # each on record as a scan
+    for part in parts:
+        assert part.kind == "wide" and part.started_at <= part.finished_at <= result.finished_at
+        assert {(p.symbol, p.scan_run_id) for p in part.plays} == {(s, part.run_id) for s in part.symbols}
+        assert all(p.sector for p in part.plays)
+    assert result.symbols == ranked and result.scanned == len(ranked) and len(result.plays) == len(ranked)
     # the checks are timed apart from the sweep's own setups, not in them as well
     assert result.timings["between_chunks"] == pytest.approx(100.0 * (chunks - 1), abs=1.0)
     assert 0 < result.timings["setups"] < 100.0
@@ -201,6 +248,20 @@ def test_the_gap_check_adopts_the_gappers_into_the_hot_list(scanner, monkeypatch
     # thin or small moves never count as gappers
     quiet = GapperMetrics("Q", 10.0, 10.5, 5.0, 1.0, 100.0, 1050.0, 10.6, 10.0)
     assert rank_gappers([quiet], 2.0, 50_000) == [] and rank_gappers([], 2.0, 50_000) == []
+
+
+def test_a_split_this_morning_is_not_taken_for_a_gap(scanner):
+    scanner.run_full(ScanSettings(hot_list_size=6, sector_queue_size=10))
+    [split, *_] = [c.symbol for q in scanner.watchlist.queues.values() for c in q]
+    # the store still holds last night's closes: ten times today's, as the stock split 10 for 1 this morning
+    was = scanner.md.bars.frame(split).copy()
+    was[["open", "high", "low", "close"]] *= 10.0
+    was["volume"] /= 10.0
+    scanner.md.bars._remember(split, was)
+    result = scanner.run_gappers()
+    assert split not in [g["symbol"] for g in result.gappers] and split not in scanner.watchlist.hot_symbols()
+    assert abs(scanner.premarket[split]["gap_pct"]) < 1.0
+    assert scanner.md.daily_frame(split)["close"].iloc[0] == pytest.approx(was["close"].iloc[0] / 10.0)
 
 
 def test_the_watch_tier_is_the_hot_list_then_kept_then_the_next_picks(scanner, monkeypatch):
@@ -576,7 +637,10 @@ def _facts():
             "EarningsPerShareDiluted": {"units": {"USD/shares": [_row(1.8, f"{FY}-12-31", f"{FY}-01-01")]}},
         },
         "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
-            {"val": 60.0, "accn": "0002"}, {"val": 40.0, "accn": "0002"}, {"val": 90.0, "accn": "0001"}]}}},
+            # an accession number starts with its sender's id: the older report, sent by an agent, has the higher one
+            {"val": 60.0, "accn": "0001", "filed": f"{FY + 1}-02-01"},
+            {"val": 40.0, "accn": "0001", "filed": f"{FY + 1}-02-01"},
+            {"val": 25.0, "accn": "0009", "filed": f"{FY - 6}-02-01"}]}}},
     }
 
 
@@ -599,6 +663,22 @@ def test_a_restatement_wins_and_quarters_are_ignored():
     assert annual_series(gaap, ["Revenues"], balance=False) == {dt.date(2025, 12, 31): 1010.0}
 
 
+def test_an_old_share_count_or_another_currency_is_not_used():
+    facts, today = _facts(), dt.date(FY + 1, 3, 1)
+    facts["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"] = [
+        {"val": 25.0, "accn": "0009", "filed": f"{FY - 6}-02-01"}]             # it stopped naming the count there
+    assert math.isnan(financials_from_facts("XYZ", facts, today).shares_out)
+    facts = _facts()
+    facts["us-gaap"]["Revenues"]["units"]["CNY"] = [_row(9900.0, f"{FY}-12-31", f"{FY}-01-01", filed=f"{FY + 1}-02-02")]
+    facts["us-gaap"]["NetIncomeLoss"]["units"] = {"CNY": facts["us-gaap"]["NetIncomeLoss"]["units"]["USD"]}
+    fin = financials_from_facts("XYZ", facts, today)
+    assert fin.revenue[-1] == 1400.0 and all(math.isnan(x) for x in fin.net_income)
+    for rows in (r for tag in facts["us-gaap"].values() for r in tag["units"].values()):
+        for row in rows:
+            row["form"] = "20-F"                                               # one share there may be several here
+    assert financials_from_facts("XYZ", facts, today) is None
+
+
 def test_stale_or_foreign_filers_give_nothing():
     assert financials_from_facts("OLD", _facts(), dt.date(FY + 3, 1, 1)) is None
     assert financials_from_facts("IFRS", {"ifrs-full": {}}, dt.date(FY + 1, 3, 1)) is None
@@ -616,3 +696,20 @@ def test_sec_answers_are_cached_on_disk(tmp_path):
     assert SecEdgarFundamentals(tmp_path, fetch_json=fetch).get("NOPE") is None
     cached = SecEdgarFundamentals(tmp_path, fetch_json=lambda url: pytest.fail("should come from the cache"))
     assert cached.get("XYZ").revenue == fin.revenue and cached.get("NOPE") is None
+    # a file written before the figures were read as they are now is read anew
+    doc = json.loads((tmp_path / "XYZ.json").read_text(encoding="utf-8"))
+    del doc["version"]
+    doc["financials"]["shares_out"] = 1.0
+    (tmp_path / "XYZ.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert SecEdgarFundamentals(tmp_path, fetch_json=fetch).get("XYZ").shares_out == 100.0
+
+
+def test_no_list_of_companies_is_not_no_statements(tmp_path):
+    """One failed download in the morning used to keep every stock asked about out for a week."""
+    def down(url):
+        raise TimeoutError
+
+    assert SecEdgarFundamentals(tmp_path, fetch_json=down).get("XYZ") is None
+    answers = {"0": {"ticker": "XYZ", "cik_str": 1234}}
+    up = SecEdgarFundamentals(tmp_path, fetch_json=lambda url: answers if url.endswith("tickers.json") else {"facts": _facts()})
+    assert up.get("XYZ").shares_out == 100.0

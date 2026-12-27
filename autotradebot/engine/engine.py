@@ -155,9 +155,12 @@ _Bars = Union[List[Tuple[dt.datetime, float, float]], _CandlesUnread]
 
 
 class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayStateOps):
-    #: retry the Gateway the switches want this often (longer after a failed connect)
-    CONNECT_RETRY_S = 15.0
-    CONNECT_RETRY_AFTER_FAIL_S = 60.0
+    #: look for the Gateway the switches want this often (less often after a failed connect: it answers a little
+    #: before it has loaded the account)
+    CONNECT_RETRY_S = 5.0
+    CONNECT_RETRY_AFTER_FAIL_S = 15.0
+    #: the account's value is saved this often while it can be read
+    ACCOUNT_SAVE_S = 300.0
     #: after a scan fails (usually: no Gateway yet), wait this long before the next scheduled one
     SCAN_RETRY_S = 60.0
     #: while quitting, re-send closes that haven't taken this often
@@ -166,6 +169,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     #: Longer than the minute an entry looked for after a restart takes: the executor leaves the broker's lists that
     #: long to reload after a connect (Executor.RESYNC_GRACE_S)
     QUIT_ENTRY_WAIT_S = 90.0
+    #: an exit asked for on the page that the broker keeps waiting is asked for again this many times, this far apart
+    EXIT_AGAIN_TRIES, EXIT_AGAIN_S = 4, 2.0
     WEIGHT_RANGE = (0.1, 3.0)
     BOARD_ROWS = 80
 
@@ -308,6 +313,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._gateway_late_on: Optional[dt.date] = None
         self._account: Optional[Account] = None
         self._account_broker: Optional[BrokerAdapter] = None    # the broker it was read from (account_is_current)
+        self._account_saved: Tuple[str, float] = ("", 0.0)       # the venue and when its value was last saved
         #: what open_losses_usd couldn't measure as it should on its last reading, in words ("" = nothing)
         self.open_losses_note: str = ""
         self._account_at = 0.0
@@ -884,9 +890,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "Close them, or let their automatic exits finish, before switching.")
 
     def _locked(self) -> Optional[str]:
-        """While quitting with positions open, only exits may happen."""
+        """While quitting with positions open, only exits may happen - and nothing once the quit is done: what is
+        bought before the process has ended would be left without a record or a stop."""
         if not self.quit_state:
-            return None
+            return "AutoTradeBot has shut down: nothing new is done any more." if self._stop.is_set() else None
         entries, n = self._entries_note(self._entries_left() or []), len(self._positions_here())
         if entries and not n:
             return f"Quitting: nothing else can change until it's done. {entries}"
@@ -1198,16 +1205,20 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 self.connections.refresh()
                 self._retry_connection()
                 self._watch_gateway()
-                if self._refresh_account():
+                read = self._refresh_account()
+                if read:
                     self._reconcile_if_due()
                 state = self.snapshot()
-                if self._account and self.account_is_current():
+                saved = (self._venue, time.monotonic())
+                if read and self.account_is_current() and (
+                        saved[0] != self._account_saved[0] or saved[1] - self._account_saved[1] >= self.ACCOUNT_SAVE_S):
+                    self._account_saved = saved
                     self.repo.snapshot_account(self._account, self._venue,
                                                realized_day=state["pnl"].get("realized_today", 0.0))
                 self._publish("account.snapshot", state=state)
             except Exception:  # noqa: BLE001
                 log.exception("snapshot failed")
-            self._snapshot_wake.wait(10.0 if self._autopilot_day_active() else 30.0)
+            self._snapshot_wake.wait(10.0 if self._autopilot_day_active() or not self.connections.connected else 30.0)
             self._snapshot_wake.clear()
 
     #: the least time between two of the loop's position checks
@@ -1577,26 +1588,24 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         refresh = self.settings.config.scanner.plays_refresh_seconds
         return bool(refresh and mono - self._last_plays_at >= refresh and self._board_symbols())
 
-    def _between_wide_chunks(self) -> List[str]:
+    def _between_wide_chunks(self) -> None:
         """Scanner.run_wide's pause between two chunks, on the scan thread the wide scan holds: a candle-close or
         early-mover check that came due runs now, else the quick re-check of the plays if it is due - each ends in
         Autopilot's pass, so a sweep of minutes holds up neither the check (CLOSE_STALE_S would drop it) nor an
         entry. Only those light checks run here: never a cycle, a full scan or another wide scan, and a scan asked
-        for waits for the sweep to end. A failure is logged and the sweep goes on. Returns the stocks it read."""
+        for waits for the sweep to end. A failure is logged and the sweep goes on."""
         if self.quit_state or not clock.is_market_open():
-            return []
+            return
         mono = time.monotonic()
         due, waiting = self._close_check_due(mono)
         kind = "close" if due else "plays" if not waiting and self._plays_due(mono) else None
         if kind is None:
-            return []
+            return
         try:
-            result = self._run_scan(kind)
+            self._run_scan(kind)
         except Exception:  # noqa: BLE001 - the check's failure, not the sweep's
             log.exception("the %s between the wide scan's chunks failed",
                           "candle-close check" if kind == "close" else "quick re-check")
-            return []
-        return list(result.symbols) if result is not None else []
 
     def _settings_changed(self) -> None:
         """Called by everything that changes a setting while the app runs - the day/swing split, the
@@ -1649,7 +1658,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 result = self.scanner.run_gappers()
             elif kind == "wide":
                 result = self.scanner.run_wide(self.scan_settings.wide_stocks, self.scan_settings.movers,
-                                               between=self._between_wide_chunks)
+                                               between=self._between_wide_chunks, found=self._take_plays)
             elif kind == "close":
                 result = self._close_check(queued)
                 if result is None:
@@ -1713,28 +1722,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self._day_changed()
             self._publish("watchlist.updated", **self.watchlist_state())
             return
-        self._size_plays(result.plays)
-        # the cycles don't re-check valuation setups, so those stay. A quick re-check isn't a scan confirming
-        # a setup - but with confirm_on_new_candle a day play counts candles, not scans, and a newer candle
-        # counts whichever scan read it. A day play reaching Autopilot's confirmations is stamped confirmed:
-        # the review follows a play not taken from then
-        self._score_plays(result.plays)
-        changes = self.board.replace(result.plays, None if kind == "full" else result.symbols,
-                                     keep=lambda p: p.kind.value == "FUNDAMENTAL", confirm=not quick,
-                                     new_candle=self.autopilot.confirm_on_new_candle,
-                                     min_confirmations=self.autopilot.min_confirmations)
+        # a wide scan's plays are on the board and in the log already, each chunk's since it was worked out
+        changes = [] if kind == "wide" else self._put_on_board(result, everything=kind == "full", confirm=not quick)
         self._last_scans[kind] = result.summary()
         self._day_changed()
         if not quick:
-            try:
-                held = [p for p in result.plays if self.board.holds(p)]      # not the setups already acted on
-                self.repo.record_scan(result, keep_rejected=self.settings.config.database.record_rejected_plays,
-                                      plays=held)
-            except Exception:  # noqa: BLE001
-                log.exception("could not save the scan")
+            self._save_scan(result, [] if kind == "wide" else result.plays)
         if not light:                                      # the light checks make no watchlist decision
             self._publish("watchlist.updated", **self.watchlist_state())
-        if not self.quit_state:
+        if not self.quit_state and not self._stop.is_set():
             try:
                 self.autopilot.consider(self.board.plays)
             except Exception:  # noqa: BLE001
@@ -1745,6 +1741,36 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             self._thin_live_names(result)
         self._note_changes(changes)
         return result
+
+    def _put_on_board(self, result: ScanResult, everything: bool = False, confirm: bool = True) -> List[Any]:
+        """Size and score a scan's plays and put them on the board, for the stocks it read (``everything``: for all).
+        Returns what was added and removed."""
+        self._size_plays(result.plays)
+        # the cycles don't re-check valuation setups, so those stay. A quick re-check isn't a scan confirming
+        # a setup - but with confirm_on_new_candle a day play counts candles, not scans, and a newer candle
+        # counts whichever scan read it. A day play reaching Autopilot's confirmations is stamped confirmed:
+        # the review follows a play not taken from then
+        self._score_plays(result.plays)
+        return self.board.replace(result.plays, None if everything else result.symbols,
+                                  keep=lambda p: p.kind.value == "FUNDAMENTAL", confirm=confirm,
+                                  new_candle=self.autopilot.confirm_on_new_candle,
+                                  min_confirmations=self.autopilot.min_confirmations)
+
+    def _take_plays(self, part: ScanResult) -> None:
+        """One chunk of a wide scan is worked out (Scanner.run_wide): its plays go on the board now, not when the sweep
+        ends minutes later, and it is on record as a scan of its own, so the review knows from when they were on
+        offer. The light checks between the chunks re-check them like any other, and end in Autopilot's pass."""
+        changes = self._put_on_board(part)
+        self._save_scan(part, part.plays)
+        self._publish_plays()
+        self._note_changes(changes)
+
+    def _save_scan(self, result: ScanResult, plays: List[Play]) -> None:
+        try:
+            self.repo.record_scan(result, keep_rejected=self.settings.config.database.record_rejected_plays,
+                                  plays=[p for p in plays if self.board.holds(p)])   # not the setups already acted on
+        except Exception:  # noqa: BLE001
+            log.exception("could not save the scan")
 
     def _take_close_queue(self) -> Tuple[Optional[dt.datetime], Dict[str, dt.datetime], Dict[str, str],
                                          Optional[List[str]]]:
@@ -2136,9 +2162,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         # an entry that filled whose booking the database keeps refusing is no order in flight here: its shares are
         # held for good, with no record and no stop until the booking takes, and these checks must see them
         flying = self.executor.symbols_in_flight(unbooked=False)
+        # what a resting target or stop has sold while it works on has left the account, and comes off its record when
+        # the order is done: no difference between the two
+        counted = [{**t, "quantity": abs(float(t["quantity"] or 0.0)) - (self.executor.resting_filled(t["id"]) or 0.0)}
+                   for t in mine if t["id"] not in removed_ids]
         new = self.position_check.share_counts(
-            venue, venue_label(venue), [t for t in mine if t["id"] not in removed_ids], held=held,
-            in_flight=flying,
+            venue, venue_label(venue), counted, held=held, in_flight=flying,
             account_age_s=account_age_s, connection_age_s=connection_age_s)
         for m in new:
             log.warning("share counts disagree: %s", m["note"])
@@ -3135,10 +3164,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # how the entry is sized: the order preview's, unless the last look re-sizes it at a re-priced limit
             sized = dict((pre.get("order_preview") or {}).get("sizing") or {})
             chased = self._chase_check(p, pre["order_plan"], seen, operator=operator, sized=sized)
+            unread = bool(seen.pop("unread", False))
             if chased:
                 self._keep_last_look(p, chased, seen, operator)
-                # with the broker gone for a moment that is no answer about the play: Autopilot asks again
-                return {"ok": False, "reason": chased,
+                # with the broker gone for a moment, or a price that couldn't be read, that is no answer about the
+                # play: Autopilot asks again
+                return {"ok": False, "reason": chased, "unread": unread,
                         "transient": getattr(self._broker, "is_connected", True) is False}
 
             try:
@@ -3375,13 +3406,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         entry never waits for a stream. Where it came from and how old it was are logged, and kept in
         ``seen`` as quote_source / quote_age_ms (the trade record keeps only the mid and the spread).
         ``sized``: the entry's sizing record (_sizing_record), replaced by the re-sized one when a re-priced
-        entry passes."""
+        entry passes. ``seen["unread"]``: whether it was refused because the price it pays couldn't be read."""
         cfg = self.settings.config.execution
         risk = abs(float(p.entry) - float(p.stop))
         if risk <= 0 or not self.md.attached:
             return None
         blind = (f"no current price for {p.symbol} - not entering blind"
                  + (f" ({self.md.refused})" if self.md.refused else ""))
+        look = seen if seen is not None else {}
+        look["unread"] = True                        # until the price this entry pays is known
         try:
             q = self.md.quote(p.symbol)
             px = float(q.last or q.mid or 0.0)
@@ -3408,12 +3441,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                         quote_source=source, quote_age_ms=age_ms)
         sign = 1.0 if p.side is Side.LONG else -1.0
         if (px - float(p.stop)) * sign <= 0:
+            look["unread"] = False
             return f"the price ({px:.2f}) is already through the stop {p.stop:.2f} - the setup is void"
         side, pays = ("ask", ask) if p.side is Side.LONG else ("bid", bid)
         if live and pays <= 0:
             return (f"there is no live {side} for {p.symbol} right now (its last price is {px:.2f}), so what this "
                     f"{'buy would pay' if p.side is Side.LONG else 'short sale would get'} isn't known - not entering "
                     f"blind")
+        look["unread"] = False
         max_spread = float(getattr(cfg, "max_spread_r", 0.0) or 0.0)
         if live and max_spread > 0 and spread / risk > max_spread:
             return (f"the spread ({bid:.2f} x {ask:.2f}) is {spread / risk:.2f}R of this trade's risk - too dear to "
@@ -3522,10 +3557,23 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def close_position(self, trade_id: str, reason: str = "manual") -> Dict[str, Any]:
         """Exit one position at the market - always allowed, including while quitting."""
-        out = self.executor.close_trade(trade_id, reason=reason)
+        out = self._exit_asked_for(trade_id, reason)
         self._refresh_account()
         self._publish("account.snapshot", state=self.snapshot())
         return out
+
+    def _exit_asked_for(self, trade_id: str, reason: str) -> Dict[str, Any]:
+        """An exit asked for on the page. While the answer is only a wait - the broker confirming the cancel of the
+        stop, mostly - it is asked for again for some seconds: nobody else sends it, and the stop is on its way out
+        already. One that may be working at the broker (``sent_unknown``) is the order syncs' to look for."""
+        for left in range(self.EXIT_AGAIN_TRIES, -1, -1):
+            out = self.executor.close_trade(trade_id, reason=reason)
+            if out.get("ok") or not out.get("wait") or out.get("sent_unknown"):
+                return out
+            if left == 0 or not self._broker.is_connected:
+                break
+            time.sleep(self.EXIT_AGAIN_S)
+        return {**out, "reason": f"{out['reason'].rstrip('.')} - no exit was sent: ask for it again in a moment."}
 
     def close_all_positions(self, reason: str = "manual-all") -> Dict[str, Any]:
         """Exit every position held on the account orders go to, at the market. When some exits weren't sent the answer
@@ -3539,7 +3587,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         held = self._held_here(trades)
         if not held:
             return {"ok": True, "note": "No open positions to exit.", "results": []}
-        results = self._close_all(held, reason=reason)
+        results = self._close_all(held, reason=reason, send=self._exit_asked_for)
         failed = [r for r in results if not r["ok"]]
         note = f"Exit sent for {len(held) - len(failed)} of {len(held)} position(s)."
         if not failed:
@@ -3550,15 +3598,16 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         note = " ".join([note] + [f"{', '.join(symbols)}: {text}." for text, symbols in why.items()])
         return {"ok": False, "reason": note, "note": note, "results": results}
 
-    def _close_all(self, trades: List[Dict[str, Any]], reason: str) -> List[Dict[str, Any]]:
+    def _close_all(self, trades: List[Dict[str, Any]], reason: str,
+                   send: Optional[Callable[[str, str], Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Send every close, a thread per position - the executor still sends them one at a
-        time (Executor._lock), never beside the order sync or one another."""
+        time (Executor._lock), never beside the order sync or one another. A quit asks once and tries again itself."""
         if not trades:
             return []
 
         def close(t: Dict[str, Any]) -> Dict[str, Any]:
             try:
-                out = self.executor.close_trade(t["id"], reason=reason)
+                out = send(t["id"], reason) if send else self.executor.close_trade(t["id"], reason=reason)
             except Exception as e:  # noqa: BLE001
                 out = {"ok": False, "reason": str(e)}
             return {"trade_id": t["id"], "symbol": t["symbol"], "ok": bool(out.get("ok")),

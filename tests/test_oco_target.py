@@ -457,6 +457,44 @@ def test_a_plain_stop_from_before_the_update_is_replaced_by_the_pair():
     assert len(broker.orders) == 2                                             # settled: nothing more is sent
 
 
+def _slow_to_cancel(broker, *order_ids):
+    """The broker's word on the cancels asked for comes only now."""
+    for oid in order_ids:
+        broker.live[oid].status, broker.live[oid].raw = "CANCELED", {"cancel_confirmed": True}
+
+
+def test_a_stop_the_app_cancels_itself_is_not_lost_when_the_brokers_word_on_it_comes_late():
+    """The rest of the position waited half a minute for its next stop, under a red "the stop is gone"."""
+    broker, repo, ex, heard = _setup()
+    ex.sync_open_orders()
+    broker.slow_cancel = True
+    broker.fill("2", 5, 104.02)                                                # the first target: a pair for the rest is due
+    ex.sync_open_orders()
+    assert repo.get_trade("t1")["quantity"] == 5 and "1" in broker.cancelled and len(broker.stops()) == 1
+    _slow_to_cancel(broker, "1")
+    broker.slow_cancel = False
+    ex.sync_open_orders()                                                      # confirmed: placed on this very pass
+    assert (broker.stops()[-1].quantity, broker.targets()[-1].quantity) == (5, 5) and len(broker.stops()) == 2
+    assert "stop.lost" not in heard and "stop.failed" not in heard and "t1" not in ex._plain
+    broker.live[ex.protective_stops()[0]["order_id"]].status = "CANCELED"      # one that does go: still told
+    ex._stops["t1"].moved_at -= ex.REFUSED_WITHIN_S
+    ex.sync_open_orders()
+    assert "stop.lost" in heard
+
+
+def test_a_stop_cancelled_for_an_exit_isnt_placed_again_before_the_exit_is():
+    broker, repo, ex, _ = _setup()
+    ex.sync_open_orders()
+    broker.slow_cancel = True
+    broker.fill("2", 5, 104.02)
+    ex.sync_open_orders()                                                      # stood down for a new pair, not confirmed
+    assert ex.close_trade("t1", reason="manual")["wait"]                       # an exit meanwhile waits for the same cancel
+    _slow_to_cancel(broker, "1")
+    ex.sync_open_orders()
+    assert len(broker.stops()) == 1                                            # no new stop in its way
+    assert ex.close_trade("t1", reason="manual")["ok"] and broker.exits()[0].quantity == 5
+
+
 def test_a_rebuild_leaves_the_pair_alone_while_an_exit_is_standing_it_down():
     broker, repo, ex, _ = _setup()
     ex.sync_open_orders()
