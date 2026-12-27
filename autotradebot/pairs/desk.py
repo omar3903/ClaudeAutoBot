@@ -200,7 +200,8 @@ class PairDesk:
                          f"spread was at z {z:+.2f}. Planned risk ${size.dollar_risk:,.0f}.")}
 
     def sync(self, executor) -> None:
-        """Turn entering pairs into open ones once both legs have filled - or unwind them.
+        """Turn entering pairs into open ones once both legs have filled - or unwind them - and close the legs whose
+        pair is over (_close_left_over). Run with pairs switched off too (the engine's _pairs_pass).
 
         One an earlier run was still entering - or this one, when the broker has been connected afresh since - waits
         until the executor has looked for its legs: it takes over the ones still working, and books the ones that filled
@@ -241,24 +242,38 @@ class PairDesk:
                 executor.cancel_entries_for(play_id)
             for t in (first, second):
                 if t and t["status"] == "OPEN":
-                    executor.close_trade(t["id"], reason="pair-unwind")
+                    self._close_leg(executor, t, "pair-unwind", executor.pending_exit_trade_ids())
             self._fail(pid, "One leg didn't fill, so the other is being closed again." if failed else
                        "The legs didn't both fill in time, so what did fill is being closed again.")
+        self._close_left_over(executor)
+
+    def _close_left_over(self, executor) -> None:
+        """Close the legs whose pair is over or never came together: one booked after its pair was given up, and one
+        whose close was refused - before the open, say - or ended unfilled. Tried again every EXIT_RETRY_S until it is
+        out: nothing else closes it, as it has no stop and the exit manager leaves it to the desk. One held on another
+        venue or in another account waits for that one."""
+        away = self._away()
+        legs = [t for t in self.repo.open_trades() if t.get("pair_id") and t["pair_id"] not in away
+                and (t.get("broker") or "paper") == executor.venue]
+        if not legs:
+            return
+        on = {r["id"] for r in self.repo.pair_trades(statuses=ACTIVE)}    # in one read: one just opened is in it
+        pending = executor.pending_exit_trade_ids()
+        for t in legs:
+            if t["pair_id"] not in on:
+                self._close_leg(executor, t, "pair-unwind", pending)
 
     # ------------------------------------------------------------------ managing
     def manage(self, executor, prices: Mapping[str, float], closes: Closes, *, in_window: bool,
                now: Optional[dt.datetime] = None) -> List[Dict[str, Any]]:
         """Close pairs whose rules say so, finish pairs whose legs are both out, and close any leg
-        left without its partner - of the pairs in the account connected now (_away)."""
+        left without its partner or its pair (_close_left_over) - of the pairs in the account connected now (_away)."""
         now = now or clock.now_ny()
+        self._close_left_over(executor)
         pending = executor.pending_exit_trade_ids()
         away = self._away()
         legs = [t for t in self.repo.open_trades() if t.get("pair_id") and t["pair_id"] not in away]
         active = {r["id"]: r for r in self.repo.pair_trades(statuses=["OPEN", "CLOSING"]) if r["id"] not in away}
-        entering = {r["id"] for r in self.repo.pair_trades(statuses=["ENTERING"])}
-        for t in legs:
-            if t["pair_id"] not in active and t["pair_id"] not in entering:
-                self._close_leg(executor, t, "pair-unwind", pending)           # its pair is over or never came together
         by_pair: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
         for t in legs:
             by_pair[t["pair_id"]][t["symbol"]] = t

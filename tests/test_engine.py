@@ -2891,6 +2891,24 @@ def test_a_pair_left_being_entered_is_settled_with_the_pairs_switched_off_too(en
     assert engine.open_risk_usd() == pytest.approx(200.0)
 
 
+def test_a_half_entered_pairs_leg_is_closed_with_the_pairs_switched_off_however_often_that_is_refused(
+        engine, monkeypatch):
+    """One leg filled before the app stopped, and it starts before the open: IBKR takes no exit until then."""
+    monkeypatch.setattr(engine.settings.config.pairs, "enabled", False)
+    _pair_record(engine, "half_on", 300.0, status="ENTERING", legs=("AAA",))
+    asked, later = [], [time.monotonic()]
+    monkeypatch.setattr("autotradebot.pairs.desk.time", SimpleNamespace(monotonic=lambda: later[0]))
+    monkeypatch.setattr(engine.executor, "close_trade", lambda tid, reason: asked.append((tid, reason)) or {
+        "ok": False, "market_closed": True, "reason": "The market is closed."})
+    [leg] = engine.repo.trades_for_pair("half_on")
+    for _ in range(4):
+        engine._pairs_pass()
+        later[0] += engine.PAIRS_POLL_S
+    assert asked == [(leg["id"], "pair-unwind")] * 4
+    assert engine.repo.get_pair_trade("half_on")["status"] == "FAILED"
+    assert engine.open_risk_usd() == pytest.approx(300.0)                       # still held: its risk still counts
+
+
 def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):
     """Three pairs entered on the simulator with the risk of each turned up: each is given what the ones before it
     leave under the ceiling, and so is the next trade that isn't a pair."""

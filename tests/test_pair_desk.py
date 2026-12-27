@@ -429,6 +429,47 @@ def test_a_pair_left_half_entered_elsewhere_waits_for_its_venue_and_its_account(
     assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
 
 
+@pytest.mark.parametrize("refusals", [1, 3])
+def test_a_leg_whose_close_is_refused_is_closed_by_a_later_check(setup, repo, tmp_path, monkeypatch, refusals):
+    s = _left_entering(setup, "PSO", "PSP")
+    s.broker.let("PSP")                                                          # a short leg, and nothing beside it
+    for o in s.broker.list_orders("WORKING"):
+        s.broker.cancel_order(o.order_id)
+    _restart(s, repo, tmp_path)
+    shut = ["The market is closed."] * refusals
+    monkeypatch.setattr(s.executor, "_exchange_closed", lambda: shut.pop() if shut else None)
+
+    def check():                                                                 # manage isn't run with pairs off
+        s.executor.sync_open_orders()
+        s.desk.sync(s.executor)
+
+    check()
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSP") < 0 and s.broker.exits() == []
+    check()
+    assert len(shut) == refusals - 1 and _held(s, "PSP") < 0                     # not asked again at once
+    monkeypatch.setattr(desk_module, "EXIT_RETRY_S", -1.0)
+    for _ in range(refusals):
+        check()
+    assert s.broker.exits() == ["PSP"] and _held(s, "PSP") == 0
+    check()
+    assert s.broker.exits() == ["PSP"] and _legs(repo, s.pid)["PSP"]["exit_reason"] == "pair-unwind"
+
+
+def test_only_legs_whose_pair_is_over_are_closed_by_the_check_that_always_runs(setup, repo, monkeypatch):
+    s = setup("PSQ", "PSR")
+    pid = s.enter()["pair_trade_id"]
+    monkeypatch.setattr(desk_module, "EXIT_RETRY_S", -1.0)
+    for status in ("OPEN", "CLOSING", "ENTERING"):
+        repo.update_pair_trade(pid, status=status)
+        s.desk.sync(s.executor)
+        assert [t["status"] for t in repo.trades_for_pair(pid)] == ["OPEN", "OPEN"], status
+    repo.update_pair_trade(pid, status="FAILED")
+    s.desk.sync(Executor(s.broker, repo, EXECUTION, bus=SILENT, venue="another-venue"))
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["OPEN", "OPEN"]  # they aren't held there
+    s.desk.sync(s.executor)
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["CLOSED", "CLOSED"]
+
+
 def test_an_error_after_a_leg_filled_leaves_no_shares_behind(setup, repo, monkeypatch):
     s = setup("PDN", "PDO")
     book = s.executor._open_trade

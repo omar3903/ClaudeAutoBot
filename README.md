@@ -2183,8 +2183,10 @@ report comes, and closed then. A pair the app was still entering when it stopped
 start, with pairs switched off (`pairs.enabled: false`) too, once its orders have been looked for at IBKR - about a
 minute after the connect, longer while IBKR's orders or executions can't be read. Until then nothing of it is closed.
 A leg that filled meanwhile is booked as a leg of the pair; one still working is followed, and has two minutes more to
-fill. The pair is on when both legs filled, else what still works is called off, what filled is closed, and it no
-longer counts toward the open risk. A connection made afresh while a pair is being entered is handled the same way.
+fill. The pair is on when both legs filled, else what still works is called off and what filled is closed - tried
+again every 30 seconds while that is refused, before the open say, pairs switched off or not. Its risk counts toward
+the open risk until nothing of it is held. A connection made afresh while a pair is being entered is handled the same
+way.
 The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. A pair opened in another IBKR account than the one connected - or half entered there, one leg
