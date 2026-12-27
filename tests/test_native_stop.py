@@ -1300,7 +1300,7 @@ def test_an_entry_an_earlier_run_sent_that_filled_while_the_app_was_off_is_booke
         Fill(order_id="11", symbol="AAA", side=Side.LONG, quantity=6, price=100.0, tag="play_off"),
         Fill(order_id="11", symbol="AAA", side=Side.LONG, quantity=4, price=100.05, tag="play_off"),
         Fill(order_id="31", symbol="BBB", side=Side.LONG, quantity=2, price=50.0, tag="play_rest"),   # still working
-        Fill(order_id="41", symbol="CCC", side=Side.LONG, quantity=5, price=20.0, tag="play_leg"),    # the desk's
+        Fill(order_id="41", symbol="CCC", side=Side.LONG, quantity=5, price=20.0, tag="play_leg"),    # of no known pair
         Fill(order_id="51", symbol="EEE", side=Side.LONG, quantity=5, price=30.0, tag="play_sold"),   # sold by hand
         Fill(order_id="61", symbol="FFF", side=Side.LONG, quantity=8, price=40.0, tag="play_part")]   # 3 still held
     ex = _executor(broker, repo)

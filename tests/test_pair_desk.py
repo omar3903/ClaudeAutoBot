@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autotradebot.brokers.base import OrderOutcomeUnknown, OrderRejected
+from autotradebot.brokers.base import BrokerError, OrderOutcomeUnknown, OrderRejected
 from autotradebot.brokers.paper_adapter import PaperBroker
 from autotradebot.config import PairsCfg
 from autotradebot.core.enums import Side
@@ -242,6 +242,286 @@ def test_a_leg_that_filled_in_part_is_booked_and_closed_when_the_legs_dont_both_
     s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)           # ...and closed: the pair is over
     s.executor.sync_open_orders()
     assert {t["status"] for t in repo.trades_for_pair(out["pair_trade_id"])} == {"CLOSED"}
+
+
+class _WaitingBroker(_Broker):
+    """The simulator holding on to orders as IBKR may: the ones of a stock in ``waiting`` work until ``let`` fills them,
+    whether or not the app runs. Its executions carry the order's tag, by which the app knows them again."""
+
+    def __init__(self, prices):
+        super().__init__(prices)
+        self.waiting = set()
+
+    def _try_fill(self, order):
+        if order.req.symbol not in self.waiting:
+            super()._try_fill(order)
+
+    def let(self, *symbols):
+        self.waiting -= set(symbols)
+        self.poll()
+
+    def get_fills(self, symbol=None, timeout=15.0):
+        return [dataclasses.replace(f, tag=o.req.client_tag) for o in self._orders.values() for f in o.fills
+                if symbol in (None, f.symbol)]
+
+    def exits(self):
+        return [o.req.symbol for o in self._orders.values() if not o.req.is_entry]
+
+
+def _left_entering(setup, first, second):
+    """A pair whose legs' orders are both working at the broker, its fills not heard yet."""
+    s = setup(first, second)
+    s.broker = _WaitingBroker(s.prices)
+    s.broker.waiting = {first, second}
+    s.broker.connect()
+    s.executor.broker = s.broker
+    out = s.enter()
+    assert out["ok"] and out["status"] == "ENTERING"
+    s.pid = out["pair_trade_id"]
+    return s
+
+
+def _restart(s, repo, tmp_path):
+    """The app starts again: an executor and a desk that know only what is on record and what the broker tells."""
+    s.executor = Executor(s.broker, repo, EXECUTION, bus=SILENT, venue=VENUE)
+    s.executor.adopt_working_orders()
+    s.desk = PairDesk(repo, PairsCfg(), tmp_path / "none.json", bus=SILENT)
+
+
+def _legs(repo, pid):
+    return {t["symbol"]: t for t in repo.trades_for_pair(pid)}
+
+
+def test_legs_that_filled_while_the_app_was_off_are_booked_as_legs_of_their_pair(setup, repo, tmp_path):
+    s = _left_entering(setup, "PRA", "PRB")
+    s.broker.let("PRA", "PRB")                                                   # the app is off
+    _restart(s, repo, tmp_path)
+    s.executor.sync_open_orders()
+    legs = _legs(repo, s.pid)
+    assert {k: (t["side"], t["quantity"]) for k, t in legs.items()} == {
+        "PRA": ("LONG", _held(s, "PRA")), "PRB": ("SHORT", -_held(s, "PRB"))}
+    assert all(t["stop_price"] is None and t["target_price"] is None and not t["managed_exit"] for t in legs.values())
+    assert [t for t in repo.open_trades() if t["symbol"] in ("PRA", "PRB") and not t["pair_id"]] == []
+
+
+def test_legs_taken_over_still_working_are_booked_as_legs_of_their_pair_when_they_fill(setup, repo, tmp_path):
+    s = _left_entering(setup, "PRC", "PRD")
+    _restart(s, repo, tmp_path)
+    assert {(w["symbol"], w["pair_id"]) for w in s.executor.working_entries()} == {("PRC", s.pid), ("PRD", s.pid)}
+    s.executor.sync_open_orders()
+    assert _legs(repo, s.pid) == {}
+    s.broker.let("PRC", "PRD")
+    s.executor.sync_open_orders()
+    legs = _legs(repo, s.pid)
+    assert sorted(legs) == ["PRC", "PRD"] and all(t["stop_price"] is None for t in legs.values())
+
+
+def _passes(s, n=3):
+    """The app's own passes: the order sync, then the desk's."""
+    for _ in range(n):
+        s.executor.sync_open_orders()
+        s.desk.sync(s.executor)
+        s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
+
+
+@pytest.mark.parametrize("booked", [(), ("PSA",)])
+def test_a_pair_whose_legs_filled_while_the_app_was_off_is_on_once_they_are_booked(setup, repo, tmp_path, booked):
+    s = _left_entering(setup, "PSA", "PSB")
+    s.broker.let(*booked)
+    s.executor.sync_open_orders()                                                # what the app heard before it stopped
+    s.broker.let("PSA", "PSB")
+    _restart(s, repo, tmp_path)
+    for _ in range(3):                                                           # the desk's pass comes round first
+        s.desk.sync(s.executor)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    _passes(s)
+    rec, legs = _record(repo, s.pid), _legs(repo, s.pid)
+    assert rec["status"] == "OPEN" and s.broker.exits() == []
+    assert (rec["trade_first_id"], rec["trade_second_id"]) == (legs["PSA"]["id"], legs["PSB"]["id"])
+    assert (rec["qty_first"], rec["qty_second"]) == (_held(s, "PSA"), -_held(s, "PSB"))
+
+
+def test_a_leg_whose_row_never_heard_that_it_was_sent_is_looked_for_at_the_start_too(
+        setup, repo, tmp_path, monkeypatch):
+    settle = repo.settle_play
+
+    def refused(play_id, status, outcome=None):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(repo, "settle_play", refused)                            # as the orders go out
+    s = _left_entering(setup, "PST", "PSU")
+    monkeypatch.setattr(repo, "settle_play", settle)
+    s.broker.let("PST", "PSU")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and sorted(_legs(repo, s.pid)) == ["PST", "PSU"]
+
+
+def test_a_pair_waits_for_as_long_as_what_filled_while_the_app_was_off_cant_be_read(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSC", "PSD")
+    s.broker.let("PSC")
+    s.executor.sync_open_orders()
+    s.broker.let("PSD")
+    _restart(s, repo, tmp_path)
+    read = s.broker.get_fills
+
+    def unread(*args, **kwargs):
+        raise BrokerError("no answer in time")
+
+    monkeypatch.setattr(s.broker, "get_fills", unread)
+    monkeypatch.setattr(s.executor, "ENTRY_LOOK_RETRY_S", 0.0)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and _held(s, "PSC") > 0 and s.broker.exits() == []
+    monkeypatch.setattr(s.broker, "get_fills", read)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_leg_isnt_sold_while_the_account_holds_the_others_shares_with_no_record_of_them(
+        setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSV", "PSW")
+    s.broker.let("PSV")
+    s.executor.sync_open_orders()                                                # one leg booked, then the app stops
+    s.broker.let("PSW")
+    monkeypatch.setattr(s.broker, "get_fills", lambda *a, **k: [])               # started a day later: none listed
+    _restart(s, repo, tmp_path)
+    account = s.broker.get_account
+
+    def unread():
+        raise BrokerError("no answer in time")
+
+    for read in (account, unread, account):                                      # (not known isn't "none held")
+        monkeypatch.setattr(s.broker, "get_account", read)
+        _passes(s)
+        assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    assert s.executor.flatten_untracked("PSW", "SHORT", -_held(s, "PSW"))        # its own Exit on the dashboard
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSV") == _held(s, "PSW") == 0
+
+
+@pytest.mark.parametrize("gone, held", [("PSE", "PSF"), ("PSF", "PSE")])
+def test_what_filled_is_closed_when_the_other_leg_ended_while_the_app_was_off(setup, repo, tmp_path, gone, held):
+    s = _left_entering(setup, "PSE", "PSF")
+    s.broker.let(held)
+    for o in s.broker.list_orders("WORKING"):
+        s.broker.cancel_order(o.order_id)
+    _restart(s, repo, tmp_path)
+    assert abs(_held(s, held)) > 0
+    _passes(s)
+    [leg] = repo.trades_for_pair(s.pid)
+    assert (leg["symbol"], leg["status"], leg["exit_reason"]) == (held, "CLOSED", "pair-unwind")
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, held) == _held(s, gone) == 0
+
+
+def test_a_leg_still_working_at_the_start_gets_its_time_to_fill(setup, repo, tmp_path):
+    s = _left_entering(setup, "PSG", "PSH")
+    s.broker.let("PSG")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == [] and _held(s, "PSG") > 0
+    s.broker.let("PSH")
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_leg_the_first_list_of_orders_left_out_is_taken_over_once_it_shows(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSX", "PSY")
+    s.broker.let("PSX")
+    listed = s.broker.list_orders
+    monkeypatch.setattr(s.broker, "list_orders", lambda status=None: [])         # just connected: still reloading
+    _restart(s, repo, tmp_path)
+    monkeypatch.setattr(s.broker, "list_orders", listed)
+    _passes(s, 1)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    _passes(s)
+    assert [w["symbol"] for w in s.executor.working_entries()] == ["PSY"] and s.broker.exits() == []
+    s.broker.let("PSY")
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_leg_still_working_after_that_time_is_called_off_and_the_other_closed(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSI", "PSJ")
+    s.broker.let("PSJ")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    monkeypatch.setattr(desk_module, "ENTRY_TIMEOUT_S", -1.0)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSI") == _held(s, "PSJ") == 0
+    assert s.broker.list_orders("WORKING") == [] and s.executor.working_entries() == []
+
+
+def test_a_pair_being_entered_as_the_connection_is_made_again_waits_for_its_legs_too(setup, repo, monkeypatch):
+    s = _left_entering(setup, "PSK", "PSL")
+    s.broker.let("PSK", "PSL")                                                   # filled as the connection was lost
+    s.executor.rebind(s.broker, venue=VENUE)                                     # what was followed is let go
+    monkeypatch.setattr(desk_module, "ENTRY_TIMEOUT_S", -1.0)                    # its time is up meanwhile
+    s.desk.sync(s.executor)
+    assert _record(repo, s.pid)["status"] == "ENTERING"
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_pair_left_half_entered_elsewhere_waits_for_its_venue_and_its_account(setup, repo, tmp_path, monkeypatch):
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    s = _left_entering(setup, "PSM", "PSN")
+    s.broker.let("PSM")
+    s.executor.sync_open_orders()                                                # one leg booked, in that account
+    other = _WaitingBroker(s.prices)
+    other.connect()
+    desk = PairDesk(repo, PairsCfg(), tmp_path / "none.json", bus=SILENT)
+    for venue, account in (("another-venue", "DU1110001"), (VENUE, "DU2220002")):
+        monkeypatch.setitem(repo.accounts, VENUE, account)
+        executor = Executor(other, repo, EXECUTION, bus=SILENT, venue=venue)
+        executor.sync_open_orders()
+        desk.sync(executor)
+        assert _record(repo, s.pid)["status"] == "ENTERING" and other.exits() == []
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    s.broker.let("PSN")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+@pytest.mark.parametrize("refusals", [1, 3])
+def test_a_leg_whose_close_is_refused_is_closed_by_a_later_check(setup, repo, tmp_path, monkeypatch, refusals):
+    s = _left_entering(setup, "PSO", "PSP")
+    s.broker.let("PSP")                                                          # a short leg, and nothing beside it
+    for o in s.broker.list_orders("WORKING"):
+        s.broker.cancel_order(o.order_id)
+    _restart(s, repo, tmp_path)
+    shut = ["The market is closed."] * refusals
+    monkeypatch.setattr(s.executor, "_exchange_closed", lambda: shut.pop() if shut else None)
+
+    def check():                                                                 # manage isn't run with pairs off
+        s.executor.sync_open_orders()
+        s.desk.sync(s.executor)
+
+    check()
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSP") < 0 and s.broker.exits() == []
+    check()
+    assert len(shut) == refusals - 1 and _held(s, "PSP") < 0                     # not asked again at once
+    monkeypatch.setattr(desk_module, "EXIT_RETRY_S", -1.0)
+    for _ in range(refusals):
+        check()
+    assert s.broker.exits() == ["PSP"] and _held(s, "PSP") == 0
+    check()
+    assert s.broker.exits() == ["PSP"] and _legs(repo, s.pid)["PSP"]["exit_reason"] == "pair-unwind"
+
+
+def test_only_legs_whose_pair_is_over_are_closed_by_the_check_that_always_runs(setup, repo, monkeypatch):
+    s = setup("PSQ", "PSR")
+    pid = s.enter()["pair_trade_id"]
+    monkeypatch.setattr(desk_module, "EXIT_RETRY_S", -1.0)
+    for status in ("OPEN", "CLOSING", "ENTERING"):
+        repo.update_pair_trade(pid, status=status)
+        s.desk.sync(s.executor)
+        assert [t["status"] for t in repo.trades_for_pair(pid)] == ["OPEN", "OPEN"], status
+    repo.update_pair_trade(pid, status="FAILED")
+    s.desk.sync(Executor(s.broker, repo, EXECUTION, bus=SILENT, venue="another-venue"))
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["OPEN", "OPEN"]  # they aren't held there
+    s.desk.sync(s.executor)
+    assert [t["status"] for t in repo.trades_for_pair(pid)] == ["CLOSED", "CLOSED"]
 
 
 def test_an_error_after_a_leg_filled_leaves_no_shares_behind(setup, repo, monkeypatch):

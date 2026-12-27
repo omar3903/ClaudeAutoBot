@@ -51,7 +51,8 @@ class PairsOps:
         if self.executor is None:
             return
         # with pairs switched off as well: one an earlier run was still entering would never be opened or taken off
-        # again, and its risk would count toward the open-risk ceiling for good (open_risk_usd)
+        # again, and its risk would count toward the open-risk ceiling for good (open_risk_usd) - and a leg of one that
+        # was given up, whose close was refused, would be held for good with no stop
         self.pairs.sync(self.executor)
         if not cfg.enabled:
             return

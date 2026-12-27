@@ -720,11 +720,12 @@ The app is built to be left running:
   positions and their resting stop and target orders are found again from the trade records and the
   order tags. An entry sent before the restart that filled while the app was off (its play still
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
-  read of them that fails is tried again), and gets its stop. It is given only shares the account
-  holds beyond the stock's other records. A record whose own stop, target or exit has sold shares by
-  then, as the executions show, counts without them, though that sale may not be booked yet; and while
-  an exit of such a record got no answer from IBKR, an entry short of shares waits until the exit is
-  found, or is taken as never sent half a minute later. Its record, like that of an entry still
+  read of them that fails is tried again), and gets its stop - a pair's leg goes back to its pair instead
+  (see [Pairs trading](#pairs-trading)). It is given only shares the account holds beyond the stock's
+  other records. A record whose own stop, target or exit has sold shares by then, as the executions
+  show, counts without them, though that sale may not be booked yet; and while an exit of such a record
+  got no answer from IBKR, an entry short of shares waits until the exit is found, or is taken as never
+  sent half a minute later. Its record, like that of an entry still
   working that the app takes over, says what it was taken on and who took it, from the play log: one
   Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. An entry, and
   what a resting stop or target filled meanwhile, are booked at the time they filled at IBKR, however
@@ -2201,11 +2202,20 @@ within the buying power and the trading capital.
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
 half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
 report comes, and closed then. A pair the app was still entering when it stopped is settled at the next
-start, with pairs switched off (`pairs.enabled: false`) too: it is on when both legs filled, else what filled is
-closed and it no longer counts toward the open risk. The legs carry no stop or target of their own, so the regular exit manager leaves them
+start, with pairs switched off (`pairs.enabled: false`) too, once its orders have been looked for at IBKR - about a
+minute after the connect, longer while IBKR's orders or executions can't be read. Until then nothing of it is closed.
+A leg that filled meanwhile is booked as a leg of the pair; one still working is followed, and has two minutes more to
+fill. The pair is on when both legs filled, else what still works is called off and what filled is closed - tried
+again every 30 seconds while that is refused, before the open say, pairs switched off or not. Its risk counts toward
+the open risk until nothing of it is held. A connection made afresh while a pair is being entered is handled the same
+way. IBKR lists only the day's executions, so a leg that filled just after the app stopped can't be booked at a start
+on a later day: while the account holds its shares with no record, the other leg isn't closed, as the two still hedge
+each other - exit them under **Shares without a record** and it is closed within a minute.
+The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
-the other is closed too. A pair opened in another IBKR account than the one connected waits as it is
-for that account and doesn't count against `pairs.max_open_pairs`. Live pairs need $25,000+ in a margin account.
+the other is closed too. A pair opened in another IBKR account than the one connected - or half entered there, one leg
+booked - waits as it is for that account and doesn't count against `pairs.max_open_pairs`. Live pairs need $25,000+ in
+a margin account.
 
 **The Pairs tab** - the pair trades on (both legs, z at entry and now, open P/L and R, sessions
 held, **Exit pair**); the pairs being watched (hedge ratio, half-life, band and stop, where the

@@ -355,6 +355,11 @@ class Executor(ProtectiveStops):
                 (away if t.get("other_account") else here).append(t)
         return here, away
 
+    def held_beyond_records(self, symbol: str, position_side: str) -> Optional[float]:
+        """How many shares of ``symbol`` the account holds on ``position_side`` (LONG or SHORT) that no open record
+        explains - for the pairs desk; None when the account or the records can't be read."""
+        return self._held_beyond_records(symbol, position_side, self._held_quantity(symbol))
+
     def _held_beyond_records(self, symbol: str, position_side: str, held: Optional[float]) -> Optional[float]:
         """How many of the ``held`` shares of ``symbol`` (signed, _held_quantity) on ``position_side`` are beyond this
         account's open records of that side (negative when it holds fewer), or None when the account or the records
@@ -411,7 +416,7 @@ class Executor(ProtectiveStops):
         """Call off the entry orders still working for one play - a pair leg whose other leg failed - each followed to
         its end (_call_off_entry), its play marked called off. A leg is a market order: at IBKR it has mostly filled by
         now, the app only hasn't heard yet - and what it bought is booked as the broker says so, a leg whose pair is
-        over, which the desk closes at its next pass (PairDesk.manage, "pair-unwind"). Let go instead, its shares would
+        over, which the desk closes at its next pass (PairDesk._close_left_over). Let go instead, its shares would
         stay at the broker with no record, no stop and no exit. A leg that filled whose booking the database refused so
         far has nothing to cancel, and is followed to its booking the same way. (A leg whose shares the desk closes as
         shares without a record - _flatten - is taken off the books by that close: _unwound.)"""
@@ -462,8 +467,8 @@ class Executor(ProtectiveStops):
         record yet). Anything that limits positions has to count these too, or a slow fill gets doubled up.
         ``notional`` and ``risk`` are at the price the entry was sized at (_sized_at): the limit the last look
         re-priced it to, if it did - as it was sent, whatever its play is sized at since. ``pair_leg``: one leg of a
-        pair trade, whose stop - and so its ``risk`` - is a placeholder. ``filled``: the shares the broker has said it
-        bought so far; ``calling_off``: why the app has asked for its cancel, "" when it hasn't."""
+        pair trade (``pair_id``), whose stop - and so its ``risk`` - is a placeholder. ``filled``: the shares the
+        broker has said it bought so far; ``calling_off``: why the app has asked for its cancel, "" when it hasn't."""
         out = []
         for p in self._sent():
             if p.kind != "entry":
@@ -472,7 +477,7 @@ class Executor(ProtectiveStops):
             out.append({"order_id": p.order_id, "play_id": p.play.id, "symbol": p.play.symbol,
                         "strategy": p.play.strategy, "timeframe": p.play.timeframe.value,
                         "qty": p.qty, "notional": price * p.qty, "risk": per_share * p.qty,
-                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play),
+                        "unbooked": self._entry_unbooked(p), "pair_leg": _pair_leg(p.play), "pair_id": p.play.pair_id,
                         "filled": p.filled_seen, "calling_off": p.expired})
         return out
 
@@ -675,8 +680,8 @@ class Executor(ProtectiveStops):
         its trade through the same booking as a fill heard live, so the position gets its stop on the next pass.
         Looked for once, when the broker is connected, past its re-sync after the connect, and its orders,
         executions and account could be read - a read that failed is no "none": the look is tried again every
-        ENTRY_LOOK_RETRY_S. Pair legs are left to the desk: the play log doesn't keep their pair. Returns the trades
-        booked."""
+        ENTRY_LOOK_RETRY_S. A pair's leg is booked as a leg of its pair, with no stop of its own: the desk waits for
+        this look, then keeps the pair on or takes it off (PairDesk.sync). Returns the trades booked."""
         if (getattr(self.broker, "is_connected", True) is False or self._broker_resyncing()
                 or time.monotonic() < self._entries_retry_at):
             return []                                   # looked for once it is connected and its lists have reloaded
@@ -691,7 +696,10 @@ class Executor(ProtectiveStops):
             self._entries_retry_at = time.monotonic() + self.ENTRY_LOOK_RETRY_S
             return []
         followed = {p.play.id for p in self._sent() if p.kind == "entry"}
-        rows = [r for r in rows if r["id"] not in followed and "pair-leg" not in (r.get("tags") or [])]
+        # (a leg sent before its row kept its pair is left alone: booked as a trade of its own, it would get the stop
+        # its play carries, a placeholder)
+        rows = [r for r in rows if r["id"] not in followed
+                and ("pair-leg" not in (r.get("tags") or []) or _pair_of(r))]
         working = self._working_or_none() if rows else []
         fills = self._executions(None) if rows else []
         if working is None or fills is None:
@@ -702,7 +710,10 @@ class Executor(ProtectiveStops):
         working_for, found = {o.tag for o in working}, []
         for row in rows:
             if row["id"] in working_for:
-                continue                                # still working: followed once it is taken over
+                # still working, with nobody following it: the list it was to be taken over from, just after the
+                # connect, didn't show it yet - taken over at the next order sync
+                self._adopt_due = True
+                continue
             side = Side(row["side"])
             mine = [f for f in fills if (getattr(f, "tag", "") or "") == row["id"] and f.side is side
                     and f.symbol == row["symbol"]]
@@ -2030,7 +2041,13 @@ def _play_from_row(row: dict) -> Play:
                 entry=float(row["entry"] or 0), stop=float(row["stop"] or 0),
                 targets=[float(x) for x in (row.get("targets") or [])],
                 confidence=float(row.get("confidence") or 0.5), sector=row.get("sector") or "",
-                tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED)
+                tags=list(row.get("tags") or []), id=row["id"], status=PlayStatus.SUBMITTED, pair_id=_pair_of(row))
+
+
+def _pair_of(row: dict) -> Optional[str]:
+    """The pair trade the play of a play-log row is a leg of (Repository.record_play keeps it with the row's evidence),
+    None for any other play."""
+    return (row.get("evidence") or {}).get("pair_id") or None
 
 
 def _context_from_row(row: dict) -> Optional[Dict[str, Any]]:

@@ -12,6 +12,7 @@ from sqlalchemy import and_, delete, func, insert, or_, select, update
 from sqlalchemy.exc import OperationalError
 
 from ..core.models import Account, Play
+from ..pairs.model import KEY as PAIRS_KEY
 from ..secrets_store import mask
 from ..util import clock
 from .db import session_scope
@@ -284,10 +285,13 @@ class Repository:
     def submitted_plays(self, since: dt.datetime, until: dt.datetime) -> List[Dict[str, Any]]:
         """The plays sent to a broker from ``since`` to ``until`` (when they were decided, else recorded) whose
         ending was never heard: still SUBMITTED, with no trade record - an entry that may have filled while the
-        app was off (Executor._book_entries_filled_while_off). Oldest first."""
+        app was off (Executor._book_entries_filled_while_off). Oldest first. A pair's leg still PROPOSED is among them:
+        the desk writes a leg only to send it, so the word that it was sent didn't reach its row (a busy database)."""
         sent = func.coalesce(PlayLog.decided_at, PlayLog.created_at)
+        unheard = or_(PlayLog.status == "SUBMITTED",
+                      and_(PlayLog.status == "PROPOSED", PlayLog.strategy == PAIRS_KEY))
         with session_scope() as s:
-            rows = s.execute(select(PlayLog).where(PlayLog.status == "SUBMITTED", ~PlayLog.trade.has(),
+            rows = s.execute(select(PlayLog).where(unheard, ~PlayLog.trade.has(),
                                                    sent >= _naive(since), sent < _naive(until))
                              .order_by(sent)).scalars().all()
             return [play_to_dict(r) for r in rows]
@@ -1118,6 +1122,7 @@ def _exit_fills(s, trade_ids: List[str]) -> Dict[str, Dict[str, Any]]:
 
 # --------------------------------------------------------------------------- #
 def _play_row(p: Play) -> PlayLog:
+    pair = {"pair_id": p.pair_id} if p.pair_id else {}
     return PlayLog(
         id=p.id, scan_run_id=p.scan_run_id, created_at=_naive(p.created_at),
         symbol=p.symbol, sector=getattr(p, "sector", "") or "",
@@ -1126,9 +1131,10 @@ def _play_row(p: Play) -> PlayLog:
         reward_risk=p.reward_risk, confidence=p.confidence, score=p.score,
         suggested_qty=p.suggested_qty, dollar_risk=p.dollar_risk, notional=p.notional,
         rationale=p.rationale[:400], explanation=p.explanation,
-        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on
+        # the hold goes with it: a play rebuilt from this row keeps the window its time stop runs on - and a pair
+        # leg's keeps its pair, without which its shares would be booked as a trade of their own
         evidence={**(p.evidence or {}), "expected_hold": [float(p.expected_hold_typical or 0.0),
-                                                          float(p.expected_hold_max or 0.0)]},
+                                                          float(p.expected_hold_max or 0.0)], **pair},
         tags=p.tags, noise=list(p.noise), confirmations=int(p.confirmations),
         probability=float(getattr(p, "probability", 0.5) or 0.0),
         status=p.status.value if hasattr(p.status, "value") else str(p.status),
