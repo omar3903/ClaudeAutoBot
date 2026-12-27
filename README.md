@@ -648,8 +648,9 @@ The app is built to be left running:
   reconnect, positions aren't compared with the trade records and working orders aren't given up on,
   so nothing is deleted because an answer came back half-loaded. An order that finished while the
   connection was down comes back from IBKR without its order id; the app finds it by IBKR's permId or
-  its executions and books it as if it had heard it live. An entry, stop or target IBKR no longer knows
-  at all is looked for in IBKR's executions before it is given up, so what it filled is booked.
+  its executions and books it as if it had heard it live. An order IBKR no longer knows at all - an
+  entry, a stop, a target or an exit - is looked for in IBKR's executions before anything more is sold
+  for its position, so what it filled is booked.
 * **IBKR's nightly maintenance** (about 11:45 PM-12:45 AM ET). When the Gateway stays up but loses
   IBKR's servers, the app waits on the same connection for IBKR's all-clear; if that hasn't come after
   10 minutes it starts the connection afresh.
@@ -1313,13 +1314,16 @@ Two rules keep it safe:
   What a position's own stop, target or exit filled while the app was off is booked before
   anything else is sold for it, from IBKR's executions: such an order is done, so it is no longer
   among the working ones, and the record would still hold - and sell again - the shares it sold.
-  IBKR lists only today's executions: a first target that filled on an earlier day shows in its
-  stop, which the group cut below the size the app last gave it, and is booked at the target's price.
+  IBKR lists only today's executions: a first target that filled on an earlier day (the app was off,
+  or the Gateway was down over the change of day) shows in its stop, which the group cut below the
+  size the app last gave it, and is booked at the target's price. It isn't recognised while the
+  account also holds shares of the stock that no record covers.
   In the minute after a connect IBKR's lists are still reloading, so a fill missing from them
   proves nothing: the first target's part waits that minute out (and longer, while the executions
   can't be read and the account shows fewer shares than are on record), and so does a whole exit
   when the stock has two records and shares of theirs are missing from the account, unless the price
-  is through the stop: a missed stop is worse. Any other goes for the shares held. With two records in one
+  is through the stop: a missed stop is worse. Any other goes for the shares held - a day trade's
+  flatten or time stop too, however long its first target's part has been waiting. With two records in one
   stock and fewer shares held than the two add up to, an exit of one leaves the shares the stop
   resting for the other covers: that stop hasn't sold them, and would sell them again. An exit still
   waiting after a minute and a half - however far apart its tries - is reported on the

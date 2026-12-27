@@ -1656,6 +1656,10 @@ class Executor(ProtectiveStops):
                 log.warning("the %s shares the %s exit order %s sold before it ended have no price on the broker's "
                             "report or in its executions - they are left to the position check",
                             f"{filled:,.0f}", p.play.symbol, res.order_id)
+        elif p.kind == "exit" and res.status == "UNKNOWN" and p.trade_id:
+            # lost track of, it may have sold its shares all the same: the executions are looked through for them
+            # before anything more is sold for the trade
+            self._look_again(p.trade_id)
         if res.status == "REJECTED":
             self._cancel_quietly(res.order_id, "rejected - an inactive order must stay dead", p)
         what = "is no longer known to the broker" if res.status == "UNKNOWN" else f"was {res.status.lower()}"

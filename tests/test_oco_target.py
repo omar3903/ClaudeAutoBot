@@ -739,6 +739,33 @@ def test_a_target_given_up_while_the_executions_couldnt_be_read_is_booked_once_t
     assert broker.exits() == [] and repo.get_trade("t1")["quantity"] == 5 and repo.paid == [("t1", "EXIT", "2", 0.5)]
 
 
+@pytest.mark.parametrize("more, qty", [((), 5), ((_trade(id="t2"),), None)])
+def test_an_exit_the_broker_no_longer_knows_is_looked_for_among_the_executions_before_another_goes(more, qty):
+    # it filled with the connection down, and the finished order is not on the broker's list any more
+    broker, repo = _OcaBroker({"AAA": 10 + 10 * len(more)}), _AuditedRepo([
+        _trade(target_price=104.0, target2_price=110.0, initial_quantity=10), *more])
+    broker.get_fills = lambda symbol=None, timeout=15.0: []
+    ex = _started(broker, repo)
+    ex.cfg = SimpleNamespace(**{**vars(ex.cfg), "native_target": False})       # the app takes the targets itself
+    ex.sync_open_orders()
+    sent = ex.close_trade("t1", reason="target-1" if qty else "manual", qty=qty)
+    assert sent["ok"]
+    (exit_,) = broker.exits()
+    broker.positions["AAA"] -= exit_.quantity
+    broker.reports[sent["order_id"]] = OrderResult(order_id=sent["order_id"], status="UNKNOWN", symbol="?",
+                                                   submitted_qty=0)
+    broker.get_fills = lambda symbol=None, timeout=15.0: [
+        _sold(exit_.quantity, order_id=sent["order_id"], price=105.0, tag="exit:t1")]
+    for _ in range(ex.LOST_AFTER_POLLS + 2):
+        ex.sync_open_orders()
+        _exit_manager(repo, ex, price=105.0 if qty else 103.0).run_once()      # still past the first target, or not
+    assert len(broker.exits()) == 1
+    assert [(f["trade_id"], f["broker_order_id"], f["quantity"], f["price"]) for f in repo.fills] \
+        == [("t1", sent["order_id"], exit_.quantity, 105.0)]
+    if qty:                                                                    # the rest runs on, to the second target
+        assert (repo.get_trade("t1")["quantity"], repo.get_trade("t1")["target_price"]) == (5, 110.0)
+
+
 def test_a_target_that_got_no_answer_as_it_was_placed_and_filled_is_booked_before_an_exit():
     from autotradebot.brokers.base import OrderOutcomeUnknown
 
@@ -809,6 +836,40 @@ def test_a_first_target_that_filled_on_an_earlier_day_is_booked_from_the_stop_it
     assert "sold by the target on an earlier day" in t["note_append"]          # the record says the price is its limit
     ex.sync_open_orders()
     assert _resting(broker) == [("stop:t1", 5.0), ("tgt:t1", 5.0)]
+
+
+@pytest.mark.parametrize("side, sign", [("LONG", 1), ("SHORT", -1)])
+def test_a_first_target_that_filled_with_the_gateway_down_over_a_change_of_day_is_booked_too(side, sign):
+    trade = _trade(side=side, stop_price=100 - 2 * sign, initial_stop_price=100 - 2 * sign, initial_quantity=10,
+                   target_price=100 + 4 * sign, target2_price=100 + 10 * sign)
+    broker, repo = _OcaBroker({"AAA": 10 * sign}), _AuditedRepo([trade])
+    broker.get_fills = lambda symbol=None, timeout=15.0: []                    # IBKR lists only today's
+    ex = _started(broker, repo)
+    ex.sync_open_orders()                                                      # the stop is order 1, the target 2
+    broker.fill("2", 5, 100 + 4 * sign)
+    broker.positions["AAA"] -= 5 * sign
+    broker.reports["2"] = OrderResult(order_id="2", status="UNKNOWN", symbol="?", submitted_qty=0)
+    for _ in range(ex.LOST_AFTER_POLLS + 1):
+        ex.sync_open_orders()
+    _exit_manager(repo, ex, price=100 + 5 * sign).run_once()                   # still past the first target
+    assert broker.exits() == [] and repo.get_trade("t1")["quantity"] == 5
+    assert [(f["broker_order_id"], f["quantity"], f["price"]) for f in repo.fills] == [("2", 5, 100 + 4 * sign)]
+
+
+@pytest.mark.parametrize("side, sign", [("LONG", 1), ("SHORT", -1)])
+def test_what_sells_the_rest_later_that_day_keeps_its_own_price_after_an_earlier_days_target_was_booked(side, sign):
+    broker, repo = _target_sold_on_an_earlier_day(side)
+    ex = _started(broker, repo)
+    ex.sync_open_orders()                                                      # the earlier day's five booked, now
+    ex.sync_open_orders()
+    (target,) = [o for o in broker.live.values() if o.tag == "tgt:t1" and o.status == "SUBMITTED"]
+    broker.fill(target.order_id, 5, 100 + 10 * sign)                           # the app is off as the second one fills
+    broker.positions["AAA"] = 0
+    sold = _sold(5, order_id=target.order_id, side=target.side, price=100 + 10 * sign)
+    broker.get_fills = lambda symbol=None, timeout=15.0: [sold]
+    _started(broker, repo).sync_open_orders()
+    assert repo.get_trade("t1")["status"] == "CLOSED"
+    assert [(f["quantity"], f["price"]) for f in repo.fills] == [(5, 100 + 4 * sign), (5, 100 + 10 * sign)]
 
 
 def test_a_first_target_that_filled_on_an_earlier_day_is_put_down_to_its_own_of_two_records():

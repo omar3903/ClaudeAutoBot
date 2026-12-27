@@ -182,8 +182,9 @@ def not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -
     """The broker's ``executions`` (of one stock, the exit side) that a record hasn't booked, oldest first, each with
     its shares not booked yet. ``booked`` is the record's own fills (Repository.trade_record): as many shares of an
     order as the record booked from it - its fills keep the order's id - are skipped, and then the first shares of the
-    rest for what it booked off today with no id the executions carry (a booking from before the ids were kept, or
-    one a share-count fix made). Its earlier days' bookings aren't among the executions: IBKR reports only today's."""
+    rest for what it booked off today with no order's id (a booking from before the ids were kept, or one a
+    share-count fix made). Its earlier days' bookings aren't among the executions: IBKR reports only today's. Nor is
+    one of today with an id they don't carry: a target's that filled on an earlier day, booked only now."""
     reported, today = {str(f.order_id) for f in executions}, clock.session_date()
     by_order: Dict[str, float] = {}
     loose = 0.0
@@ -193,7 +194,7 @@ def not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -
         qty, oid, at = float(b.get("quantity") or 0.0), str(b.get("broker_order_id") or ""), _utc(b.get("ts"))
         if oid and oid in reported:
             by_order[oid] = by_order.get(oid, 0.0) + qty
-        elif at is not None and clock.session_date(at) == today:
+        elif not oid and at is not None and clock.session_date(at) == today:
             loose += qty
     out: List[Tuple[Any, float]] = []
     for f in sorted(executions, key=lambda f: _utc(f.ts) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)):
@@ -417,8 +418,10 @@ class ProtectiveStops:
                 return
             o.unseen += 1
             if o.unseen >= self.LOST_AFTER_POLLS and not (seen := self._filled_unseen(book, fill, o)):
-                if seen is None:
-                    self._look_again(o.trade_id)         # what it filled is booked once the executions can be read
+                if seen is None or book is self._targets:
+                    # what it filled is booked once the executions can be read - or, for a target that filled on an
+                    # earlier day, whose execution is gone, from the shares it took off the stop beside it
+                    self._look_again(o.trade_id)
                 self._lose(book, o, "the broker no longer knows it")
         else:
             o.unseen = 0
@@ -609,11 +612,12 @@ class ProtectiveStops:
                         order_id=order_id, exit_time=filled_at([f for f, _ in fills]))
 
     def _book_what_cut_the_stop(self, t: Dict[str, Any], working: List[OrderResult]) -> Optional[bool]:
-        """Book the part of a trade that its first target sold on an earlier day, while the app was off: that execution
-        is gone from the broker's list, but the stop beside it still works for fewer shares than the app last asked it
-        to (the order audit says), and only the group the two share takes shares off a stop on its own - the ones the
-        target sold. They are booked at the target's limit, which a limit order fills at or better, and the record's
-        notes say so. Never more than the records hold beyond the account, nor what is booked from that target already.
+        """Book the part of a trade that its first target sold on an earlier day, unseen (the app was off, or the
+        Gateway down over the change of day): that execution is gone from the broker's list, but the stop beside it
+        still works for fewer shares than the app last asked it to (the order audit says), and only the group the two
+        share takes shares off a stop on its own - the ones the target sold. They are booked at the target's limit,
+        which a limit order fills at or better, and the record's notes say so. Never more than the records hold beyond
+        the account, nor what is booked from that target already.
         A stop the app cut itself (_fit_to_shares) was asked for that size, and shares sold by hand cut no stop: both
         are left to the share-count warning. Returns whether anything was booked, None when the account can't be
         read."""
@@ -705,7 +709,7 @@ class ProtectiveStops:
         * a ``part`` of the position (the first target) waits that minute out, whatever the lists show, and after it for
           as long as the ``executions`` can't be read (None) and the account doesn't show every share on record. That
           part may have gone already, and nothing caps a second one: it would take the shares that were to run on.
-          Only profit waits on it;
+          Only profit waits on it (a time exit due meanwhile goes for the whole: ExitManager._manage);
         * a whole exit that isn't protective (a target, the end of the day, a close by hand) waits within that minute
           when its stock has another record and the account shows fewer shares than the two hold: nothing says yet
           whose were sold, and it could sell the other's. With one record there is nothing to guess: all that is left
