@@ -677,9 +677,14 @@ The app is built to be left running:
   executions show it filled, and taken as never sent only once IBKR shows it neither, half a minute on.
   Nothing goes out in its place meanwhile: an entry's play stays sent and Autopilot keeps its slot
   (handed back if the order never went out), a position's exit waits, and a stop or target found resting
-  is taken over rather than placed twice. The dashboard hears of an unanswered exit at once - its stop at
-  the broker may already be cancelled for it - and of any order still not found a minute and a half on,
-  again every five minutes, even while IBKR's orders can't be read or the Gateway is down.
+  is taken over rather than placed twice. An unanswered *target* holds the position's own exit back as well,
+  since both could sell the shares: found resting, it is cancelled along with the stop before the exit goes,
+  and the exit waits while IBKR's orders can't be read or don't show it yet (half a minute at most once they
+  can be). Only an exit at the stop never waits for it: the target is cancelled as soon as it shows. The
+  dashboard hears of an unanswered exit at once - its stop at the broker may already be cancelled for it -
+  and of any order still not found a minute and a half on (but for such a target: the stop protects the
+  position meanwhile), again every five minutes, even while IBKR's orders can't be read or the Gateway is
+  down.
 * **A fill the trade log can't save is saved on the next pass, never lost.** A busy database is waited
   on first: SQLite waits up to 30 s for another writer to finish (sqlite3 alone waits 5), and a trade's
   opening, close, part taken off or stop move it still turns away as locked is tried twice more, a moment
@@ -1309,7 +1314,8 @@ Two rules keep it safe:
   connection down too: no list is no empty list), or is still reloading after a connect,
   the exit waits rather than go out beside one - and goes within seconds once it may.
   Once a full list has shown nothing of an earlier run's for a position (or the app
-  opened it itself), a list that can't be read no longer holds its exit back.
+  opened it itself), a list that can't be read no longer holds its exit back - unless its
+  target got no answer from IBKR as it was placed (see *Running 24/7*).
   What a position's own stop, target or exit filled while the app was off is booked before
   anything else is sold for it, from IBKR's executions: such an order is done, so it is no longer
   among the working ones, and the record would still hold - and sell again - the shares it sold.

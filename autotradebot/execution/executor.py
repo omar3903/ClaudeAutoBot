@@ -958,7 +958,7 @@ class Executor(ProtectiveStops):
         if wait:
             return {"ok": False, "wait": True, "reason": wait}
         # a stop or target an earlier run left, not taken over yet (just after a start), is stood down like this run's
-        wait = self._take_over_for_exit(t, working, executions)
+        wait = self._take_over_for_exit(t, working, executions, reason)
         if wait:
             fresh = self.repo.get_trade(trade_id)
             if not fresh or fresh["status"] == "CLOSED":     # one filled while the app was off, for all of it
