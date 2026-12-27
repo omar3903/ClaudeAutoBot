@@ -3283,6 +3283,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         return out
 
     def close_all_positions(self, reason: str = "manual-all") -> Dict[str, Any]:
+        """Exit every position held on the account orders go to, at the market. When some exits weren't sent the answer
+        is a refusal, whose ``reason`` - what the page shows - says how many went out all the same, and why each of the
+        others didn't, or may have (the broker gave no answer in time): taken for "nothing was sent", the same shares
+        could be sold again by hand."""
         trades = self._trades_or_none()
         if trades is None:
             return {"ok": False, "reason": "Couldn't read the open positions, so no exit was sent - try again.",
@@ -3292,9 +3296,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return {"ok": True, "note": "No open positions to exit.", "results": []}
         results = self._close_all(held, reason=reason)
         failed = [r for r in results if not r["ok"]]
-        note = (f"Exit sent for {len(held) - len(failed)} of {len(held)} position(s)."
-                + (f" Not sent: {', '.join(r['symbol'] for r in failed)}." if failed else ""))
-        return {"ok": not failed, "note": note, "results": results}
+        note = f"Exit sent for {len(held) - len(failed)} of {len(held)} position(s)."
+        if not failed:
+            return {"ok": True, "note": note, "results": results}
+        why: Dict[str, List[str]] = {}                    # one reason often holds for all of them: the market is closed
+        for r in failed:
+            why.setdefault(str(r["reason"] or "not sent").rstrip("."), []).append(r["symbol"])
+        note = " ".join([note] + [f"{', '.join(symbols)}: {text}." for text, symbols in why.items()])
+        return {"ok": False, "reason": note, "note": note, "results": results}
 
     def _close_all(self, trades: List[Dict[str, Any]], reason: str) -> List[Dict[str, Any]]:
         """Send every close, a thread per position - the executor still sends them one at a

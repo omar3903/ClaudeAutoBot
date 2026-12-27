@@ -759,7 +759,9 @@ force-quit (positions, and entry orders still working, are then left **unmanaged
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
-the market at any time, including while quitting.
+the market at any time, including while quitting. When Exit all can't send every
+exit, the message says how many it sent and why each of the others didn't go;
+**Exit pair** says which leg didn't, and why.
 
 ## Trade records
 

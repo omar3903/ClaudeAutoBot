@@ -1865,6 +1865,29 @@ def test_close_all_sends_every_exit(engine):
     assert [t["id"] for t in engine.repo.open_trades()] == [parked]         # other platforms untouched
 
 
+def test_an_exit_all_that_couldnt_close_everything_says_what_was_sent_and_why_the_rest_wasnt(engine, monkeypatch):
+    """The page reads why something was refused in ``reason``: without one it said only that the app had answered with
+    an error - as if nothing had been sent."""
+    client = _client(engine, monkeypatch)
+    for s in ("AAA", "BBB", "CCC"):
+        _open(engine, s)
+    refused = {"BBB": "An exit order for this BBB position is already working."}
+
+    def close(tid, reason="manual"):
+        why = refused.get(engine.repo.get_trade(tid)["symbol"])
+        return {"ok": False, "reason": why} if why else {"ok": True, "status": "SUBMITTED"}
+
+    monkeypatch.setattr(engine.executor, "close_trade", close)
+    out = client.post("/api/trades/close-all", json={})
+    assert out.status_code == 400 and out.json()["reason"] == (
+        "Exit sent for 2 of 3 position(s). BBB: An exit order for this BBB position is already working.")
+
+    refused = dict.fromkeys(("AAA", "BBB", "CCC"), "The market is closed until Monday 09:30 ET.")
+    why = client.post("/api/trades/close-all", json={}).json()["reason"]
+    assert why.startswith("Exit sent for 0 of 3 position(s). ") and all(s in why for s in ("AAA", "BBB", "CCC"))
+    assert why.count("The market is closed until Monday 09:30 ET.") == 1       # one reason for all of them: said once
+
+
 # ---------------------------------------------------------------- broker vs database
 def test_a_record_goes_only_after_repeated_misses_on_a_settled_connection(engine):
     tid = _open(engine, "AAPL")
