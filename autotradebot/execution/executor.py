@@ -955,9 +955,9 @@ class Executor(ProtectiveStops):
         wait = self._too_soon(t, partial, reason, executions)
         if wait:
             return {"ok": False, "wait": True, "reason": wait}
-        # the stop resting at the broker first: two exits on one position must never both fill. (One cut to the fewer
-        # shares the account holds gives up the part coming off from what it does cover - all of it, stood down below)
-        covered = self._covered(trade_id, wanted)
+        # the stop resting at the broker first: two exits on one position must never both fill. (Where the account holds
+        # fewer shares than the record, the part comes off those - and a stop left none of them is stood down below)
+        covered = self._covered(t, wanted, working) if partial else 0.0
         if partial and covered - float(qty) > 1e-9:
             if not self._shrink_stop(trade_id, covered - float(qty)):
                 return {"ok": False, "wait": True,

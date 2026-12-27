@@ -851,11 +851,19 @@ class ProtectiveStops:
         self._cut.discard(trade_id)
         self._cut_said.pop(trade_id, None)
 
-    def _covered(self, trade_id: str, qty: float) -> float:
-        """The shares of a record's ``qty`` its orders at the broker cover: all of them, but for a stop cut to the
-        fewer shares the account holds."""
-        st = self._stops.get(trade_id)
-        return min(qty, st.qty) if st is not None and trade_id in self._cut else qty
+    def _covered(self, t: Dict[str, Any], qty: float, working: List[OrderResult]) -> float:
+        """The shares of a record's ``qty`` that its stop may cover: all of them, or the fewer the account holds for it
+        (less those the stock's other records' orders cover) - what a part exit leaves its stop comes off these. Asked
+        of the account each time: that a stop was cut to the shares held (``_cut``) is forgotten in a restart, and one
+        not cut yet covers too many. With no word on the shares held, no more than the stop rests for."""
+        st = self._stops.get(t["id"])
+        if st is None:
+            return qty
+        held, long = self._held_quantity(t["symbol"]), t["side"] == "LONG"
+        if held is None:
+            return min(qty, st.qty)
+        others = self._covered_for_others(t["id"], t["symbol"], t["side"], Side.SHORT if long else Side.LONG, working)
+        return max(0.0, min(qty, (held if long else -held) - others))
 
     def _say_cut(self, t: Dict[str, Any], left: float) -> None:
         """Say, once for each size, that a record's stop covers ``left`` shares because the account holds fewer than
@@ -1062,11 +1070,11 @@ class ProtectiveStops:
 
         Per record, its stop's shares: a stop and its target share a group, and the broker cuts the stop by what
         the target fills, so the stop is what the pair can still close, less what it has filled itself. A target with
-        no stop beside it counts for what it has left to fill. The orders this run follows are counted as it holds them (a size changed
-        earlier in this pass included); of the broker's list (``working``), only the ``stop:`` / ``tgt:`` orders
-        of other records that this run doesn't follow - an earlier run's, not taken over yet. A record on the
-        other side of the stock is no claim on these shares; one whose side can't be read is counted, the
-        cautious way."""
+        no stop beside it counts for what it has left to fill. The orders this run follows are counted as it holds
+        them (a size changed earlier in this pass included); of the broker's list (``working``), only the ``stop:`` /
+        ``tgt:`` orders of other records that this run doesn't follow - an earlier run's, not taken over yet. A
+        record on the other side of the stock is no claim on these shares; one whose side can't be read is counted,
+        the cautious way."""
         stops: Dict[str, float] = {}
         targets: Dict[str, float] = {}
 
