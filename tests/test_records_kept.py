@@ -373,6 +373,19 @@ def test_the_account_id_leaves_the_records_only_masked(engine, monkeypatch, capl
         assert FIRST not in text and SECOND not in text
 
 
+def test_the_record_of_another_accounts_trade_shows_nothing_of_the_connected_ones_holding(engine, monkeypatch):
+    tid = _opened(engine)                                                   # 5 of AAA in the first account
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", 5.0)], SECOND: [("AAA", 500.0)]})
+    engine._refresh_account()
+    rec = engine.trade_record(tid)
+    assert rec["on_current_venue"] and not rec["other_account"] and rec["broker_position"]["quantity"] == 5.0
+    _log_in(engine, monkeypatch, SECOND)
+    engine._refresh_account()
+    rec = engine.trade_record(tid)
+    assert rec["other_account"] and not rec["on_current_venue"] and rec["broker_position"] is None
+    assert rec["trade"]["account"] == "…0001"
+
+
 # ---------------------------------------------------------------- what each account's closed trades made
 def _made_in_both(engine, monkeypatch, first=90.0, second=101.0):
     """A day trade of 5 closed today in the first account (50 lost) and one in the second (5 made), connected now."""

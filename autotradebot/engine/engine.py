@@ -3349,14 +3349,17 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                          else f"{what}: counted in statistics again.")}
 
     def trade_record(self, trade_id: str) -> Optional[Dict[str, Any]]:
-        """The stored record of one trade, plus what the broker holds for it now."""
+        """The stored record of one trade, plus what the broker holds for it now: nothing for an open trade of
+        another account than the one connected (``other_account``) - shares of the stock held there aren't its own."""
         rec = self.repo.trade_record(trade_id)
         if rec is None:
             return None
         t = rec["trade"]
         venue = t.get("broker") or "paper"
         rec["venue_label"] = venue_label(venue)
-        rec["on_current_venue"] = venue == self._venue
+        held = self.repo.get_trade(trade_id) if t["status"] == "OPEN" else None
+        rec["other_account"] = venue == self._venue and bool((held or {}).get("other_account"))
+        rec["on_current_venue"] = venue == self._venue and not rec["other_account"]
         rec["broker_position"] = None
         if t["status"] == "OPEN" and rec["on_current_venue"] and self._account is not None:
             pos = self._account.position(t["symbol"])

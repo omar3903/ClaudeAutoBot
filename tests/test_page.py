@@ -213,6 +213,26 @@ def test_a_streamed_price_leaves_the_row_of_another_accounts_position_alone(page
     assert out["away"] == "as drawn" and "61.00" in out["here"]
 
 
+def test_the_record_of_another_accounts_position_names_its_account_and_offers_no_exit(page):
+    out = page(OPEN_TRADES + """
+        const usual = globalThis.fetch;
+        const record = async (id, account, server) => {
+          answers[`/api/trades/${id}/chart`] = { ok: false, reason: "none" };
+          globalThis.fetch = async (url, o) => url.endsWith("/record") ? { ok: true, status: 200, json: async () => ({ play: null, fills: [], orders: [],
+            trade: trade(id, "AAA", account), venue_label: "IBKR paper", broker_position: null, ...server }) } : usual(url, o);
+          await B.openRecord(id); await settle();
+          const html = el("#drawer-body .rec-side").innerHTML;
+          return [html.match(/At the broker<\\/span><span>([^<]*)/)[1], /id="rec-exit"\\s+disabled/.test(html)];
+        };
+        return { away: await record("t1", "…0001", { on_current_venue: false, other_account: true }),
+                 here: await record("t2", "…0002", { on_current_venue: true, other_account: false }),
+                 platform: await record("t3", "…0002", { on_current_venue: false, other_account: false }) };
+    """)
+    assert out["away"] == ["held in your IBKR account …0001 — log IB Gateway back in to it to manage", True]
+    assert out["here"] == ["not reported yet", False]
+    assert out["platform"] == ["held on IBKR paper — switch to it to manage", True]
+
+
 def test_the_pl_summary_names_the_other_ibkr_accounts_row_by_its_last_characters(page):
     out = page("""
         const { S } = await load("state.js"), { loadStats } = await load("blotter.js");

@@ -556,6 +556,7 @@ function renderRecord(rec) {
   const partOff = t.initial_quantity && Math.abs(t.initial_quantity - t.quantity) > 1e-9;   // as the open row says it
   const fills = rec.fills || [], orders = rec.orders || [];
   const atBroker = bp ? `${num(bp.quantity, 0)} @ ${num(bp.market_price)} · <span class="${bp.unrealized_pl >= 0 ? "pl-pos" : "pl-neg"}">${usd(bp.unrealized_pl)}</span>`
+    : rec.other_account ? `held in your IBKR account ${escapeHtml(t.account || "")} — log IB Gateway back in to it to manage`
     : rec.on_current_venue ? "not reported yet" : `held on ${escapeHtml(rec.venue_label)} — switch to it to manage`;
   $("#drawer-title").textContent = `${t.symbol} · ${open ? "open" : "closed"} trade`;
   $("#drawer-body .rec-side").innerHTML = `
