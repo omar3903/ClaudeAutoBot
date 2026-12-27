@@ -1887,6 +1887,41 @@ def test_a_part_exit_beside_a_stop_cut_to_the_shares_held_never_adds_up_to_more_
     assert repo.get_trade("t1")["quantity"] == 10 - sent and _sizes(ex) == resting
 
 
+@pytest.mark.parametrize("held, sent, resting", [(7, 5, {"t1": 2.0}), (4, 4, {})])
+def test_a_part_exit_beside_a_stop_an_earlier_run_cut_never_adds_up_to_more_than_the_shares_held(held, sent, resting):
+    broker, repo, ex, _ = _setup()
+    ex.sync_open_orders()
+    broker.positions["AAA"] = held
+    ex.sync_open_orders()
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": float(held)}                                   # cut - and the app starts again
+    ex = _executor(broker, repo)
+    ex.STAND_DOWN_S = ex.STAND_DOWN_POLL_S = 0.0
+    ex.sync_open_orders()
+    assert _sizes(ex) == {"t1": float(held)}
+    assert ex.close_trade("t1", reason="target-1", qty=5)["ok"]
+    assert [o.quantity for o in broker.exits()] == [sent] and _sizes(ex) == resting
+
+
+def test_a_part_exit_beside_a_stop_not_cut_yet_leaves_it_the_shares_that_will_be_there():
+    broker, _, ex, _ = _setup()
+    ex.sync_open_orders()
+    broker.positions["AAA"] = 7                                                # three sold outside the app just now
+    assert ex.close_trade("t1", reason="target-1", qty=5)["ok"]
+    assert [o.quantity for o in broker.exits()] == [5] and _sizes(ex) == {"t1": 2.0}
+
+
+def test_a_part_exit_tried_again_leaves_the_stop_cut_for_the_first_try_resting():
+    broker, _, ex, _ = _setup()
+    ex.sync_open_orders()
+    out = ex.close_trade("t1", reason="target-1", qty=5)
+    broker.reports[out["order_id"]] = OrderResult(order_id=out["order_id"], status="REJECTED", symbol="AAA",
+                                                  submitted_qty=5)
+    ex._on_order_update(broker.reports[out["order_id"]])                       # refused, and tried again at once
+    assert ex.close_trade("t1", reason="target-1", qty=5)["ok"]
+    assert _sizes(ex) == {"t1": 5.0} and "1" not in broker.cancelled          # (order 1 is the stop)
+
+
 def test_a_stop_goes_when_the_account_holds_none_of_its_shares_and_comes_back_with_them():
     broker, _, ex, heard = _setup()
     ex.STOP_RETRY_S = ex.SHARES_RETRY_S = 0.0

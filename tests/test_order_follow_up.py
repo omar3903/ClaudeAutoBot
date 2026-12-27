@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 from types import SimpleNamespace
 
@@ -37,6 +38,8 @@ class _Repo:
         self.settled = []                        # (play id, status, outcome) - what became of each sent play
         self.paid = []                           # (trade id, ENTRY | EXIT, broker order id, commission) per booking
         self.filled = []                         # (trade id, ENTRY | EXIT, when it filled) per booking
+        self.fills = []                          # the exits booked, as trade_record gives a trade's fills
+        self.audit = []                          # the order audit's rows (_AuditedRepo)
 
     def settle_play(self, play_id, status, outcome=None):
         self.settled.append((play_id, status, outcome))
@@ -47,6 +50,21 @@ class _Repo:
 
     def get_trade(self, tid):
         return dict(self.t[tid]) if tid in self.t else None
+
+    def trade_record(self, tid):
+        """The trade, the exits booked off it and the orders sent for it, as Repository.trade_record gives them."""
+        return {"trade": self.get_trade(tid), "fills": [f for f in self.fills if f["trade_id"] == tid],
+                "orders": [{**{k: r[k] for k in ("action", "ok", "message", "request")},
+                            "ts": r["ts"].isoformat() if r["ts"] else None,
+                            "order_id": str(r["response"].get("order_id") or "")}
+                           for r in self.audit if r["trade_id"] == tid]} if tid in self.t else None
+
+    def _exit_booked(self, tid, qty, price, commission, order_id, exit_time):
+        at = exit_time or dt.datetime.now(dt.timezone.utc)
+        self.paid.append((tid, "EXIT", order_id, commission))
+        self.filled.append((tid, "EXIT", exit_time))
+        self.fills.append({"trade_id": tid, "leg": "EXIT", "quantity": float(qty), "price": price,
+                           "commission": commission, "broker_order_id": order_id, "ts": at.isoformat()})
 
     def update_trade_risk(self, tid, **kw):
         self.t[tid].update({k: v for k, v in kw.items() if v is not None})
@@ -63,16 +81,14 @@ class _Repo:
 
     def close_trade(self, tid, exit_price, exit_reason="", decision_price=None, submitted_at=None, commission=0.0,
                     broker_order_id="", exit_time=None):
+        self._exit_booked(tid, self.t[tid]["quantity"], exit_price, commission, broker_order_id, exit_time)
         self.t[tid].update(status="CLOSED", exit_price=exit_price, exit_reason=exit_reason,
                            exit_decision_price=decision_price, exit_submitted_at=submitted_at)
-        self.paid.append((tid, "EXIT", broker_order_id, commission))
-        self.filled.append((tid, "EXIT", exit_time))
         return dict(self.t[tid])
 
     def reduce_trade(self, tid, exit_qty, exit_price, exit_reason="", commission=0.0, stop_price=None,
                      target_price=None, broker_order_id="", exit_time=None):
-        self.paid.append((tid, "EXIT", broker_order_id, commission))
-        self.filled.append((tid, "EXIT", exit_time))
+        self._exit_booked(tid, exit_qty, exit_price, commission, broker_order_id, exit_time)
         t = self.t[tid]
         t["quantity"] -= exit_qty
         t["banked_pl"] = t.get("banked_pl", 0.0) + (exit_price - t["entry_price"]) * exit_qty
@@ -1405,10 +1421,6 @@ def test_the_order_sync_skips_an_order_the_broker_cant_read_but_logs_any_other_f
 # ---------------------------------------------------------------- the order audit
 class _AuditedRepo(_Repo):
     """The fake repository, keeping the order audit's rows as the real one is handed them."""
-
-    def __init__(self, trades):
-        super().__init__(trades)
-        self.audit = []
 
     def record_order_audit(self, action, request, response, ok, broker, play_id="", trade_id="", message="",
                            ts=None):

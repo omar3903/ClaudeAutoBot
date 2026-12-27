@@ -951,8 +951,14 @@ class Executor(ProtectiveStops):
         """close_trade's work once it holds the trade's resting orders: stand them down, then send the exit."""
         trade_id, held_on = t["id"], t.get("broker") or "paper"
         working = self._working_or_none()
+        # what the trade's own orders filled while the app was off comes off its record before anything is sold from it
+        t, executions, wait = self._unseen_fills_first(t, working, qty)
+        if t["status"] == "CLOSED":
+            return {"ok": True, "status": "FILLED", "trade": t, "by": "broker-stop"}
+        if wait:
+            return {"ok": False, "wait": True, "reason": wait}
         # a stop or target an earlier run left, not taken over yet (just after a start), is stood down like this run's
-        wait = self._take_over_for_exit(t, working)
+        wait = self._take_over_for_exit(t, working, executions)
         if wait:
             fresh = self.repo.get_trade(trade_id)
             if not fresh or fresh["status"] == "CLOSED":     # one filled while the app was off, for all of it
@@ -978,9 +984,12 @@ class Executor(ProtectiveStops):
             # taken over, too: an exit of the app's own beside it would sell the same shares twice
             return {"ok": False, "wait": True,
                     "reason": "The target resting at the broker takes this part off - it is left to the target."}
-        # the stop resting at the broker first: two exits on one position must never both fill. (One cut to the fewer
-        # shares the account holds gives up the part coming off from what it does cover - all of it, stood down below)
-        covered = self._covered(trade_id, wanted)
+        wait = self._too_soon(t, partial, reason, executions)
+        if wait:
+            return {"ok": False, "wait": True, "reason": wait}
+        # the stop resting at the broker first: two exits on one position must never both fill. (Where the account holds
+        # fewer shares than the record, the part comes off those - and a stop left none of them is stood down below)
+        covered = self._covered(t, wanted, working) if partial else 0.0
         if partial and covered - float(qty) > 1e-9:
             if not self._shrink_stop(trade_id, covered - float(qty)):
                 return {"ok": False, "wait": True,
@@ -1010,10 +1019,21 @@ class Executor(ProtectiveStops):
                                   f"position (closed or removed outside the app?) - no exit sent."}
             # never sell more than is there, counting exits already working on the same shares -
             # the app's own, and any other closing orders at the broker (a close of shares without a record too)
-            qty = min(qty, abs(held) - self._closing_quantity(t["symbol"], _exit_side(t["side"]), working))
+            closing = self._closing_quantity(t["symbol"], _exit_side(t["side"]), working)
+            qty = min(qty, abs(held) - closing)
             if qty <= 0:
                 return {"ok": False, "reason": f"Exit orders already working cover all {abs(held):,.0f} "
                                                f"{t['symbol']} shares held - no exit sent."}
+            # nor the shares a stop resting for another record of the stock covers, which bite only when the account is
+            # short of the records: a resting order hasn't sold them, and an exit taking them would leave it to sell
+            # shares that aren't there. What it covers is protected at the broker, so an exit at the stop waits here too
+            others = self._covered_for_others(trade_id, t["symbol"], t["side"], _exit_side(t["side"]), working,
+                                              unfilled=True)
+            qty = min(qty, abs(held) - closing - others)
+            if qty <= 1e-9:
+                return {"ok": False, "wait": True,
+                        "reason": f"The account holds {abs(held):,.0f} {t['symbol']} shares, and the stop resting for "
+                                  f"another record covers them - none are left for this one to sell."}
             if not partial and qty < wanted - 1e-9:
                 # fewer shares to sell than the record holds - some went without the record hearing (a stop that filled
                 # while the app was off, say), or another exit is selling them: the exit books what it sells, never the
@@ -1230,6 +1250,12 @@ class Executor(ProtectiveStops):
                 self.adopt_working_orders()
             except Exception:  # noqa: BLE001
                 log.exception("taking over the orders already working failed")
+        # ...and book what the open trades' own stops, targets and exits filled while the app was off: ahead of the
+        # entries, which are booked for the shares the account holds beyond the records
+        try:
+            self._look_for_unseen_fills()
+        except Exception:  # noqa: BLE001
+            log.exception("looking for the fills nothing here followed failed")
         # ...and, once they are, book the entries it sent that filled while the app was off
         if self._entries_due and not self._adopt_due:
             try:
@@ -1862,7 +1888,8 @@ class Executor(ProtectiveStops):
             raise self._booking_failed(key, play.symbol, "entry", e) from e
         self._booked(key, play.symbol, "entry")
         self._note_brackets(tid, play, order_id)
-        self._left_looked.add(tid)                      # a record this run made: no earlier run left orders for it
+        self._left_looked.add(tid)                      # a record this run made: no earlier run left orders for it...
+        self._fills_looked.add(tid)                     # ...nor has one of its own filled that this run didn't follow
         play.status = PlayStatus.FILLED
         play.trade_id = tid
         self.bus.publish("order.filled", kind="entry", trade_id=tid, symbol=play.symbol,
