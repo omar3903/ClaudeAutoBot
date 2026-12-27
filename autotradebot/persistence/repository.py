@@ -611,9 +611,12 @@ class Repository:
             return {**trade_to_dict(t), **({"other_account": self._elsewhere(t)} if t.status == "OPEN" else {})}
 
     def get_open_trade_for_symbol(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """The latest open trade of ``symbol`` - on any venue, but none opened in another account than the one
+        connected on its venue now (_elsewhere): its shares aren't held here."""
         with session_scope() as s:
-            t = s.execute(select(Trade).where(Trade.symbol == symbol, Trade.status == "OPEN")
-                          .order_by(Trade.entry_time.desc())).scalars().first()
+            rows = s.execute(select(Trade).where(Trade.symbol == symbol, Trade.status == "OPEN")
+                             .order_by(Trade.entry_time.desc())).scalars().all()
+            t = next((r for r in rows if not self._elsewhere(r)), None)
             return trade_to_dict(t) if t else None
 
     def delete_trade(self, trade_id: str, open_only: bool = False) -> bool:

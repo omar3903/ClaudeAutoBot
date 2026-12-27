@@ -310,6 +310,21 @@ def test_a_position_is_exited_beside_the_exit_of_another_account(engine, monkeyp
     assert [(o.tag, o.submitted_qty) for o in orders.sent] == [(f"exit:{mine}", 5)] and orders.cancelled == []
 
 
+def test_positions_of_another_account_take_none_of_autopilots_places(engine, monkeypatch):
+    ap = engine.autopilot
+    ap.enabled, ap.max_auto_positions = True, 3
+    ap._auto_trade_ids.update(_opened(engine, symbol, days_ago=0) for symbol in ("AAA", "BBB", "CCC"))
+    monkeypatch.setattr(clock, "is_market_open", lambda *a, **k: True)
+    assert ap.status()["headline"]["state"] == "full"
+    _log_in(engine, monkeypatch, SECOND)
+    status = ap.status()
+    assert status["open_auto_positions"] == 0 and "0 of 3 positions" in status["headline"]["text"]
+    assert ap._open_risk_dollars(ap._open_auto_trades(), []) == 0.0
+    assert engine.repo.get_open_trade_for_symbol("AAA") is None             # free to be entered in this account
+    _log_in(engine, monkeypatch, FIRST)
+    assert ap.status()["headline"]["state"] == "full" and engine.repo.get_open_trade_for_symbol("AAA")
+
+
 def test_a_quit_doesnt_wait_for_a_position_of_another_account(engine, monkeypatch):
     tid = _opened(engine)
     _log_in(engine, monkeypatch, SECOND)

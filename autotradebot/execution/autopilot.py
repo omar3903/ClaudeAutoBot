@@ -864,11 +864,13 @@ class AutoPilot:
 
     # ------------------------------------------------------------------ #
     def _open_auto_trades(self) -> Optional[List[Dict[str, Any]]]:
-        """The open trades Autopilot entered, on the account orders go to. The ids it remembers cover
-        this run; after a restart the trade's own record says who took it (``entry_context.by``) -
-        otherwise every cap would start from nothing with its positions still open. Pair legs are the
-        pair desk's. None when the trades can't be read: an empty list would count no positions and let
-        every cap through, so consider() skips the pass instead (the status strip shows none)."""
+        """The open trades Autopilot entered, on the account orders go to: one opened in another IBKR account
+        than the one connected (``other_account``) can't be closed from here, so it would hold its place for as
+        long as that account is away. The ids it remembers cover this run; after a restart the trade's own
+        record says who took it (``entry_context.by``) - otherwise every cap would start from nothing with its
+        positions still open. Pair legs are the pair desk's. None when the trades can't be read: an empty list
+        would count no positions and let every cap through, so consider() skips the pass instead (the status
+        strip shows none)."""
         try:
             opens = self.engine.repo.open_trades()
         except Exception:  # noqa: BLE001
@@ -877,7 +879,8 @@ class AutoPilot:
         venue = getattr(self.engine, "_venue", None)
         mine = []
         for t in opens:
-            if t.get("pair_id") or (venue is not None and (t.get("broker") or "paper") != venue):
+            if (t.get("pair_id") or t.get("other_account")
+                    or (venue is not None and (t.get("broker") or "paper") != venue)):
                 continue
             taken_by = (t.get("entry_context") or {}).get("by") if isinstance(t.get("entry_context"), dict) else None
             if t["id"] in self._auto_trade_ids or t.get("play_id") in self._auto_play_ids or taken_by == "autopilot":

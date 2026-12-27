@@ -303,7 +303,8 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   for them and a quit doesn't wait for them: a banner names them and both accounts
   until the first is connected again. Their shares and their orders aren't counted
   as the connected account's either: a position it holds in the same stock keeps
-  its own record, stop and exit. A record from before the account was kept
+  its own record, stop and exit, and Autopilot's limits count only the positions
+  in the connected account. A record from before the account was kept
   gets it as soon as the connected account is seen to hold its shares; until then
   it is taken for that account's, unless other open records are another account's.
 - Before any exit the app asks the broker what it actually holds. If the
