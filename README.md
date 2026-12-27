@@ -742,7 +742,7 @@ positions:
 |---|---|
 | **Paper** | working entry orders are cancelled, every open paper position is closed at the market, the simulator is reset to `account.paper_start_cash` (when trading on it), and the app shuts down |
 | **Live, positions open** | a dialog lists them: **Exit all & quit** closes every one and shuts down once they're out; **Cancel** keeps them open and the app running, so their exits stay managed |
-| **Live, nothing open** | the app shuts down - but asks first while an entry order is still working |
+| **Live, nothing open** | the app shuts down - but asks first while an entry order is still working, or one sent before the app last connected is still being looked for |
 | **IBKR (paper or live), swing positions with a stop at the broker** | the dialog also offers **Keep them open & quit**: those positions stay open, protected by their stop orders resting at IBKR, and the app picks them up again when it starts; day trades, pair legs and any position without a resting stop are closed first. Targets and trailing are not worked while the app is off |
 
 **After hours** an exit can't fill, so the app never sends one into a closed exchange - and never takes a
@@ -755,9 +755,14 @@ the app unlocks.
 
 **On IBKR a quit also waits for the entry orders it cancels.** An entry may have filled in part, or fill before
 the cancel arrives, so the app follows each one until IBKR says how it ended: shares it bought get their record and
-are closed like any other position. The banner names the stocks it waits for. When IBKR hasn't answered 90 seconds
+are closed like any other position. Right after a start or a **Reconnect** it waits for the entries sent before that
+as well: one may have filled while nothing followed it, and IBKR's lists take a minute to reload, so its shares have no
+record yet. The quit dialog says the app is still looking for it, and the quit goes on once it has looked: one still
+working is cancelled, and what one bought is booked and closed. With no such entry in the play log it waits for nothing,
+nor does a quit on the simulator. The banner names the stocks it waits for. When IBKR hasn't answered 90 seconds
 after the last position is out (IB Gateway is down, say), the app shuts down with a warning that names the order: it
-may still be live at the broker, so check it in TWS or IBKR Mobile and cancel it there.
+may still be live at the broker, or have bought shares with no record and no stop, so check it in TWS or IBKR Mobile
+and cancel it there.
 
 The Active orders tab has **Cancel working orders**: every working entry, exit and stray order in the account
 orders go to is cancelled;
@@ -766,9 +771,9 @@ the stops protecting open positions stay (close the position and its stop goes w
 While it closes out, a red banner shows what's left and the app is **locked**:
 routing, filters, strategies, scan settings, Autopilot, scanning and new entries
 are refused (the API says why) — only exits go through. Closes that haven't
-filled are re-sent every 30 s. Open positions that can't be read (the database is
-busy, say) are never taken for none: a quit is refused, or looks again a few
-seconds later. If the app is stopped mid-quit, the quit resumes
+filled are re-sent every 30 s. Open positions, or entries sent before, that can't be
+read (the database is busy, say) are never taken for none: a quit is refused, or looks
+again a few seconds later. If the app is stopped mid-quit, the quit resumes
 on the next start - the entries it had cancelled are looked up at IBKR first, too.
 Ctrl+C in live mode asks in the dashboard; press it again within 10 s to
 force-quit (positions, and entry orders still working, are then left **unmanaged**).

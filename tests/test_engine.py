@@ -1716,8 +1716,8 @@ def _quit_resumed(engine, broker):
     engine.executor.adopt_working_orders()
 
 
-def _play_sent(engine):
-    play = _play("AAA")
+def _play_sent(engine, side=Side.LONG):
+    play = _play("AAA", side)
     play.suggested_qty = 10
     engine.repo.record_play(play)
     engine.repo.set_play_status(play.id, "SUBMITTED", "autopilot")
@@ -1797,6 +1797,175 @@ def test_a_quit_resumed_by_the_next_start_waits_for_what_its_entry_bought_while_
     _sync_pass(engine)
     [t] = engine.repo.open_trades()
     assert t["quantity"] == 4 and [o.client_tag for o in broker.orders] == [f"exit:{t['id']}"]
+
+
+def _bought(play, qty=4, side=Side.LONG):
+    """The broker's execution of an entry sent for ``play``."""
+    return Fill(order_id="1", symbol=play.symbol, side=side, quantity=qty, price=100.0,
+                ts=dt.datetime.now(dt.timezone.utc), tag=play.id)
+
+
+def _just_connected(engine, monkeypatch, broker):
+    """The app started a moment ago on ``broker`` - or Reconnect was pressed - whose lists take a minute to reload: what
+    earlier entries bought isn't looked for before that. Returns the event the shutdown sets, and what the dashboard
+    hears."""
+    time.sleep(0.02)                                                        # (the clock moves in steps of a few ms)
+    broker.connected_since = time.monotonic() - 1
+    engine._broker, engine._venue = broker, "ibkr-paper"
+    engine.executor.rebind(broker, venue="ibkr-paper")
+    engine.executor._exchange_closed = lambda: None                         # the regular session, whenever this runs
+    engine.executor.STAND_DOWN_S = engine.executor.STAND_DOWN_POLL_S = 0.0
+    engine.executor.adopt_working_orders()
+    done, heard = threading.Event(), []
+    engine.on_shutdown = done.set
+    monkeypatch.setattr(engine, "_publish", lambda topic, **p: heard.append((topic, p)))
+    return done, heard
+
+
+def _quit_notes(heard):
+    return [p["note"] for topic, p in heard if topic == "quit.done"]
+
+
+@pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
+def test_a_quit_right_after_a_start_waits_for_what_an_earlier_entry_bought_and_closes_it(engine, monkeypatch, side):
+    play = _play_sent(engine, side)                                         # sent by an earlier run, and it filled
+    broker = _EntryAccount({"AAA": 4 if side is Side.LONG else -4}, fills=[_bought(play, side=side)])
+    done, heard = _just_connected(engine, monkeypatch, broker)              # while the app was off
+    preview = engine.quit_preview()
+    assert (preview["left"], preview["entries"], preview["looking"]) == (0, [], ["AAA"])     # the dialog says so
+    out = engine.begin_quit()
+    assert out["ok"] and "Looking" in out["note"] and "AAA" in out["note"] and "No open positions" not in out["note"]
+    _sync_pass(engine)
+    status = engine.snapshot()["quit"]
+    assert (status["left"], status["looking"]) == (0, ["AAA"]) and "AAA" in status["waiting"]
+    assert "AAA" in engine.set_filters(sides=["LONG"])["reason"] and _quit_notes(heard) == []
+
+    broker.connected_since = 0.0                                            # reloaded: its executions are read
+    _sync_pass(engine)
+    [t] = engine.repo.open_trades()                                         # the 4 have a record...
+    assert t["quantity"] == 4 and [o.client_tag for o in broker.orders] == [f"exit:{t['id']}"]     # ...and an exit
+    assert engine.quit_state is not None
+    broker.reports["1"] = OrderResult(order_id="1", status="FILLED", symbol="AAA", submitted_qty=4, filled_qty=4,
+                                      avg_fill_price=100.5)
+    broker.positions.clear()
+    _sync_pass(engine)
+    _sync_pass(engine)
+    assert _quit_notes(heard) == ["All positions are closed."] and engine.repo.open_trades() == [] and done.wait(3)
+
+
+def test_a_quit_right_after_a_start_doesnt_wait_when_every_entry_is_accounted_for(engine, monkeypatch):
+    ended, traded = _play_sent(engine), _play("BBB")
+    engine.repo.settle_play(ended.id, "CANCELED")                           # called off, and heard of
+    traded.suggested_qty = 5
+    engine.repo.close_trade(engine.repo.open_trade(traded, 100.0, 5, "ibkr-paper"), 101.0)
+    done, heard = _just_connected(engine, monkeypatch, _EntryAccount())
+    assert engine.quit_preview()["looking"] == []
+    assert "No open positions" in engine.begin_quit()["note"]
+    assert _quit_notes(heard) == ["All positions are closed."] and done.wait(3)
+
+
+def test_a_quit_of_the_simulator_never_waits_for_an_entry_sent_before(engine):
+    _play_sent(engine)
+    time.sleep(0.02)
+    engine.executor.rebind(engine._broker, venue="paper")
+    done = threading.Event()
+    engine.on_shutdown = done.set
+    assert engine.quit_preview()["looking"] == []
+    assert engine.begin_quit()["ok"] and engine.quit_state is None and done.wait(3)
+
+
+def test_a_quit_whose_broker_never_says_what_an_earlier_entry_bought_ends_with_a_warning(engine, monkeypatch):
+    from autotradebot.brokers.base import AuthError
+    from autotradebot.engine import quit_ops
+
+    _play_sent(engine)
+    broker = _EntryAccount()
+
+    def down(*_a, **_k):
+        raise AuthError("IBKR not connected")
+
+    broker.list_orders = broker.get_fills = down                            # IB Gateway answers nothing
+    done, heard = _just_connected(engine, monkeypatch, broker)
+    now = [time.monotonic()]
+    monkeypatch.setattr(quit_ops.time, "monotonic", lambda: now[0])         # (the time module: every clock in the app)
+    engine.begin_quit()
+    now[0] += engine.QUIT_ENTRY_WAIT_S - 1
+    _sync_pass(engine)
+    assert _quit_notes(heard) == [] and not done.is_set()                   # waited for...
+    now[0] += 2
+    _sync_pass(engine)
+    [note] = _quit_notes(heard)                                             # ...but not for ever
+    assert "never said what became of the AAA entry order" in note and "no stop" in note
+    assert "All positions are closed" not in note and done.wait(3)
+
+
+def test_a_quit_is_refused_while_the_entries_sent_before_cant_be_read(engine, monkeypatch):
+    _play_sent(engine)
+    done, _ = _just_connected(engine, monkeypatch, _EntryAccount())
+    real, busy = engine.repo.submitted_plays, [True]
+
+    def submitted_plays(*args):
+        if busy[0]:
+            raise RuntimeError("database is locked")
+        return real(*args)
+
+    monkeypatch.setattr(engine.repo, "submitted_plays", submitted_plays)
+    assert engine.quit_preview()["unread"]                                  # not known is not "none"
+    refused = engine.begin_quit()
+    assert not refused["ok"] and "try again" in refused["reason"] and engine.quit_state is None
+    busy[0] = False
+    assert engine.begin_quit()["ok"] and engine.quit_state is not None
+    busy[0] = True                                                          # and a quit in progress looks again
+    _sync_pass(engine)
+    assert engine.quit_state is not None and "can't be read right now" in engine._quit_status()["waiting"]
+    assert not done.is_set()
+
+
+def test_a_quit_doesnt_end_while_the_order_sync_is_saving_what_an_earlier_entry_bought(engine, monkeypatch):
+    play = _play_sent(engine)
+    broker = _EntryAccount({"AAA": 4}, fills=[_bought(play)])
+    done, heard = _just_connected(engine, monkeypatch, broker)
+    broker.connected_since = 0.0
+    saving, go_on, save = threading.Event(), threading.Event(), engine.repo.open_trade
+    sync, close_all = threading.Thread(target=engine._sync_orders), engine._close_all
+
+    def open_trade(*args, **kwargs):                                        # the database takes its time
+        saving.set()
+        assert go_on.wait(5)
+        return save(*args, **kwargs)
+
+    def the_sync_comes_in_between(trades, reason):                          # after the entries working were called off,
+        sync.start()                                                        # before the quit looks at what is left
+        assert saving.wait(5)
+        return close_all(trades, reason)
+
+    monkeypatch.setattr(engine.repo, "open_trade", open_trade)
+    monkeypatch.setattr(engine, "_close_all", the_sync_comes_in_between)
+    click = threading.Thread(target=engine.begin_quit)
+    click.start()
+    assert saving.wait(5)
+    click.join(0.5)
+    go_on.set()
+    click.join(5)
+    sync.join(5)
+    assert _quit_notes(heard) == [] and not done.is_set()
+    assert [t["quantity"] for t in engine.repo.open_trades()] == [4] and engine._quit_status()["symbols"] == ["AAA"]
+
+
+def test_a_quit_calls_off_an_earlier_entry_the_brokers_list_left_out_while_it_reloaded(engine, monkeypatch):
+    play = _play_sent(engine)
+    broker = _EntryAccount()
+    done, heard = _just_connected(engine, monkeypatch, broker)              # its list comes back empty
+    engine.begin_quit()
+    broker.working = [OrderResult(order_id="1", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.LONG,
+                                  tag=play.id)]
+    broker.connected_since = 0.0
+    for _ in range(3):
+        _sync_pass(engine)
+    assert broker.cancelled == ["1"] and _quit_notes(heard) == []           # found working after all: called off
+    _ends(broker, "CANCELED", 0)
+    _sync_pass(engine)
+    assert _quit_notes(heard) == ["All positions are closed."] and done.wait(3)
 
 
 def _sent_by_autopilot(engine, monkeypatch):
@@ -1889,6 +2058,16 @@ def test_ctrl_c_in_live_with_an_entry_working_asks_in_the_dashboard_instead_of_w
     assert did == ["asked"] and "no entry order is left working (AAA)" in capsys.readouterr().out
     server.handle_exit(2, None)                                             # pressed again at once: a force quit
     assert did == ["asked", "gone"]
+
+
+def test_ctrl_c_in_live_asks_first_while_an_entry_sent_before_the_start_is_looked_for(monkeypatch, capsys):
+    server, engine, did = _server_in_live(monkeypatch, looking=["AAA"])
+    server.handle_exit(2, None)
+    assert did == ["asked"] and "AAA" in capsys.readouterr().out
+    engine.quit_state, server._last_signal = {"by": "operator"}, 0.0
+    server.handle_exit(2, None)
+    said = capsys.readouterr().out
+    assert did == ["asked"] and "looking for the entry orders" in said and "AAA" in said and "closing 0" not in said
 
 
 def test_ctrl_c_in_live_doesnt_walk_away_when_the_open_positions_cant_be_read(monkeypatch, capsys):

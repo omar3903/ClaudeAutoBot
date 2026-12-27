@@ -483,6 +483,18 @@ class Executor(ProtectiveStops):
         live or filled with nothing here to show it."""
         return self._bound_at > since and (self._adopt_due or self._entries_due)
 
+    def entries_looked_for(self) -> List[str]:
+        """The stocks of the entries sent before the last connect - by an earlier run of the app, or by this one before
+        a Reconnect - that aren't accounted for yet: still sent in the play log, with no trade record, not followed
+        here, while the looks for them (as above) are still to be done. Each may be working, or have bought shares
+        that have no record and no stop yet. None once both are done. Raises when the play log can't be read."""
+        find = getattr(self.repo, "submitted_plays", None)
+        if not (self._adopt_due or self._entries_due) or not callable(find):
+            return []
+        followed = {p.play.id for p in self._sent() if p.kind == "entry"}
+        rows = find(self._bound_at - dt.timedelta(hours=self.ENTRY_LOOKBACK_H), self._bound_at)
+        return sorted({r["symbol"] for r in rows if r["id"] not in followed})
+
     def symbols_in_flight(self, unbooked: bool = True) -> set:
         """Symbols with an order still working - their share counts are about to change. With ``unbooked`` False, an
         entry that filled whose booking the database refused is left out: its order is done, so its shares are at the

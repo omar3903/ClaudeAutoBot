@@ -386,6 +386,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._quit_retry_at = 0.0
         self._quit_entries_until = 0.0
         self._quit_rounds = 0
+        self._quit_looked = False       # the quit waited for the entries sent before the last connect to be looked for
         self._switch_lock = threading.RLock()
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
@@ -872,7 +873,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """While quitting with positions open, only exits may happen."""
         if not self.quit_state:
             return None
-        entries, n = self._entries_note(self._entries_left()), len(self._positions_here())
+        entries, n = self._entries_note(self._entries_left() or []), len(self._positions_here())
         if entries and not n:
             return f"Quitting: nothing else can change until it's done. {entries}"
         return (f"Quitting: closing {n} open position{'' if n == 1 else 's'} first. "
