@@ -670,3 +670,64 @@ def test_what_another_records_stop_has_sold_already_takes_nothing_off_an_exit():
     broker.live["80"].filled_qty, broker.positions["AAA"] = 6, 14              # ...and the second's is filling
     assert ex.close_trade("t1", reason="stop")["ok"]
     assert [o.quantity for o in broker.exits()] == [10]
+
+
+def test_a_target_given_up_while_the_executions_couldnt_be_read_is_booked_once_they_can_be():
+    broker, repo, ex, _ = _setup()
+    ex.UNSEEN_RETRY_S = 0.0
+    ex.sync_open_orders()                                                      # the stop is order 1, the target 2
+    broker.fill("2", 5, 104.0)                                                 # it filled with the connection down:
+    broker.positions["AAA"] = 5                                                # nothing here heard of it
+    broker.reports["2"] = OrderResult(order_id="2", status="UNKNOWN", symbol="?", submitted_qty=0)
+    broker.get_fills = _unreadable
+    for _ in range(ex.LOST_AFTER_POLLS):
+        ex.sync_open_orders()
+    assert not ex.target_resting("t1")
+    em = _exit_manager(repo, ex, price=105.0)                                  # still past the target
+    em.run_once()
+    assert broker.exits() == [] and repo.paid == []
+    broker.get_fills = lambda symbol=None, timeout=15.0: [_sold(5, order_id="2")]
+    ex.sync_open_orders()
+    em.run_once()
+    assert broker.exits() == [] and repo.get_trade("t1")["quantity"] == 5 and repo.paid == [("t1", "EXIT", "2", 0.5)]
+
+
+def test_a_target_that_got_no_answer_as_it_was_placed_and_filled_is_booked_before_an_exit():
+    from autotradebot.brokers.base import OrderOutcomeUnknown
+
+    broker, repo, ex, _ = _setup()
+    placed, fills = broker.place_order, []
+
+    def place_order(req):
+        res = placed(req)
+        if req.client_tag == "tgt:t1":
+            broker.fill(res.order_id, 5, 104.0)                                # it reached the broker, and filled there
+            broker.positions["AAA"] = 5
+            fills.append(_sold(5, order_id=res.order_id))
+            raise OrderOutcomeUnknown("no answer in time")
+        return res
+
+    broker.place_order = place_order
+    broker.get_fills = lambda symbol=None, timeout=15.0: list(fills)
+    ex.sync_open_orders()
+    em = _exit_manager(repo, ex, price=105.0)
+    em.run_once()
+    assert broker.exits() == [] and repo.get_trade("t1")["quantity"] == 5
+
+
+def test_what_a_stop_filled_before_the_cancel_that_dropped_it_landed_is_booked_before_an_exit():
+    broker, repo, ex, _ = _setup(_trade(target_price=106.0))
+
+    def refused(order_id, stop_price=None, quantity=None):
+        raise BrokerError("not allowed")
+
+    ex.sync_open_orders()
+    broker.modify_stop = refused
+    repo.update_trade_risk("t1", stop_price=99.0)
+    ex.sync_open_orders()                                                      # its move refused, the stop is dropped
+    assert broker.cancelled == ["1", "2"] or broker.cancelled == ["2", "1"]
+    broker.positions["AAA"] = 6                                                # four had sold before the cancel landed
+    broker.get_fills = lambda symbol=None, timeout=15.0: [_sold(4, order_id="1", price=98.0, tag="stop:t1")]
+    assert ex.close_trade("t1", reason="manual")["ok"]
+    assert [o.quantity for o in broker.exits()] == [6]
+    assert repo.get_trade("t1")["quantity"] == 6 and repo.paid == [("t1", "EXIT", "1", 0.5)]

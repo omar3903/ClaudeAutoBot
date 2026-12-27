@@ -275,7 +275,8 @@ class ProtectiveStops:
         self._left_looked: set = set()
         #: trades none of whose own orders can have filled unheard of: the broker's executions have been looked through
         #: for the fills of the ones an earlier run left that were done before this one followed them, or this run
-        #: opened the trade (_book_unseen_fills) - and when that look may next be tried (monotonic)
+        #: opened the trade (_book_unseen_fills), and none has been let go since with its fate unknown (_look_again) -
+        #: and when that look may next be tried (monotonic)
         self._fills_looked: set = set()
         self._unseen_retry_at = 0.0
         #: stocks whose account holds fewer shares than their records -> when that was first seen (monotonic), the
@@ -414,7 +415,9 @@ class ProtectiveStops:
             if self._broker_resyncing():
                 return
             o.unseen += 1
-            if o.unseen >= self.LOST_AFTER_POLLS and not self._filled_unseen(book, fill, o):
+            if o.unseen >= self.LOST_AFTER_POLLS and not (seen := self._filled_unseen(book, fill, o)):
+                if seen is None:
+                    self._look_again(o.trade_id)         # what it filled is booked once the executions can be read
                 self._lose(book, o, "the broker no longer knows it")
         else:
             o.unseen = 0
@@ -479,7 +482,8 @@ class ProtectiveStops:
     # ------------------------------------------------------------------ #
     def _look_for_unseen_fills(self) -> None:
         """Book what the open trades' own orders filled while the app was off, for every trade an earlier run left:
-        once after each start, before anything rests or moves for them. It waits until the broker is past its reload
+        once after each start, before anything rests or moves for them - and again for one of whose orders the
+        broker's last word is out (_look_again). It waits until the broker is past its reload
         after the connect - an empty answer before that is no "none" - and is tried again every UNSEEN_RETRY_S while
         the broker's orders or executions can't be read; an exit in the meantime looks for itself
         (_unseen_fills_first)."""
@@ -552,6 +556,12 @@ class ProtectiveStops:
         if not unfollowed and not self._broker_resyncing():
             self._fills_looked.add(tid)
         return bool(orders)
+
+    def _look_again(self, trade_id: str) -> None:
+        """One of a trade's resting orders is let go, or never came to be followed, with the broker's last word on it
+        still out: it may have filled, or may yet before its cancel lands. The executions are looked through again
+        before anything is sold for the trade."""
+        self._fills_looked.discard(trade_id)
 
     def _record_of(self, t: Dict[str, Any]) -> Dict[str, Any]:
         """A trade's Repository.trade_record: the fills booked for it, each with the id of its order, and the orders
@@ -1215,6 +1225,7 @@ class ProtectiveStops:
                         trade_id=tid, msg=str(e), ts=sent_at)
             if unknown:
                 self._targets_unknown[tid] = group
+                self._look_again(tid)
             self._target_retry[tid] = time.monotonic() + self.SHARES_RETRY_S
             log.warning("TARGET AT BROKER  %s: the target got no answer from the broker in time (%s) - looked for "
                         "there before another is placed", symbol, e)
@@ -1350,6 +1361,7 @@ class ProtectiveStops:
         """Cancel and forget whatever rests for a trade - until a full order list shows it gone, an exit that finds the
         list unreadable waits for it (_take_over_for_exit): the cancel may not land."""
         self._left_looked.discard(trade_id)
+        self._look_again(trade_id)
         for book in (self._targets, self._stops):
             o = book.pop(trade_id, None)
             if o is not None:
@@ -1378,6 +1390,7 @@ class ProtectiveStops:
         target = self._targets.pop(tid, None)
         if target is not None:
             self._left_looked.discard(tid)               # its cancel may not land: see _drop_resting
+            self._look_again(tid)
             self._cancel_quietly(target.order_id, "the broker refused the stop-and-target pair", target)
         self._note_once(tid, f"{symbol}: the broker refused the stop-and-target pair ({why}) - resting a stop alone")
 
