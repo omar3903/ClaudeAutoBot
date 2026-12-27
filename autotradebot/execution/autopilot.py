@@ -30,6 +30,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from .. import secrets_store
 from ..core.eventbus import BUS
 from ..persistence.repository import SESSION_WAIT, UNCONFIRMED, WAITING_GATES
 from ..scanner.noise import LABELS as NOISE_LABELS
@@ -236,15 +237,17 @@ class AutoPilot:
         #: the plays noted only as not confirmed yet, or as waiting for the regular session: the first other refusal
         #: takes the place
         self._first_waiting: set[str] = set()
-        self._peak_realized: float = 0.0        # the best the day trades' realized P/L has been today
+        #: the best the day trades' realized P/L has been today, by the account it was made in (_account_key) - and one
+        #: an older version saved without its account, until today's trades say whether it is this one's (_claim_peak)
+        self._peaks: Dict[str, float] = {}
+        self._peak_unowned: float = 0.0
         self._realized: tuple = (float("-inf"), 0.0)   # (monotonic time read, realized P/L today)
         self._realized_day: float = 0.0         # ...the day trades' part of it, read with it (the give-back rule's)
         #: today's closed trades by setup, read with the realized P/L above (_realized_today)
         self._tally: List[Dict[str, Any]] = []
         #: whose figures all of these are - the venue orders went to and the account connected there, noted with the
-        #: first read - and the best gain today of the other accounts orders have gone to since (_follow_account)
+        #: first read (_follow_account)
         self._figures_of: Optional[tuple] = None
-        self._peaks: Dict[tuple, float] = {}
         self._entries_at: List[float] = []      # monotonic times of the latest entries, for the per-cycle cap
         #: (monotonic time read, {strategy: replayed record}) - the dashboard's rows share one read (_board_record)
         self._record_cache: Optional[tuple] = None
@@ -277,8 +280,10 @@ class AutoPilot:
             "rolling_from": self._rolling_from,
             "rolling_since": self._rolling_since.isoformat() if self._rolling_since else "",
             "max_giveback_pct": self.max_giveback_pct,
-            # the day trades' peak - under a key of its own: a peak saved as "peak_realized" counted swing trades too
-            "peak_day_realized": self._peak_realized,
+            # the day trades' peak of each account orders went to today - "peak_day_realized" was the key while it was
+            # kept without its account: only one of those still waiting to be told whose it is goes back under it
+            "day_peaks": dict(self._peaks),
+            "peak_day_realized": self._peak_unowned,
             "loss_stop_day": self._loss_stop_day,
             "loss_stop_reason": self._loss_stop_reason,
             "max_gross_exposure_pct": self.max_gross_exposure_pct,
@@ -371,7 +376,10 @@ class AutoPilot:
                              if isinstance(counted, dict) else {})
             sent = d.get("sent_today")
             self._sent_today = int(sent) if isinstance(sent, int) else self._count_today
-            self._peak_realized = float(d.get("peak_day_realized", 0.0) or 0.0)
+            peaks = d.get("day_peaks")
+            self._peaks = ({str(k): float(v) for k, v in peaks.items() if _number(v) is not None}
+                           if isinstance(peaks, dict) else {})
+            self._peak_unowned = _number(d.get("peak_day_realized")) or 0.0
             # stopped for the day stays stopped through a restart
             if d.get("loss_stop_day") == self._day:
                 self._loss_stop_day = self._day
@@ -579,8 +587,7 @@ class AutoPilot:
                 self._count_by_kind = {}
                 self._counted = {}
                 self._sent_today = 0
-            self._peak_realized = 0.0
-            self._peaks = {}
+            self._peaks, self._peak_unowned = {}, 0.0
             # yesterday's figures aren't today's: a read of today's trades that fails keeps the last figures read
             # (_realized_today), and yesterday's loss would stop the new session. The time first: a reader on
             # another thread that finds it reads afresh
@@ -614,9 +621,8 @@ class AutoPilot:
         """The loss stops are judged on the closed trades of the account orders go to, against its equity, and the
         figures read are kept for up to a minute: orders sent to another account since, they are the money of the
         one before, and are dropped, so the next pass reads the new account's. The day's best gain, which the
-        give-back rule measures against, goes with its account: put aside, and found again when orders go back to
-        it. An account that has only now connected (none was known on the venue) is no other one. A stop already
-        reached stands: it is the owner's to re-arm, or the next session's to lift."""
+        give-back rule measures against, is kept by its account (_peaks). A stop already reached stands: it is the
+        owner's to re-arm, or the next session's to lift."""
         was, here = self._figures_of, self._trading_account()
         if was is None or was == here:
             return
@@ -624,15 +630,34 @@ class AutoPilot:
         self._rolling = self._realized = self._open_loss = (float("-inf"), 0.0)
         self._realized_day, self._tally = 0.0, []
         self._open_loss_note = self._open_loss_said = ""
-        if was != (here[0], None):
-            self._peaks[was] = self._peak_realized
-            self._peak_realized = self._peaks.pop(here, 0.0)
-            self._persist()                             # a restart must not take the other account's best for this one's
 
     def _trading_account(self) -> tuple:
         """The venue orders go to, and the account connected there (None: none known yet, or none to tell apart)."""
         venue = getattr(self.engine, "_venue", None)
         return venue, (getattr(getattr(self.engine, "repo", None), "accounts", None) or {}).get(venue)
+
+    @staticmethod
+    def _account_key(of: tuple) -> str:
+        """The name the day's best gain of an account is kept under, in the runtime file too: its venue, and the end
+        of its number where one is known."""
+        return f"{of[0] or ''} {secrets_store.mask(of[1])}".strip()
+
+    def _best_today(self) -> float:
+        """The best the day trades' realized P/L has been today in the account orders go to."""
+        return self._peaks.get(self._account_key(self._trading_account()), 0.0)
+
+    def _claim_peak(self, ours: bool) -> None:
+        """Settle a best gain saved without its account, once today's closed trades have been read: when they were
+        all closed in this account (``ours``) it was made here; otherwise there is no telling whose it is, and it is
+        dropped - measured against another account's best, trades that lost nothing would read as giving it back. An
+        IBKR account not known yet leaves it waiting."""
+        venue, account = here = self._trading_account()
+        if not self._peak_unowned or (account is None and str(venue or "").startswith("ibkr")):
+            return
+        if ours:
+            key = self._account_key(here)
+            self._peaks[key] = max(self._peaks.get(key, 0.0), self._peak_unowned)
+        self._peak_unowned = 0.0
 
     def publish_status(self) -> None:
         """Tell the dashboard what Autopilot is set to and holds - without saving or logging anything."""
@@ -762,7 +787,7 @@ class AutoPilot:
             "max_giveback_pct": round(self.max_giveback_pct, 1),
             "realized_today": round(self._realized_today(), 2),
             "realized_day_trades": round(self._realized_day, 2),      # read by the line above
-            "peak_realized": round(self._peak_realized, 2),           # the day trades' best today
+            "peak_realized": round(self._best_today(), 2),            # the day trades' best today
             "daily_loss_stop": self.stopped_for_the_day,
             "daily_loss_reason": self._loss_stop_reason if self.stopped_for_the_day else "",
             "max_gross_exposure_pct": round(self.max_gross_exposure_pct, 1),
@@ -1362,28 +1387,32 @@ class AutoPilot:
         if mono - self._realized[0] < self.REALIZED_CACHE_S:
             return self._realized[1]
         venue = getattr(self.engine, "_venue", None)
-        total, day, by_setup = 0.0, 0.0, {}
+        total, day, by_setup, elsewhere = 0.0, 0.0, {}, False
         try:
             for t in self.engine.repo.trades_on(clock.session_date()):
-                if (t.get("status") == "CLOSED" and not t.get("other_account")
-                        and (not venue or (t.get("broker") or "paper") == venue)):
-                    pl = float(t.get("realized_pl") or 0.0)
-                    total += pl
-                    if t.get("pair_id"):
-                        continue
-                    if t.get("timeframe") == "INTRADAY":
-                        day += pl
-                    row = by_setup.setdefault(t.get("strategy") or "?", {"closed": 0, "wins": 0, "r": 0.0, "pl": 0.0})
-                    row["closed"] += 1
-                    row["wins"] += int(pl > 0)
-                    row["r"] += float(t.get("r_multiple") or 0.0)
-                    row["pl"] += pl
+                if t.get("status") != "CLOSED":
+                    continue
+                if t.get("other_account") or (venue and (t.get("broker") or "paper") != venue):
+                    elsewhere = True
+                    continue
+                pl = float(t.get("realized_pl") or 0.0)
+                total += pl
+                if t.get("pair_id"):
+                    continue
+                if t.get("timeframe") == "INTRADAY":
+                    day += pl
+                row = by_setup.setdefault(t.get("strategy") or "?", {"closed": 0, "wins": 0, "r": 0.0, "pl": 0.0})
+                row["closed"] += 1
+                row["wins"] += int(pl > 0)
+                row["r"] += float(t.get("r_multiple") or 0.0)
+                row["pl"] += pl
         except Exception:  # noqa: BLE001
             # the figures read last stand, and their time isn't refreshed, so the next call reads again: a zero or
             # a part-sum would read as a day without its losses, and the daily stop is judged on these
             log.debug("could not read today's closed trades", exc_info=True)
             return self._realized[1]
         self._figures_of = self._figures_of or self._trading_account()
+        self._claim_peak(ours=bool(by_setup) and not elsewhere)
         # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
         self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
                         "pl": round(row["pl"], 2)}
@@ -1500,7 +1529,7 @@ class AutoPilot:
             return None
         realized = self._realized_today()
         day = self._realized_day                   # read with it
-        self._peak_realized = max(self._peak_realized, day)
+        peak = self._peaks[self._account_key(self._trading_account())] = max(self._best_today(), day)
         if self.max_daily_loss_pct > 0:
             limit = equity * self.max_daily_loss_pct / 100.0
             open_losses = self._open_losses(fresh=True)    # read after the closed trades: never both sides of a close
@@ -1514,7 +1543,6 @@ class AutoPilot:
             if realized <= -limit:
                 return (f"today's closed trades have lost {-realized:,.0f}, past the daily limit of "
                         f"{self.max_daily_loss_pct:g}% of equity ({limit:,.0f}) - no more entries this session")
-        peak = self._peak_realized
         if self.max_giveback_pct > 0 and peak >= equity * self.giveback_floor_pct / 100.0:
             kept = day / peak if peak else 1.0
             if kept <= 1.0 - self.max_giveback_pct / 100.0:

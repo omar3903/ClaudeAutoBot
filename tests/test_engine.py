@@ -1261,7 +1261,7 @@ def test_the_give_back_rule_measures_each_account_against_its_own_best_of_the_da
     _on_ibkr(engine)
     ap.consider({})
     assert not ap.stopped_for_the_day and ap.status()["peak_realized"] == 0.0      # none of it was made, or lost, here
-    assert engine.runtime.read()["autopilot"]["peak_day_realized"] == 0.0          # nor after a restart
+    assert engine.runtime.read()["autopilot"]["day_peaks"] == {"paper": 3_000.0}   # saved as the simulator's alone
     assert engine.set_paper_platform("simulator")["ok"]
     _made(engine, "paper", 80.0, day_trade=True)                   # 2,000 of it given back
     _later_pass(engine)

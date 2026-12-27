@@ -64,6 +64,16 @@ class Session(FakeSession):
         self.ib = TwoAccounts()
 
 
+def _new_engine(tmp_path):
+    """An engine on the test's own database and runtime file, its paper orders on IBKR once it is bound."""
+    def factory(name, **kw):
+        return adapter.IbkrBroker(session_factory=Session, **kw) if name == "ibkr" else get_broker(name, **kw)
+
+    return TradingEngine(data_dir=tmp_path / "data", runtime_path=tmp_path / "runtime.json", broker_factory=factory,
+                         port_check=lambda host, p: True, listings=fakes.FakeListings(fakes.SYMBOLS),
+                         fundamentals=fakes.NoFundamentals(), init_database=False)
+
+
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     """An engine whose paper orders go to the first of the login's two accounts."""
@@ -85,12 +95,7 @@ def engine(tmp_path, monkeypatch):
     DB.create_all()
     (tmp_path / "runtime.json").write_text('{"paper_platform": "ibkr"}', encoding="utf-8")
 
-    def factory(name, **kw):
-        return adapter.IbkrBroker(session_factory=Session, **kw) if name == "ibkr" else get_broker(name, **kw)
-
-    e = TradingEngine(data_dir=tmp_path / "data", runtime_path=tmp_path / "runtime.json", broker_factory=factory,
-                      port_check=lambda host, p: True, listings=fakes.FakeListings(fakes.SYMBOLS),
-                      fundamentals=fakes.NoFundamentals(), init_database=False)
+    e = _new_engine(tmp_path)
     secrets = e.settings.secrets
     e.settings.secrets = Secrets()
     e._bind()
@@ -550,6 +555,87 @@ def test_the_loss_stops_and_pl_today_count_only_the_connected_accounts_trades(en
     _log_in(engine, monkeypatch, FIRST)
     pl = engine.pnl_summary()
     assert (ap._realized_today(), pl["realized_today"], ap._realized_rolling()) == (-50.0, -50.0, -50.0)
+
+
+def _day_trade(engine, price, symbol="AAA"):
+    """A day trade of 5 bought at 100, closed today at ``price`` in the account connected now."""
+    tid = _opened(engine, symbol, days_ago=0)
+    with session_scope() as s:
+        s.get(Trade, tid).timeframe = "INTRADAY"
+    engine.repo.close_trade(tid, price)
+
+
+def _pass(engine):
+    """Autopilot's pass after a scan, the closed trades due to be read afresh. Returns Autopilot."""
+    ap = engine.autopilot
+    ap.enabled = True
+    ap._realized, ap._rolling = (float("-inf"), ap._realized[1]), (float("-inf"), ap._rolling[1])
+    engine._refresh_account()
+    ap.consider({})
+    return ap
+
+
+@pytest.fixture
+def restart(engine, tmp_path, monkeypatch):
+    """Stop the engine and start another on the same files, IB Gateway logged in to ``account``; ``saved`` edits what
+    the runtime file holds of Autopilot in between."""
+    started = [engine]
+
+    def again(account, saved=None):
+        started[-1]._save_runtime()
+        started[-1].stop()
+        if saved is not None:
+            path = tmp_path / "runtime.json"
+            state = json.loads(path.read_text(encoding="utf-8"))
+            saved(state["autopilot"])
+            path.write_text(json.dumps(state), encoding="utf-8")
+        monkeypatch.setattr(TwoAccounts, "logged_in", [account])
+        started.append(_new_engine(tmp_path))
+        started[-1]._bind()
+        assert started[-1]._broker.account_id == account
+        return started[-1]
+
+    yield again
+    started[-1].stop()
+
+
+def test_a_restart_on_another_account_isnt_measured_against_the_first_ones_best_gain(engine, monkeypatch, restart):
+    _day_trade(engine, 160.0)                                               # 300 made in the first account
+    assert _pass(engine).status()["peak_realized"] == 300.0
+    second = restart(SECOND)
+    ap = _pass(second)
+    assert not ap.stopped_for_the_day and ap.status()["peak_realized"] == 0.0     # nothing was made, or lost, here
+    _log_in(second, monkeypatch, FIRST)                                     # the first one's best is still its own
+    _day_trade(second, 60.0, "BBB")                                         # 200 of it given back
+    assert _pass(second).stopped_for_the_day and "fallen from 300 to 100" in ap._loss_stop_reason
+    text = json.dumps(second.runtime.read())
+    assert FIRST not in text and SECOND not in text                         # the file shows the end of an account only
+
+
+def test_a_restart_on_the_same_account_keeps_its_best_gain_of_the_day(engine, restart):
+    _day_trade(engine, 160.0)
+    _pass(engine)
+    again = restart(FIRST)
+    _day_trade(again, 60.0, "BBB")
+    assert _pass(again).stopped_for_the_day and "fallen from 300 to 100" in again.autopilot._loss_stop_reason
+
+
+@pytest.mark.parametrize("both, account, kept", [(False, FIRST, 300.0), (False, SECOND, 0.0), (True, FIRST, 100.0)])
+def test_a_best_gain_saved_without_its_account_counts_only_when_todays_trades_are_all_one_accounts(
+        engine, monkeypatch, restart, both, account, kept):
+    def older(saved):                                                       # as an older version kept it
+        saved.pop("day_peaks")
+        saved.update(day=clock.session_date().isoformat(), peak_day_realized=300.0)
+
+    if both:
+        _log_in(engine, monkeypatch, SECOND)
+        _day_trade(engine, 101.0, "CCC")
+        _log_in(engine, monkeypatch, FIRST)
+    _day_trade(engine, 120.0)
+    ap = _pass(restart(account, older))
+    assert ap.status()["peak_realized"] == kept
+    assert ap.stopped_for_the_day is (kept == 300.0)                        # from 300 to 100, if it was made here
+    assert ap.to_runtime()["peak_day_realized"] == 0.0
 
 
 def test_the_results_page_has_a_block_for_each_account(engine, monkeypatch):
