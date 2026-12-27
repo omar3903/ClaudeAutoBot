@@ -274,3 +274,23 @@ def test_each_of_two_accounts_at_one_broker_opens_its_own_results(page):
     """)
     assert (out["first"], out["second"]) == ("IBKR paper account …0002", "IBKR paper account …0001")
     assert out["keys"] == [["ibkr-paper …0002", False], ["ibkr-paper …0001", True]]
+
+
+# ---- quitting ------------------------------------------------------------------------------------ #
+@pytest.mark.parametrize("paper", [True, False])
+def test_the_quit_dialog_and_banner_say_an_entry_sent_before_the_start_is_looked_for(page, paper):
+    out = page("""
+        const { S } = await load("state.js"), { openQuitDialog, renderLock } = await load("quit.js");
+        const text = s => el(s).innerHTML.replace(/<[^>]*>/g, " ").replace(/\\s+/g, " ");
+        const pv = { paper: %s, positions: [], left: 0, entries: [], looking: ["AAA"], keepable: [], parked: [],
+          venue_label: "IBKR paper" };
+        openQuitDialog(pv);
+        const dialog = text("#modal-body");
+        openQuitDialog({ ...pv, looking: [] });
+        S.state = { quit: { left: 0, symbols: [], entries: ["AAA", "BBB"], looking: ["AAA"], waiting: "Looking." } };
+        renderLock();
+        return { dialog, plain: text("#modal-body"), banner: text("#quit-banner") };
+    """ % json.dumps(paper))
+    assert "still looking at the broker for the entry order sent before it last connected (AAA)" in out["dialog"]
+    assert "looking" not in out["plain"]
+    assert "cancelling an entry order (BBB) and looking for an entry order (AAA)" in out["banner"]

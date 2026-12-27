@@ -83,11 +83,13 @@ class GuardedServer(uvicorn.Server):
                   "Ctrl+C to try again (sooner, it force-quits: any open positions stay open and unmanaged).\n",
                   flush=True)
             return None
-        entries = ", ".join(preview.get("entries") or [])
+        entries, looking = ", ".join(preview.get("entries") or []), ", ".join(preview.get("looking") or [])
         if engine.quit_state:
-            doing = [f"closing {preview['left']} position(s)"] if preview["left"] or not entries else []
+            doing = [f"closing {preview['left']} position(s)"] if preview["left"] or not (entries or looking) else []
             if entries:
                 doing.append(f"waiting for the broker to confirm that no entry order is left working ({entries})")
+            if looking:
+                doing.append(f"looking for the entry orders sent before the app last connected ({looking})")
             print(f"\n  Still {' and '.join(doing)} before quitting. "
                   "Press Ctrl+C again within 10 s to force quit.\n", flush=True)
             return None
@@ -100,6 +102,8 @@ class GuardedServer(uvicorn.Server):
         if preview["paper"]:
             print("\n  Quitting paper: cancelling entry orders, closing open positions"
                   + (" and resetting the simulator" if preview["resets_simulator"] else "")
+                  + (f", once the entry orders sent before the app last connected have been looked for ({looking})"
+                     if looking else "")
                   + "...\n", flush=True)
             threading.Thread(target=engine.begin_quit,
                              kwargs={"close_all": True, "operator": "console"}, daemon=True).start()
@@ -115,6 +119,13 @@ class GuardedServer(uvicorn.Server):
             print(f"\n  A LIVE entry order is still working ({entries}). Choose 'Quit' in the dashboard to cancel it "
                   "first, or press Ctrl+C again within 10 s to force quit (it stays at the broker, and any shares it "
                   "buys are unmanaged).\n", flush=True)
+            engine.request_quit_dialog()
+            return None
+        if looking:
+            # one may have filled while the app was off: only the quit's own wait sees what it bought closed
+            print(f"\n  A LIVE entry order sent before the app last connected ({looking}) is still being looked for at "
+                  "the broker. Choose 'Quit' in the dashboard to wait for it, or press Ctrl+C again within 10 s to "
+                  "force quit (any shares it bought are unmanaged).\n", flush=True)
             engine.request_quit_dialog()
             return None
         return super().handle_exit(sig, frame)

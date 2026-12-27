@@ -467,6 +467,37 @@ def test_a_quit_doesnt_wait_for_a_position_of_another_account(engine, monkeypatc
     assert engine.repo.get_trade(tid)["status"] == "OPEN"
 
 
+@pytest.mark.parametrize("side", [Side.LONG, Side.SHORT])
+def test_a_quit_doesnt_wait_for_a_record_of_no_account_that_the_connected_one_doesnt_hold(engine, monkeypatch, side):
+    away, unknown = _opened(engine, side=side), _opened(engine, "BBB", account=False, side=side)    # no account on it
+    _log_in(engine, monkeypatch, SECOND)                                    # its shares may be in the first, like AAA
+    monkeypatch.setattr(engine.executor, "_exchange_closed", lambda: None)
+    assert engine.quit_preview()["left"] == 1                               # just connected: not known yet
+    assert engine.begin_quit()["ok"] and engine.quit_state is not None
+    _minutes_pass(engine)                                                   # the account has been read since: none here
+    pv = engine.quit_preview()
+    assert pv["left"] == 0 and {p["id"] for p in pv["parked"]} == {away, unknown}      # the dialog names it
+    engine._check_quit_progress()
+    assert engine.quit_state is None
+    assert {engine.repo.get_trade(tid)["status"] for tid in (away, unknown)} == {"OPEN"}
+
+
+@pytest.mark.parametrize("side, shares", [(Side.LONG, 5.0), (Side.SHORT, -5.0)])
+def test_a_quit_closes_a_record_of_no_account_whose_shares_the_connected_one_holds(engine, monkeypatch, side, shares):
+    _opened(engine, side=side)
+    unknown = _opened(engine, "BBB", account=False, side=side)
+    monkeypatch.setattr(TwoAccounts, "holdings", {FIRST: [("AAA", shares)], SECOND: [("BBB", shares)]})
+    _log_in(engine, monkeypatch, SECOND)
+    monkeypatch.setattr(engine.executor, "_exchange_closed", lambda: None)
+    engine._broker_since -= 120
+    engine._broker.connected_since -= 120
+    engine._refresh_account()                                               # read, but the position check hasn't run yet
+    assert [p["id"] for p in engine.quit_preview()["positions"]] == [unknown]
+    engine.begin_quit()
+    assert engine.quit_state is not None
+    assert [o.orderRef for _, o in engine._broker._session.ib.placed] == [f"exit:{unknown}"]
+
+
 def test_a_record_from_before_the_account_was_kept_gets_it_once_its_shares_are_seen(engine, monkeypatch):
     held, elsewhere = _opened(engine, account=False), _opened(engine, "BBB", account=False)
     assert engine.repo.get_trade(held)["account"] == ""

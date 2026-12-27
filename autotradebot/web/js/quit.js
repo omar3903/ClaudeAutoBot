@@ -11,9 +11,11 @@ export function renderLock() {
   const b = $("#quit-banner");
   if (!q) { b.classList.add("hidden"); return; }
   const symbols = (q.symbols || []).map(escapeHtml).join(", ");
-  const entries = q.reset_sim ? [] : q.entries || [];         // called off, and not heard of again yet
+  const looking = q.reset_sim ? [] : q.looking || [];         // sent before the app connected, not found out about yet
+  const entries = q.reset_sim ? [] : (q.entries || []).filter(s => !looking.includes(s));   // called off, not heard of yet
+  const orders = names => `${names.length === 1 ? "an entry order" : `${names.length} entry orders`} (${names.map(escapeHtml).join(", ")})`;
   const doing = [q.left ? `closing ${plural(q.left, "open position")}${symbols ? ` (${symbols})` : ""}` : "",
-    entries.length ? `cancelling ${entries.length === 1 ? "an entry order" : `${entries.length} entry orders`} (${entries.map(escapeHtml).join(", ")})` : ""]
+    entries.length ? `cancelling ${orders(entries)}` : "", looking.length ? `looking for ${orders(looking)}` : ""]
     .filter(Boolean).join(" and ");
   b.innerHTML = doing || q.waiting
     ? `<span>⏻ Quitting — ${doing || "checking what is still open"}. Nothing else can change until
@@ -33,9 +35,14 @@ export function openQuitDialog(pv) {
   const parked = (pv.parked || []).length
     ? `<p class="muted">Not touched — held on another platform or in another IBKR account: ${pv.parked.map(t =>
       `${escapeHtml(t.symbol)} (${VENUE_SHORT[t.venue] || escapeHtml(t.venue)})`).join(", ")}.</p>` : "";
-  const entries = (pv.entries || []).length
+  const looking = pv.looking || [];
+  const entries = ((pv.entries || []).length
     ? `<p>The entry order${pv.entries.length === 1 ? "" : "s"} still working (${pv.entries.map(escapeHtml).join(", ")})
-        ${pv.entries.length === 1 ? "is" : "are"} cancelled first, and any shares bought are closed too.</p>` : "";
+        ${pv.entries.length === 1 ? "is" : "are"} cancelled first, and any shares bought are closed too.</p>` : "")
+    + (looking.length
+      ? `<p>The app is still looking at the broker for the entry order${looking.length === 1 ? "" : "s"} sent before it last
+        connected (${looking.map(escapeHtml).join(", ")}). Quitting waits for that, a minute or so, and any shares bought are
+        closed too.</p>` : "");
   const keep = pv.keepable || [];
   if (keep.length) {
     const rest = n - keep.length;

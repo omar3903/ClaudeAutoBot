@@ -32,12 +32,36 @@ class QuitOps:
             return None
 
     def _held_here(self, trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """The ones of ``trades`` held on the venue orders go to now, in the account connected there."""
-        return [t for t in trades if (t.get("broker") or "paper") == self._venue and not t.get("other_account")]
+        """The ones of ``trades`` held on the venue orders go to now, in the account connected there. One with no account
+        on record is taken for that one's, unless others there are another account's and this one is seen not to hold
+        it: the position check leaves it waiting with them then (_reconcile_open_trades), and no exit for it can go out
+        from here - counted, a quit would never end."""
+        there = [t for t in trades if (t.get("broker") or "paper") == self._venue]
+        here = [t for t in there if not t.get("other_account")]
+        if len(here) == len(there):
+            return here
+        return [t for t in here if t.get("account") or not self._seen_not_held(t)]
+
+    def _entries_looked_for(self) -> Optional[List[str]]:
+        """The stocks of the entries sent before the app last connected that the executor still has to look for at the
+        broker (Executor.entries_looked_for), or None when the play log can't be read: that is no "none", either. Never
+        any on the simulator, whose reset at the end of a quit wipes whatever they bought."""
+        if self.executor is None or self._venue == "paper":
+            return []
+        try:
+            return self.executor.entries_looked_for()
+        except Exception as e:  # noqa: BLE001
+            log.warning("the entries sent before the last connect couldn't be read: %s",
+                        (str(e).splitlines() or [type(e).__name__])[0])
+            return None
 
     def quit_preview(self) -> Dict[str, Any]:
-        """What quitting now would do, for the dialog and for Ctrl+C. ``unread``: the open positions couldn't be read,
-        so the lists here say nothing."""
+        """What quitting now would do, for the dialog and for Ctrl+C. ``looking``: the stocks of the entries sent before
+        the app last connected that are still looked for at the broker - the quit waits for that. ``unread``: the open
+        positions or those entries couldn't be read, so the lists here say nothing."""
+        # in the order an entry goes through them, so one that moves on in between is found twice, never not at all
+        looking = self._entries_looked_for()
+        entries = sorted({w["symbol"] for w in self.working_entries()})
         trades = self._trades_or_none()
         held = self._held_here(trades or [])
         keepable, mine = self._keepable_ids(held), {t["id"] for t in held}
@@ -47,12 +71,12 @@ class QuitOps:
                  for t in trades or []]
         here = [b for b in brief if b["id"] in mine]
         return {
-            "unread": trades is None,
+            "unread": trades is None or looking is None,
             "keepable": [b for b in here if b["keepable"]],
             "mode": self.mode, "paper": self.mode == "paper",
             "venue": self._venue, "venue_label": venue_label(self._venue),
             "positions": here, "left": len(here), "parked": [b for b in brief if b["id"] not in mine],
-            "entries": sorted({w["symbol"] for w in self.working_entries()}),
+            "entries": entries, "looking": [s for s in looking or [] if s not in entries],
             "resets_simulator": self._venue == "paper",
             "reset_cash": self.settings.config.account.paper_start_cash,
             "quitting": bool(self.quit_state),
@@ -78,14 +102,18 @@ class QuitOps:
         everything and shut down once flat (``close_all=False`` cancels). ``keep``: leave the
         swing positions that have a stop resting at the broker open (_keepable_ids) and close only
         the rest - the app picks them up again when it starts. The entry orders still working are called
-        off, and followed until the broker says how each ended: what one bought is closed too. Until the
-        last position to be closed is out, nothing but exits may change."""
+        off, and followed until the broker says how each ended: what one bought is closed too. So is what
+        one sent before the app last connected bought: just after a start or a Reconnect the quit waits until
+        those have been looked for (_entries_left). Until the last position to be closed is out, nothing but
+        exits may change."""
         with self._switch_lock:
             if self.quit_state:
                 return {"ok": True, "note": "Already closing out before quitting.", "quit": self._quit_status()}
             trades = self._trades_or_none()
             if trades is None:
                 return {"ok": False, "reason": "Couldn't read the open positions - try again."}
+            if self._entries_looked_for() is None:
+                return {"ok": False, "reason": "Couldn't read which entries were sent before - try again."}
             here = self._held_here(trades)
             kept = self._keepable_ids(here) if keep else set()
             held = [t for t in here if t["id"] not in kept]
@@ -108,7 +136,7 @@ class QuitOps:
                                "venue": self._venue, "by": operator, "reset_sim": self._venue == "paper",
                                "keeping": sorted(kept),
                                "entries": sorted({w["symbol"] for w in self.working_entries()})}
-            self._quit_rounds = 1
+            self._quit_rounds, self._quit_looked = 1, False
             self._save_runtime()
             cancelled = self.executor.cancel_pending_entries() if self.executor else 0
             log.warning("quit by %s: closing %d position(s) on %s, called off %d working entr%s",
@@ -118,7 +146,7 @@ class QuitOps:
             self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
         self._check_quit_progress()
         failed = [r for r in results if not r["ok"]]
-        entries = self._entries_note(self._entries_left())
+        entries = self._entries_note(self._entries_left() or [])
         if not held and self.quit_state:
             note = ((f"Keeping {len(kept)} swing position(s) open with their stops at the broker. " if kept else "")
                     + (entries or "Checking that nothing is left open.") + " The app shuts down after that.")
@@ -162,13 +190,15 @@ class QuitOps:
         if not self.quit_state:
             return None
         entries, left = self._entries_left(), self._to_close()
+        waiting = ["The open positions can't be read right now - trying again in a few seconds."
+                   if left is None or entries is None else self._exits_cant_fill() if left else None,
+                   self._entries_note(entries or [])]
+        entries, left = entries or [], left or []
         unbooked = [w for w in entries if w["unbooked"]]
-        waiting = ["The open positions can't be read right now - trying again in a few seconds." if left is None else
-                   self._exits_cant_fill() if left else None, self._entries_note(entries)]
-        left = left or []
         return {**self.quit_state, "left": len(left) + len(unbooked),
                 "symbols": sorted({t["symbol"] for t in left} | {w["symbol"] for w in unbooked}),
                 "entries": sorted({w["symbol"] for w in entries if not w["unbooked"]}),
+                "looking": sorted({w["symbol"] for w in entries if w.get("looked_for")}),
                 "waiting": " ".join(w for w in waiting if w) or None}
 
     def _to_close(self) -> Optional[List[Dict[str, Any]]]:
@@ -177,30 +207,37 @@ class QuitOps:
         keeping, trades = set((self.quit_state or {}).get("keeping") or ()), self._trades_or_none()
         return None if trades is None else [t for t in self._held_here(trades) if t["id"] not in keeping]
 
-    def _entries_left(self) -> List[Dict[str, Any]]:
+    def _entries_left(self) -> Optional[List[Dict[str, Any]]]:
         """The entries a quit in progress still has to hear the end of: the ones it called off, which may have filled
         in part or fill before the cancel lands, and the ones that filled whose booking the database has refused so
         far (``unbooked``). The executor follows both, and books what they bought: until then those shares have no
         record and no stop, so the quit waits for the record and closes it like any other - shut down first, the app
-        would leave them behind with nothing to protect them. After a restart or a reconnect the ones the quit called
-        off are left until the broker's orders and executions have been looked through for them, too. Not on the
-        simulator, whose reset at the end wipes them. Read before the open records (_to_close): one the order sync
-        books in between is then found in both, not in neither."""
+        would leave them behind with nothing to protect them. Entries sent before the app last connected are left until
+        the broker's orders and executions have been looked through for them, too (``looked_for``): the ones an earlier
+        run left working, or that filled while the app was off, when the quit comes within a minute or so of a start or
+        a Reconnect - and the ones the quit itself called off, when one of those comes in the middle of it. Not on the
+        simulator, whose reset at the end wipes them. None when they can't be read. Read before the open records
+        (_to_close), and what is looked for before what is followed: one that moves on in between is then found in
+        both, not in neither."""
         state = self.quit_state
         if not state or state.get("reset_sim"):
             return []
-        left, names = self.working_entries(), state.get("entries")
+        looked, names = self._entries_looked_for(), state.get("entries")
+        if looked is None:
+            return None
         if names and self.executor.looking_for_entries(dt.datetime.fromisoformat(state["started_at"])):
-            followed = {w["symbol"] for w in left}
-            left += [{"symbol": s, "qty": 0.0, "filled": 0.0, "unbooked": False, "calling_off": "looked for"}
-                     for s in names if s not in followed]
-        return left
+            looked = looked + names
+        left = self.working_entries()
+        followed = {w["symbol"] for w in left}
+        return left + [{"symbol": s, "qty": 0.0, "filled": 0.0, "unbooked": False, "calling_off": "looked for",
+                        "looked_for": True} for s in sorted(set(looked) - followed)]
 
     @staticmethod
     def _entries_note(entries: List[Dict[str, Any]]) -> str:
         """What a quit waits for among ``entries`` (_entries_left), in words; "" when nothing."""
         unbooked = ", ".join(sorted({w["symbol"] for w in entries if w["unbooked"]}))
-        working = sorted({w["symbol"] for w in entries if not w["unbooked"]})
+        looked = sorted({w["symbol"] for w in entries if w.get("looked_for")})
+        working = sorted({w["symbol"] for w in entries if not w["unbooked"] and not w.get("looked_for")})
         said = []
         if unbooked:
             said.append(f"The {unbooked} entry fill couldn't be saved yet - its position is closed once it is (or exit "
@@ -209,16 +246,28 @@ class QuitOps:
             are = "s are" if len(working) != 1 else " is"
             said.append(f"Waiting for the broker to confirm that the {', '.join(working)} entry order{are} cancelled - "
                         f"any shares bought are closed first.")
+        if looked:
+            sent, they = ("orders", "they") if len(looked) != 1 else ("order", "it")
+            said.append(f"Looking at the broker for the {', '.join(looked)} entry {sent} sent before the app last "
+                        f"connected, which takes a minute or so - any shares {they} bought are closed first.")
         return " ".join(said)
 
     def _still_live_note(self, entries: List[Dict[str, Any]]) -> str:
         """What a quit that waited long enough for ``entries`` to end says of them as the app shuts down."""
-        names = sorted({w["symbol"] for w in entries})
-        were, they = ("s were", "they") if len(names) != 1 else (" was", "it")
+        names = sorted({w["symbol"] for w in entries if not w.get("looked_for")})
+        looked = sorted({w["symbol"] for w in entries if w.get("looked_for")})
         held = ", ".join(f"{w['filled']:,.0f} of {w['qty']:,.0f} {w['symbol']}" for w in entries if w["filled"] > 0)
-        return (f"The broker never confirmed that the {', '.join(names)} entry order{were} cancelled: {they} may still "
-                f"be live at {venue_label(self._venue)}, and fill while the app is off. Check in TWS or IBKR Mobile, "
-                f"and cancel there what is still working."
+        where, said = venue_label(self._venue), []
+        if names:
+            were, they = ("s were", "they") if len(names) != 1 else (" was", "it")
+            said.append(f"The broker never confirmed that the {', '.join(names)} entry order{were} cancelled: {they} "
+                        f"may still be live at {where}, and fill while the app is off.")
+        if looked:
+            sent, they = ("orders", "they") if len(looked) != 1 else ("order", "it")
+            said.append(f"The broker never said what became of the {', '.join(looked)} entry {sent} sent before the "
+                        f"app last connected: {they} may still be live at {where}, or have bought shares that have no "
+                        f"trade record and no stop.")
+        return (" ".join(said) + " Check in TWS or IBKR Mobile, and cancel there what is still working."
                 + (f" Shares bought already, with no trade record and no stop: {held}." if held else ""))
 
     def _check_quit_progress(self) -> None:
@@ -227,7 +276,10 @@ class QuitOps:
         with self._quit_lock:
             if not self.quit_state:
                 return
-            entries, left = self._entries_left(), self._to_close()
+            with self.executor.lock:
+                # not beside an order sync: an entry it has just found filled is neither looked for any more nor on
+                # record until it is saved
+                entries, left = self._entries_left(), self._to_close()
             if left and time.monotonic() >= self._quit_retry_at:
                 # a simulator close can only fail on a missing price; after a retry the
                 # reset wipes those positions anyway, so don't stay stuck
@@ -241,8 +293,10 @@ class QuitOps:
                         self._quit_rounds += 1
                     self._quit_retry_at = time.monotonic() + self.QUIT_RETRY_S
                     left = self._to_close()
-            if left is None:
+            if left is None or entries is None:
                 return                                  # not known is not "none left": looked at again on the next pass
+            if any(w.get("looked_for") for w in entries):
+                self._quit_looked = True
             if any(not w["unbooked"] and not w["calling_off"] for w in entries):
                 # taken over after a restart or a reconnect in the middle of the quit: called off like the rest
                 self.executor.cancel_pending_entries()
@@ -255,6 +309,12 @@ class QuitOps:
             if entries and time.monotonic() < self._quit_entries_until:
                 self._quit_retry_at = 0.0               # what one bought is closed as soon as it is booked
                 self._publish("quit.progress", quit=self._quit_status())
+                return
+            if self._quit_looked and not entries:
+                # an order the broker's list left out while it reloaded after the connect wasn't taken over then, so
+                # nothing follows it: looked at once more, and one that works is called off on the next pass
+                self.executor.adopt_working_orders()
+                self._quit_looked = False
                 return
 
             state, self.quit_state = self.quit_state, None
