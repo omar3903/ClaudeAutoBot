@@ -504,14 +504,13 @@ def test_a_stop_exit_in_the_first_minute_books_it_and_sells_the_rest_in_the_same
     assert [o.quantity for o in broker.exits()] == [5] and repo.get_trade("t1")["quantity"] == 5
 
 
-def test_while_the_executions_cant_be_read_only_a_stop_exit_goes_and_only_for_the_shares_held():
+@pytest.mark.parametrize("reason", ["stop", "eod-flatten"])
+def test_while_the_executions_cant_be_read_the_part_waits_and_a_whole_exit_goes_for_the_shares_held(reason):
     broker, repo, ex, fills = _back_on()
     broker.get_fills = _unreadable
-    part = ex.close_trade("t1", reason="target-1", qty=5)
-    whole = ex.close_trade("t1", reason="eod-flatten")
-    assert part["wait"] and whole["wait"] and "waiting to be sure" in whole["reason"]
+    assert ex.close_trade("t1", reason="target-1", qty=5)["wait"]
     assert broker.exits() == [] and broker.cancelled == [] and repo.paid == []  # the stop rests on meanwhile
-    assert ex.close_trade("t1", reason="stop")["ok"]                           # a missed stop is worse
+    assert ex.close_trade("t1", reason=reason)["ok"]                           # all that is left goes, whatever sold
     assert [o.quantity for o in broker.exits()] == [5]
     broker.live["1"] = OrderResult(order_id="1", status="FILLED", symbol="AAA", submitted_qty=5, filled_qty=5,
                                    avg_fill_price=97.0)
@@ -524,6 +523,18 @@ def test_while_the_executions_cant_be_read_only_a_stop_exit_goes_and_only_for_th
     ex.sync_open_orders()
     assert repo.get_trade("t1")["status"] == "CLOSED"
     assert [(f["broker_order_id"], f["quantity"], f["price"]) for f in repo.fills] == [("1", 5, 97.0), ("71", 5, 104.0)]
+
+
+def test_with_two_records_in_the_stock_only_an_exit_at_the_stop_goes_before_it_is_known_whose_shares_went():
+    broker, repo, ex, _ = _back_on(held=15)
+    repo.t["t2"] = _trade(id="t2")                                             # five of twenty are gone: t1's, or t2's?
+    broker.get_fills = _unreadable
+    out = ex.close_trade("t1", reason="eod-flatten")
+    assert out["wait"] and "waiting to be sure" in out["reason"] and broker.exits() == [] and broker.cancelled == []
+    assert ex.close_trade("t1", reason="stop")["ok"]                           # a missed stop is worse
+    _reloaded(broker, ex)
+    assert ex.close_trade("t2", reason="eod-flatten")["ok"]                    # nor does the other wait past the minute
+    assert [(o.client_tag, o.quantity) for o in broker.exits()] == [("exit:t1", 10), ("exit:t2", 5)]
 
 
 def test_with_no_executions_to_read_the_first_targets_part_goes_only_when_every_share_on_record_is_there():

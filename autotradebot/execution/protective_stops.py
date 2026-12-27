@@ -43,8 +43,8 @@ Resting orders bring two dangers, and the rules here exist for them:
   hasn't booked is booked, each fill once by its order's id (``_book_unseen_fills``) - or, of a target that
   filled on an earlier day, by the shares it took off the stop (``_book_what_cut_the_stop``). In the minute after a
   connect, while the broker's lists reload, what isn't among them yet may have happened all the same: a
-  part of the position (the first target) waits that minute out, as does a whole exit when shares on record
-  are missing from the account - but never one at the stop (``_too_soon`` says what waits and why).
+  part of the position (the first target) waits that minute out, as does a whole exit when the stock has two
+  records and shares of theirs are missing - but never one at the stop (``_too_soon`` says what waits and why).
 * **An order that outlives its position** would open a position the other way when it triggers.
   Orders are only placed while the broker shows the shares and its order list could be read for
   certain - the shares left once the orders resting for the stock's other records are counted, so
@@ -707,8 +707,9 @@ class ProtectiveStops:
           part may have gone already, and nothing caps a second one: it would take the shares that were to run on.
           Only profit waits on it;
         * a whole exit that isn't protective (a target, the end of the day, a close by hand) waits within that minute
-          when the account shows fewer shares than the records hold and nothing says yet whose were sold: with two
-          records in one stock it could sell the other's.
+          when its stock has another record and the account shows fewer shares than the two hold: nothing says yet
+          whose were sold, and it could sell the other's. With one record there is nothing to guess: all that is left
+          of the position goes, whatever sold the rest.
 
         A protective exit - the price is through the stop - never waits here: it goes for what the record holds, capped
         by the shares the account shows. A stop missed is worse than a fill booked a minute late. (Nor does a pair's
@@ -719,7 +720,12 @@ class ProtectiveStops:
         if part and reloading:
             return ("The broker has only just connected and is still reloading its orders, fills and shares - this "
                     "part waits to be sure it wasn't sold meanwhile.")
-        if (reloading or (part and executions is None)) and not self._shares_all_there(t):
+        if part:
+            unsure = executions is None                  # (the minute is over)
+        else:
+            unsure = reloading and any(x["symbol"] == t["symbol"] and x["id"] != t["id"]
+                                       for x in self.repo.open_trades())
+        if unsure and not self._shares_all_there(t):
             return ("The account shows fewer shares than are on record, and the broker's executions don't say yet "
                     "which were sold - waiting to be sure they weren't this position's.")
         return ""
