@@ -40,7 +40,8 @@ Resting orders bring two dangers, and the rules here exist for them:
   broker's working orders to be taken over, and the trade's record still holds the shares it sold. So
   before anything is sold for a trade this run didn't open - and before anything rests or moves for it -
   the broker's executions are looked through for what the trade's own orders filled, and what the record
-  hasn't booked is booked, each fill once by its order's id (``_book_unseen_fills``). In the minute after a
+  hasn't booked is booked, each fill once by its order's id (``_book_unseen_fills``) - or, of a target that
+  filled on an earlier day, by the shares it took off the stop (``_book_what_cut_the_stop``). In the minute after a
   connect, while the broker's lists reload, what isn't among them yet may have happened all the same: a
   part of the position (the first target) waits that minute out, as does a whole exit when shares on record
   are missing from the account - but never one at the stop (``_too_soon`` says what waits and why).
@@ -521,8 +522,8 @@ class ProtectiveStops:
         price, fees and time, the first to fill first. The account isn't asked: an execution with the trade's own tag
         is a fact, while the share count is still loading in the first minute after a connect. In that minute the
         orders may not have loaded yet either, and one missing from the list may still be working: nothing is booked
-        before the list shows an order of the trade's - its stop, say - or the minute is over. With the executions of
-        an earlier day gone from IBKR's list, there is nothing here to go by.
+        before the list shows an order of the trade's - its stop, say - or the minute is over. IBKR lists only today's
+        executions: of a target that filled on an earlier day the stop it cut tells (_book_what_cut_the_stop).
 
         Returns whether anything was booked. The trade counts as looked for (``_fills_looked``) once the answer can't
         change any more: the broker's orders read for certain, past its reload, and none of the trade's own still
@@ -553,9 +554,12 @@ class ProtectiveStops:
                     orders.setdefault(str(f.order_id), []).append((f, shares))
             for order_id, fills in orders.items():
                 self._book_unseen(t, kinds[tag(fills[0][0])], order_id, fills, record)
-        if not unfollowed and not self._broker_resyncing():
+        if self._broker_resyncing():
+            return bool(orders)
+        cut = self._book_what_cut_the_stop(t, working)
+        if not unfollowed and cut is not None:
             self._fills_looked.add(tid)
-        return bool(orders)
+        return bool(orders) or bool(cut)
 
     def _look_again(self, trade_id: str) -> None:
         """One of a trade's resting orders is let go, or never came to be followed, with the broker's last word on it
@@ -603,6 +607,62 @@ class ProtectiveStops:
         self._book_exit(t["symbol"], t["id"], price, take, reason, partial,
                         (plan[1] if plan else {}) if partial else None, decision, commission=fees * take / shares,
                         order_id=order_id, exit_time=filled_at([f for f, _ in fills]))
+
+    def _book_what_cut_the_stop(self, t: Dict[str, Any], working: List[OrderResult]) -> Optional[bool]:
+        """Book the part of a trade that its first target sold on an earlier day, while the app was off: that execution
+        is gone from the broker's list, but the stop beside it still works for fewer shares than the app last asked it
+        to (the order audit says), and only the group the two share takes shares off a stop on its own - the ones the
+        target sold. They are booked at the target's limit, which a limit order fills at or better, and the record's
+        notes say so. Never more than the records hold beyond the account, nor what is booked from that target already.
+        A stop the app cut itself (_fit_to_shares) was asked for that size, and shares sold by hand cut no stop: both
+        are left to the share-count warning. Returns whether anything was booked, None when the account can't be
+        read."""
+        tid, symbol = t["id"], t["symbol"]
+        fresh, tags = self.repo.get_trade(tid), (stop_tag(tid), target_tag(tid))
+        resting = {o.tag: o for o in working if o.tag in tags}
+        stop = resting.get(stop_tag(tid))
+        if stop is None or len(resting) > 1 or not fresh or fresh.get("status") == "CLOSED":
+            return False                                 # (what a target still working has filled is its follower's)
+        on_record, left = abs(float(fresh.get("quantity") or 0.0)), float(stop.submitted_qty or 0.0)
+        if not 0 < left < on_record - 1e-9:
+            return False
+        record = self._record_of(t)
+        asked, target = 0.0, None                        # the stop's shares as last asked for, and the target beside it
+        for o in record.get("orders") or []:             # oldest first
+            req = o.get("request") if isinstance(o.get("request"), dict) else {}
+            qty = float(req.get("qty") or 0.0)
+            if o.get("action") == "MODIFY" and str(req.get("order_id")) == str(stop.order_id) and qty > 0:
+                asked = qty if o.get("ok") else min(asked, qty)     # (one that got no answer may have been taken)
+            elif o.get("action") == "PLACE" and o.get("ok") and str(o.get("order_id")) == str(stop.order_id):
+                asked, target = qty, None
+            elif o.get("action") == "PLACE" and o.get("ok") and req.get("tag") == target_tag(tid):
+                target = {**req, "order_id": str(o.get("order_id") or "")}
+        limit = float(target.get("limit") or 0.0) if target else 0.0
+        if not limit:
+            return False
+        booked = sum(float(f.get("quantity") or 0.0) for f in record.get("fills") or []
+                     if f.get("leg") == "EXIT" and str(f.get("broker_order_id") or "") == target["order_id"])
+        sold = min(asked - left, float(target["qty"] or 0.0)) - booked
+        if sold <= 1e-9:
+            return False
+        beyond = self._beyond_the_account(fresh)
+        if beyond is None:
+            return None
+        take = min(sold, beyond, on_record - left)
+        if take <= 1e-9:
+            return False
+        plan = scale_out_plan(fresh, getattr(self, "exit_cfg", None))
+        log.warning("TARGET FILLED ON AN EARLIER DAY  %s %s: its stop is down to %s of %s shares - %s booked at the "
+                    "target's %.2f", symbol, tid, f"{left:,.0f}", f"{asked:,.0f}", f"{take:,.0f}", limit)
+        self._book_exit(symbol, tid, limit, take, "target-1", True, plan[1] if plan else {}, limit,
+                        order_id=target["order_id"])
+        try:
+            self.repo.update_trade_risk(tid, note_append=(
+                f"{take:,.0f} shares sold by the target on an earlier day have no execution at the broker (IBKR keeps "
+                f"only today's) - booked at its limit, {limit:.2f}"))
+        except Exception:  # noqa: BLE001 - the booking stands without its note
+            log.debug("the note on %s's estimated exit couldn't be saved", tid, exc_info=True)
+        return True
 
     def _unseen_fills_first(self, t: Dict[str, Any], working: Optional[List[OrderResult]],
                             qty: Optional[float]) -> Tuple[Dict[str, Any], Any, str]:
@@ -657,14 +717,19 @@ class ProtectiveStops:
     def _shares_all_there(self, t: Dict[str, Any]) -> bool:
         """Whether the account shows every share the stock's records on this side hold, but for those the trade's own
         resting orders have filled while still working (they come off its record once the order is done)."""
+        beyond = self._beyond_the_account(t)
+        return beyond is not None and beyond <= (self.resting_filled(t["id"]) or 0.0) + 1e-9
+
+    def _beyond_the_account(self, t: Dict[str, Any]) -> Optional[float]:
+        """The shares that the stock's records on a trade's side hold beyond what the account shows (negative: it shows
+        more). None when the account can't be read."""
         held = self._held_quantity(t["symbol"])
         if held is None:
-            return False
+            return None
         recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self.repo.open_trades()
                        if x["symbol"] == t["symbol"] and x["side"] == t["side"] and not x.get("other_account")
                        and (x.get("broker") or "paper") == self.venue)
-        there = held if t["side"] == "LONG" else -held
-        return there + (self.resting_filled(t["id"]) or 0.0) >= recorded - 1e-9
+        return recorded - max(0.0, held if t["side"] == "LONG" else -held)
 
     def _protect_positions(self) -> None:
         """Make the broker's resting orders match the trade records: place, resize, move, cancel."""

@@ -1267,6 +1267,8 @@ Two rules keep it safe:
   What a position's own stop, target or exit filled while the app was off is booked before
   anything else is sold for it, from IBKR's executions: such an order is done, so it is no longer
   among the working ones, and the record would still hold - and sell again - the shares it sold.
+  IBKR lists only today's executions: a first target that filled on an earlier day shows in its
+  stop, which the group cut below the size the app last gave it, and is booked at the target's price.
   In the minute after a connect IBKR's lists are still reloading, so a fill missing from them
   proves nothing: the first target's part waits that minute out (and longer, while the executions
   can't be read and the account shows fewer shares than are on record), and so does any other exit

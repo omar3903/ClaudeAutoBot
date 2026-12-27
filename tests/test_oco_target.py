@@ -731,3 +731,59 @@ def test_what_a_stop_filled_before_the_cancel_that_dropped_it_landed_is_booked_b
     assert ex.close_trade("t1", reason="manual")["ok"]
     assert [o.quantity for o in broker.exits()] == [6]
     assert repo.get_trade("t1")["quantity"] == 6 and repo.paid == [("t1", "EXIT", "1", 0.5)]
+
+
+# ---------------------------------------------------------------- a target that filled on an earlier day
+def _target_sold_on_an_earlier_day(side="LONG", more=()):
+    """The app rested its pair, was closed, and the first target sold its five of ten: the group cut the stop to the
+    other five. It starts again on a later day - IBKR no longer lists the execution."""
+    sign = 1 if side == "LONG" else -1
+    trade = _trade(side=side, stop_price=100 - 2 * sign, initial_stop_price=100 - 2 * sign, initial_quantity=10,
+                   target_price=100 + 4 * sign, target2_price=100 + 10 * sign)
+    broker, repo = _OcaBroker({"AAA": 10 * sign}), _AuditedRepo([trade, *more])
+    broker.positions["AAA"] += sum(t["quantity"] for t in more) * sign
+    broker.get_fills = lambda symbol=None, timeout=15.0: []
+    _started(broker, repo).sync_open_orders()                                  # the stop is order 1, the target 2
+    broker.fill("2", 5, 100 + 4 * sign)
+    broker.positions["AAA"] -= 5 * sign
+    return broker, repo
+
+
+@pytest.mark.parametrize("side, sign", [("LONG", 1), ("SHORT", -1)])
+def test_a_first_target_that_filled_on_an_earlier_day_is_booked_from_the_stop_it_cut(side, sign):
+    broker, repo = _target_sold_on_an_earlier_day(side)
+    for _ in range(3):                                                         # and no later run books it again
+        ex = _started(broker, repo)
+        ex.sync_open_orders()
+        _exit_manager(repo, ex, price=100 + 5 * sign).run_once()               # still past the first target
+        t = repo.get_trade("t1")
+        assert (t["quantity"], t["target_price"], broker.exits()) == (5, 100 + 10 * sign, [])
+        assert [(f["broker_order_id"], f["quantity"], f["price"]) for f in repo.fills] == [("2", 5, 100 + 4 * sign)]
+    assert "sold by the target on an earlier day" in t["note_append"]          # the record says the price is its limit
+    ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 5.0), ("tgt:t1", 5.0)]
+
+
+def test_a_first_target_that_filled_on_an_earlier_day_is_put_down_to_its_own_of_two_records():
+    broker, repo = _target_sold_on_an_earlier_day(more=[_trade(id="t2", quantity=8, initial_quantity=8)])
+    _started(broker, repo).sync_open_orders()
+    assert [(t["id"], t["quantity"]) for t in repo.open_trades()] == [("t1", 5), ("t2", 8)]
+
+
+def test_a_stop_the_app_cut_itself_is_no_sign_that_the_target_sold():
+    broker, repo = _target_sold_on_an_earlier_day()
+    ex = _started(broker, repo)
+    ex.sync_open_orders()                                                      # five booked, a fresh pair for five
+    broker.positions["AAA"] = 3                                                # two sold outside the app
+    for _ in range(4):
+        ex.sync_open_orders()
+    assert _resting(broker) == [("stop:t1", 3.0)]                              # so the app rests a stop for three
+    _started(broker, repo).sync_open_orders()
+    assert repo.get_trade("t1")["quantity"] == 5 and len(repo.fills) == 1      # left to the share-count warning
+
+
+def test_shares_sold_outside_the_app_are_not_put_down_to_a_target_whose_stop_is_whole():
+    broker, repo = _target_sold_on_an_earlier_day()
+    broker.live["1"].submitted_qty = 10                                        # the group took nothing off the stop
+    _started(broker, repo).sync_open_orders()
+    assert repo.get_trade("t1")["quantity"] == 10 and repo.fills == []
