@@ -1092,7 +1092,7 @@ class Executor(ProtectiveStops):
         # the audit keeps why it was sent: a record whose position is gone is closed with this reason when the broker's
         # fills show this order sold the shares (the engine's _settle_gone) - a quit's exit is no close outside the app
         asked = {**_req_dict(req), "reason": reason}
-        if unlisted:
+        if unlisted and getattr(self.broker, "is_connected", True) is not False:   # (without a connection none goes out)
             # not known is not "none working": an exit an earlier run left, or one placed by hand, can't be
             # seen - the exits this run is following and the shares the broker holds still cap this one
             log.warning("order list unavailable - the exit for %s goes out without checking %s for one already "

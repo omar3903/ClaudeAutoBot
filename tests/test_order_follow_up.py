@@ -197,6 +197,16 @@ def test_an_exit_still_goes_out_when_the_order_list_is_unknown_capped_by_the_sha
     assert "order list unavailable" in caplog.text        # said to be unknown, not taken for "none working"
 
 
+def test_an_exit_asked_for_without_a_connection_isnt_said_to_go_out(caplog):
+    broker = _Broker({"AAA": 10})
+    ex = _executor(broker, _Repo([_trade()]))
+    broker.is_connected = False
+    broker.list_orders = broker.place_order = _unanswered
+    with caplog.at_level(logging.WARNING, logger="autotradebot.execution.executor"):
+        assert not ex.close_trade("t1")["ok"]
+    assert "goes out" not in caplog.text and broker.orders == []
+
+
 def test_an_order_the_broker_stops_knowing_is_given_up_after_a_few_polls():
     broker = _Broker({"AAA": 10})
     ex = _executor(broker, _Repo([_trade()]))

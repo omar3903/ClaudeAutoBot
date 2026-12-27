@@ -566,6 +566,14 @@ def test_a_side_ibkr_gives_no_price_for_is_marked_as_made_up(bid, ask, made_up):
     assert q.made_up == made_up and 0 < q.bid < 100.5 < q.ask              # something to show, all the same
 
 
+@pytest.mark.parametrize("volume", [float("nan"), -1.0, None])
+def test_a_quote_before_the_first_trade_has_a_volume_of_zero(volume):
+    from autotradebot.brokers.ibkr_adapter import _quote_from_ticker
+
+    tk = SimpleNamespace(bid=100.4, ask=100.6, last=100.5, close=99.0, volume=volume)
+    assert _quote_from_ticker("AAPL", tk, "stream").volume == 0.0
+
+
 def test_history_for_many_symbols_at_once(broker):
     frames = broker.history_many({"AAPL": ("5 mins", "2 D"), "MSFT": ("1 day", "1 Y")}, con_ids={"MSFT": 272093})
     assert set(frames) == {"AAPL", "MSFT"} and len(frames["AAPL"]) == 20
