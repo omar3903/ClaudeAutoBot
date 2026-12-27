@@ -3130,8 +3130,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         shares.
 
         This is the order before the last look. A price that has run since may still add up to execution.max_chase_r of
-        the risk (_repriced_check) - not refused here, as the panel, drawn at the play's entry, would show the same
-        order again and every click would be refused while the price stays there. The answer says what was sent."""
+        its risk, on top of that tenth (_repriced_check) - not refused here, as the panel, drawn at the play's entry,
+        would show the same order again and every click would be refused while the price stays there. The answer says
+        what was sent."""
         shown = shown or {}
 
         def drawn(price: Any) -> str:
@@ -3271,7 +3272,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
           read off a candle, comes with a made-up one (Quote.made_up), which counts as missing. A quote
           with only the other side missing, or a crossed one, is priced off its last trade, as before -
           and so is every quote on delayed data, whose bid and ask are as old as its last trade and no
-          better a guide.
+          better a guide. The limit goes no further than the same cap then either.
 
         With no price source attached there is nothing to check (and no plays to take). With one
         attached, an entry whose price can't be read is refused - an order is never sent blind.
@@ -3334,14 +3335,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             return (f"the {what} ({at:.2f}) has run {run:.2f}R past the entry {p.entry:.2f} - not chasing "
                     f"(execution.max_chase_r {max_r:g})")
         if run > 0 and plan.get("order_type") == "LIMIT" and plan.get("limit_price"):
-            offset_bps = float(getattr(cfg, "limit_offset_bps", 5.0))
+            offset_bps, cap = float(getattr(cfg, "limit_offset_bps", 5.0)), float(p.entry) + sign * max_r * risk
             if touch:
-                limit = crossing_limit(touch, p.side, offset_bps, cap=float(p.entry) + sign * max_r * risk)
+                limit = crossing_limit(touch, p.side, offset_bps, cap=cap)
                 if limit is None:              # (the run check above passed it: a touch off the tick, at the cap)
                     return (f"the {what} ({at:.2f}) can't be crossed within {max_r:g}R of the entry {p.entry:.2f} - "
                             f"not chasing (execution.max_chase_r {max_r:g})")
             else:
-                limit = round(px * (1 + sign * offset_bps / 1e4), 2)
+                limit = round(sign * min(sign * px * (1 + sign * offset_bps / 1e4), sign * cap), 2)
             refused = self._repriced_check(p, limit, operator, sized, touch=touch)
             if refused:
                 return refused

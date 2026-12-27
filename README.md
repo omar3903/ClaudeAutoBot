@@ -1184,7 +1184,8 @@ it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
 live ask (for a short, no bid) - the offers are gone, or its quote was refused and
 only a candle's price is left - the entry is refused: nothing says what it would
 pay, or how wide the spread is. A quote with only the other side missing, and any
-quote on delayed data, is priced off its last trade as before. The entry is then
+quote on delayed data, is priced off its last trade as before, and no further
+beyond the entry than that either. The entry is then
 judged again: it is re-sized at that limit, the most it can cost (the risk budget
 over the wider distance to the stop, the per-position cap at the dearer price), so
 the shares that go out can be fewer than the order card's - never more - and it is
@@ -1751,7 +1752,7 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   risk over a tenth more than shown or be for over a tenth more shares, nothing is sent and the panel shows the
   new order to look at again. That is checked before the last look at the live price: when the price has run
   past the entry by no more than `execution.max_chase_r` (0.25) of the distance to the stop, the order still goes
-  out, priced and sized at where the price is now, and can risk up to that much more than the panel showed. The
+  out, priced and sized at where the price is now, and can risk up to that much more, on top of that tenth. The
   message after the click gives the shares that were sent and what they risk.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.

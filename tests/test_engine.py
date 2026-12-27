@@ -3265,6 +3265,21 @@ def test_the_chase_is_measured_where_the_entry_pays_and_the_limit_never_goes_bey
     assert engine._chase_check(short, plan) is None and plan["limit_price"] == 98.75
 
 
+@pytest.mark.parametrize("side, stop, target, last, limit", [
+    (Side.LONG, 99.6, 105.0, 100.08, 100.10), (Side.SHORT, 100.4, 95.0, 99.92, 99.90),      # 5 bps on: 100.13, 99.87
+    (Side.LONG, 95.0, 115.0, 100.50, 100.55)])                              # a stop wide enough: 5 bps, as before
+def test_a_limit_priced_off_the_last_trade_goes_no_further_past_the_entry_either(
+        engine, monkeypatch, side, stop, target, last, limit):
+    """On delayed quotes. With a tight stop 5 bps are a good part of the risk, which would come on top of the cap."""
+    engine._refresh_account()
+    p = Play(symbol="T07", side=side, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+             timeframe=Timeframe.INTRADAY, entry=100.0, stop=stop, targets=[target], suggested_qty=10)
+    _quoted(engine, monkeypatch, bid=last - 0.01, ask=last + 0.01, last=last)
+    engine.md.attach(SimpleNamespace(quotes_from_bars=True, name="fake"))
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == limit
+
+
 def test_a_quote_missing_the_side_the_entry_doesnt_pay_is_priced_off_its_last_trade_as_before(engine, monkeypatch):
     engine._refresh_account()
     p = _play("T07")
