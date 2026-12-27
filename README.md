@@ -826,7 +826,7 @@ since show the target was reached first; the exit time is the candle's that
 reached it. A target that rested for only a part of the shares (the half taken
 off at the first of two) sold only that part: the rest is priced at the stop, and
 the record's exit price is the average of the two by their shares, its reason the
-stop's. When both orders are gone and IBKR can't give the candles just then (no
+stop's; once that half is booked, what is left is the stop's. When both orders are gone and IBKR can't give the candles just then (no
 answer in time, the login is in use elsewhere, or any error but its word that it
 has none for the stock), the record is kept and they are asked for again on the
 next checks; after ten minutes without them it is closed at its stop, and the

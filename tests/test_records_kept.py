@@ -742,6 +742,20 @@ def test_the_rest_of_a_position_with_a_part_off_is_closed_at_its_stop_too(engine
     assert "3 of the shares closed have no execution" in t["notes"]
 
 
+def test_a_target_the_record_has_booked_already_isnt_what_sold_the_rest(engine, monkeypatch):
+    """Half off at the first target, booked; the app worked the second one itself, so no other target rested."""
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, order_id="t1", qty=5)
+    engine.repo.reduce_trade(tid, 5, 110.0, stop_price=100.05, target_price=120.0, broker_order_id="t1")
+    _rested(engine, tid, "stop", 100.05, 3, action="MODIFY")
+    _candles(engine, monkeypatch, (2, 104.0, 111.0), (1, 99.0, 108.0))      # over 110 again, then back to the stop
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["realized_pl"]) == ("trailing-stop", pytest.approx(5 * 10.0 + 5 * 0.05))
+    assert "estimated at 100.05, the price its stop rested at" in t["notes"]
+
+
 def test_a_gone_position_is_kept_while_ibkr_cant_say_which_orders_work(engine, monkeypatch, caplog):
     tid, answers = _went(engine, monkeypatch), []
     _rested(engine, tid, "stop", 95.0)

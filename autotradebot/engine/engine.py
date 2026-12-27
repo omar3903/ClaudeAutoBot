@@ -2267,10 +2267,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     def _rested(self, t: Mapping[str, Any], rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         """Which of a trade's own orders resting at the broker may have closed a position that went on an earlier day,
         for _resting_exit to say which did: the ``prices`` its stop and target rested at, those that may; the shares
-        the target was for (``part``; 0: not known); and ``since`` when they rested so, which is what the candles are
-        needed from. The order audit (``rec``: the trade's Repository.trade_record) says so. One still among the working
-        orders hasn't filled, and nor had one the app called off. None when neither can have closed it: sold by hand in
-        the broker's app, say. Raises when the broker can't say which orders are working."""
+        the target had yet to sell (``part``; 0: not known); and ``since`` when they rested so, which is what the
+        candles are needed from. The order audit (``rec``: the trade's Repository.trade_record) says so. One still among
+        the working orders hasn't filled, and nor had one the app called off; and a target whose shares the record has
+        booked sold no others. None when neither can have closed it: sold by hand in the broker's app, say. Raises when
+        the broker can't say which orders are working."""
         tags = {f"{STOP_TAG}{t['id']}": "stop", f"{TARGET_TAG}{t['id']}": "target"}
         rested: Dict[str, Dict[str, Any]] = {}
         for o in rec.get("orders") or []:                                   # oldest first
@@ -2284,6 +2285,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             elif o.get("action") in ("PLACE", "MODIFY") and order and price > 0:
                 rested[order] = {"id": o.get("order_id") or str(req.get("order_id") or ""), "price": price,
                                  "qty": float(req.get("qty") or 0.0), "since": _utc(o.get("ts"))}
+        booked: Dict[str, float] = {}
+        for f in rec.get("fills") or []:
+            if f.get("leg") == "EXIT" and f.get("broker_order_id"):
+                booked[f["broker_order_id"]] = booked.get(f["broker_order_id"], 0.0) + float(f.get("quantity") or 0.0)
+        target = rested.get("target")
+        if target and target["id"] in booked:
+            target["qty"] -= booked[target["id"]]
+            if target["qty"] <= 1e-9:
+                del rested["target"]
         if not rested:
             return None
         working = {tags.get(getattr(o, "tag", "") or "") for o in self._broker.list_orders("WORKING")}
