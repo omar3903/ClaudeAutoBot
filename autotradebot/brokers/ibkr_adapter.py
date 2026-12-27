@@ -1738,12 +1738,6 @@ def _commission(report: Any) -> float:
     return x if abs(x) < 1e300 else 0.0
 
 
-def _price(v: Any) -> float:
-    """IBKR marks a missing price as NaN or -1."""
-    x = _num(v)
-    return x if x > 0 else 0.0
-
-
 def _default_fx(currency: str) -> Optional[float]:
     from ..data.fx import usd_per
 
@@ -1760,7 +1754,8 @@ _ORDER_TYPES = {"LMT": "LIMIT", "MKT": "MARKET", "STP": "STOP", "STP LMT": "STOP
 
 
 def _price(value) -> Optional[float]:
-    """An order's price, or None where IBKR leaves it unset (zero, or its huge "unset" number)."""
+    """A price of an order or a quote, or None where IBKR has none: unset is zero or its huge "unset" number, and a
+    price it doesn't have is NaN or -1."""
     try:
         v = float(value)
     except (TypeError, ValueError):
@@ -1786,7 +1781,7 @@ def _quote_from_ticker(symbol: str, tk: Any, source: str) -> Optional[Quote]:
         when = dt.datetime.now(dt.timezone.utc)
     elif when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
-    return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume),
+    return Quote(symbol=symbol, bid=bid, ask=ask, last=last or (bid + ask) / 2, volume=_price(tk.volume) or 0.0,
                  ts=when, source=source, made_up=made_up)
 
 
