@@ -173,6 +173,46 @@ def test_the_amount_the_capital_dialog_suggests_can_be_saved(page):
 
 
 # ---- another IBKR account than the one connected ------------------------------------------------- #
+OPEN_TRADES = """
+    const { S } = await load("state.js"), B = await load("blotter.js");
+    B.initBlotter();
+    S.state = { mode: "paper", venue: { trading_on: "ibkr-paper", trading_on_label: "IBKR paper" }, positions: [], untracked: [] };
+    const trade = (id, symbol, account) => ({ id, symbol, side: "LONG", status: "OPEN", quantity: 10, entry_price: 50, stop_price: 48,
+      initial_stop_price: 48, target_price: 56, broker: "ibkr-paper", timeframe: "SWING", managed_exit: true, account,
+      other_account: account !== "…0002" });
+"""
+
+
+def test_exit_all_counts_and_names_only_the_positions_of_the_connected_account(page):
+    out = page(OPEN_TRADES + """
+        const open = trades => { answers["/api/trades?status=OPEN"] = { trades }; return B.loadOpen(); };
+        const shown = () => !el("#btn-exit-all").classList.contains("hidden");
+        await open([trade("t1", "AAA", "…0001"), trade("t2", "BBB", "…0002")]);
+        const both = shown();
+        await el("#btn-exit-all").onclick(); await settle();
+        const title = el("#modal-title").textContent, body = el("#modal-body").innerHTML;
+        await open([trade("t1", "AAA", "…0001")]);
+        el("#modal-title").textContent = "";
+        await el("#btn-exit-all").onclick(); await settle();
+        return { both, title, named: ["AAA", "BBB"].filter(s => body.includes(s)), away: shown(), asked: el("#modal-title").textContent, toasts };
+    """)
+    assert out["both"] and (out["title"], out["named"]) == ("Exit all 1 position?", ["BBB"])
+    assert not out["away"] and out["asked"] == "" and out["toasts"][-1] == "No open positions to exit"
+
+
+def test_a_streamed_price_leaves_the_row_of_another_accounts_position_alone(page):
+    out = page(OPEN_TRADES + """
+        S.state.positions = [{ symbol: "AAA", qty: 500, market_price: 61, unrealized_pl: 1 }];
+        const cell = id => el(`#tab-open tr[data-record="${id}"] td[data-live="mark"]`);
+        answers["/api/trades?status=OPEN"] = { trades: [trade("t1", "AAA", "…0001"), trade("t2", "AAA", "…0002")] };
+        await B.loadOpen();
+        ["t1", "t2"].forEach(id => { cell(id).outerHTML = "as drawn"; });
+        B.tickOpen(["AAA"]);
+        return { away: cell("t1").outerHTML, here: cell("t2").outerHTML };
+    """)
+    assert out["away"] == "as drawn" and "61.00" in out["here"]
+
+
 def test_the_pl_summary_names_the_other_ibkr_accounts_row_by_its_last_characters(page):
     out = page("""
         const { S } = await load("state.js"), { loadStats } = await load("blotter.js");

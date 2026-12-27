@@ -29,6 +29,10 @@ const hereVenue = () => (S.state.venue || {}).trading_on || "paper";
 // their live cells (tickOpen)
 let openTrades = [], openHere = "paper";
 
+/* Whether the app can act on an open trade now, as the server has it: held on the platform orders go to, and not in
+   another IBKR account than the one connected (other_account). */
+const heldHere = (t, here) => (t.broker || "paper") === here && !t.other_account;
+
 export async function loadOpen() {
   if (S.stopped) return;
   let trades;
@@ -38,7 +42,7 @@ export async function loadOpen() {
   const here = hereVenue(), el = $("#tab-open");
   openTrades = trades;
   openHere = here;
-  $("#btn-exit-all").classList.toggle("hidden", !trades.some(t => (t.broker || "paper") === here));
+  $("#btn-exit-all").classList.toggle("hidden", !trades.some(t => heldHere(t, here)));
   if (!trades.length) { el.innerHTML = `<p class="muted pad">No open positions.</p>` + untrackedHTML(); wireUntracked(el); return; }
   el.innerHTML = exposureHTML(trades) +
     `<table><thead><tr><th data-term="symbol">Symbol</th><th data-term="side">Side</th><th data-term="tf">Type</th><th data-term="strategy_col">Strategy</th>
@@ -208,12 +212,12 @@ function rCell(t, pos, parked) {
 
 /* A streamed price (events.js): the live cells of the open positions in `symbols` drawn again from the marks the
    tab holds now - the rows stay the same elements, so a click on one isn't lost, and the rest waits for the next
-   load. A position on another platform shows no mark, so it's left alone. The record panel's standing strip,
+   load. A position on another platform or in another account shows no mark, so it's left alone. The record panel's standing strip,
    when it shows one of those positions, follows the same way (tickRecord). */
 export function tickOpen(symbols) {
   const want = new Set(symbols), el = $("#tab-open");
   openTrades.forEach(t => {
-    const tr = want.has(t.symbol) && (t.broker || "paper") === openHere && $(`tr[data-record="${CSS.escape(t.id)}"]`, el);
+    const tr = want.has(t.symbol) && heldHere(t, openHere) && $(`tr[data-record="${CSS.escape(t.id)}"]`, el);
     if (!tr) return;
     const pos = livePosition(t);
     [["mark", markCell(pos, false)], ["upl", uplCell(t, pos, false)], ["r", rCell(t, pos, false)]].forEach(([key, html]) => {
@@ -225,7 +229,7 @@ export function tickOpen(symbols) {
 }
 
 function openRow(t, here) {
-  const venue = t.broker || "paper", away = venue === here && t.other_account, parked = venue !== here || away;
+  const venue = t.broker || "paper", away = venue === here && t.other_account, parked = !heldHere(t, here);
   const pos = livePosition(t);
   const moved = t.initial_stop_price != null && Math.abs((t.stop_price ?? 0) - t.initial_stop_price) > 0.01;
   const stopCell = moved ? `<span title="moved from ${num(t.initial_stop_price)}">${num(t.stop_price)} ▲</span>` : num(t.stop_price);
@@ -317,7 +321,7 @@ function confirmExit(t, fromRecord = false) {
 async function exitAll() {
   let trades;
   try { ({ trades } = await api("/api/trades?status=OPEN")); } catch (e) { toast(`Couldn't read the open positions - ${e.message}`, "bad"); return; }
-  const mine = trades.filter(t => (t.broker || "paper") === hereVenue());
+  const mine = trades.filter(t => heldHere(t, hereVenue()));
   if (!mine.length) { toast("No open positions to exit", "warn"); return; }
   const venue = (S.state.venue || {}).trading_on_label || "your broker";
   openModal({
