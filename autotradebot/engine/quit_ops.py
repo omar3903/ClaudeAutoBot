@@ -215,11 +215,11 @@ class QuitOps:
         state = self.quit_state
         if not state or state.get("reset_sim"):
             return []
-        looked = self._entries_looked_for()
+        looked, names = self._entries_looked_for(), state.get("entries")
         if looked is None:
             return None
-        if self.executor.looking_for_entries(dt.datetime.fromisoformat(state["started_at"])):
-            looked = looked + list(state.get("entries") or ())
+        if names and self.executor.looking_for_entries(dt.datetime.fromisoformat(state["started_at"])):
+            looked = looked + names
         left = self.working_entries()
         followed = {w["symbol"] for w in left}
         return left + [{"symbol": s, "qty": 0.0, "filled": 0.0, "unbooked": False, "calling_off": "looked for",
