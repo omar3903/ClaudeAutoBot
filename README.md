@@ -293,6 +293,7 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   refused while positions are open on the current venue — so an exit can never
   be sent to an account that doesn't hold the shares — or while an entry order
   still works there, which nothing would follow any more (wait for it, or cancel it).
+  The first minute after a connect counts too, while an entry sent before it is looked for.
   Saving another `IBKR_ACCOUNT_ID`, host or port for the IBKR account orders go to
   is refused the same way.
 - An IBKR trade also keeps **which account it was opened in** (the whole id stays
