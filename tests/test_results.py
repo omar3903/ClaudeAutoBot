@@ -218,6 +218,27 @@ def test_the_page_is_made_from_the_closed_trades_their_fills_and_the_accounts_va
     assert out["fees_since"] == day.isoformat()                                 # the first fee on record: that session's
 
 
+def test_two_accounts_at_one_broker_are_never_added_together():
+    trades = [{**_trade("t1", MON, -50.0, fees=2.0), "account": "…0001"},
+              {**_trade("t2", MON, 7.0, fees=2.0), "account": ""},              # from before the account was kept
+              {**_trade("t3", TUE, 5.0, fees=2.0), "account": "…0002"}, _trade("t4", TUE, 1.0, venue="paper")]
+
+    def blocks(**kw):
+        out = build_results(trades, RATE, current="ibkr-paper", labels=lambda venue: f"the {venue}", **kw)
+        return [(v["label"], v["account"], v["current"], v["total"]["trades"], v["total"]["net"]) for v in out["venues"]]
+
+    # the connected one first, with the record that names none; the simulator's label says no account
+    simulator = ("the paper", "", False, 1, 1.0)
+    assert blocks(accounts={"ibkr-paper": "…0002"}) == [
+        ("the ibkr-paper …0002", "…0002", True, 2, 12.0), ("the ibkr-paper …0001", "…0001", False, 1, -50.0), simulator]
+    assert blocks(accounts={"ibkr-paper": "…0001"})[0] == ("the ibkr-paper …0001", "…0001", True, 2, -43.0)
+    # none connected since the start: the latest trade's stands in for it
+    assert blocks()[0] == ("the ibkr-paper …0002", "…0002", True, 2, 12.0)
+    # with one account at the broker its label is as it was
+    trades = trades[1:]
+    assert blocks() == [("the ibkr-paper", "", True, 2, 12.0), simulator]
+
+
 def test_the_pl_summary_gives_each_account_its_own_figures(own_db):
     repo = own_db
     _closed(repo, "AAA", 104.0, "ibkr-paper")

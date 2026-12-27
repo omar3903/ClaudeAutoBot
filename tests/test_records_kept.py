@@ -400,6 +400,14 @@ def test_the_loss_stops_and_pl_today_count_only_the_connected_accounts_trades(en
     assert (ap._realized_today(), pl["realized_today"], ap._realized_rolling()) == (-50.0, -50.0, -50.0)
 
 
+def test_the_results_page_has_a_block_for_each_account(engine, monkeypatch):
+    _made_in_both(engine, monkeypatch)
+    out = engine.results()["venues"]
+    assert [(v["label"], v["current"], v["total"]["gross"]) for v in out] == [
+        ("your IBKR paper account …0002", True, 5.0), ("your IBKR paper account …0001", False, -50.0)]
+    assert FIRST not in json.dumps(out) and SECOND not in json.dumps(out)
+
+
 def test_a_closed_trade_with_no_account_on_record_counts_as_the_connected_ones(engine, monkeypatch):
     _made_in_both(engine, monkeypatch)
     with session_scope() as s:

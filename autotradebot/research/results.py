@@ -2,7 +2,7 @@
 
 The P/L summary used to add every closed trade of every account into one total, before commissions.
 This reads the same trade records and says, for each account apart - the IBKR paper account is not
-the built-in simulator - and for each session a trade closed in:
+the built-in simulator, nor another IBKR paper account - and for each session a trade closed in:
 
 * how many trades closed, and what they made **before** commissions (gross);
 * the commissions: the ones on record, and - for an order at a broker with none on record - an
@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ..util import clock
 
@@ -267,29 +267,44 @@ def setup_rows(trades: Sequence[Mapping[str, Any]], rate: FeeRate, include_left_
 def build_results(trades: Sequence[Mapping[str, Any]], rate: FeeRate = FeeRate(), *,
                   equity_at: Optional[Callable[[str, dt.date], Optional[float]]] = None,
                   labels: Optional[Callable[[str], str]] = None, current: Optional[str] = None,
+                  accounts: Optional[Mapping[str, str]] = None,
                   fees_since: Optional[dt.date] = None, include_left_out: bool = False,
                   yardstick: Optional[Callable[[dt.date, dt.date, Optional[float]], Optional[Dict[str, Any]]]] = None,
                   ) -> Dict[str, Any]:
     """The Results page's data. ``trades``: every closed trade, each with its ``fills``; ``equity_at``: what an
     account (by venue) was worth when a session opened; ``labels``: a venue's name in words; ``current``: the
-    venue orders go to now, listed first; ``fees_since``: the first day a broker's fee is on record
+    venue orders go to now, listed first; ``accounts``: the account connected at a venue, by the last characters
+    its trades name it with - two accounts at one venue are never added together, a trade that names none goes with
+    the connected one (with none known, the latest trade's), and the label names an account that isn't alone or
+    isn't the connected one; ``fees_since``: the first day a broker's fee is on record
     (Repository.first_fee_day) - trades at a broker from before it were booked before commissions;
     ``yardstick``: the two market yardsticks (yardsticks) over given sessions on a given capital - each account
     gets them over every session from its first closed trade's to its last one's, on what it was worth when the
     first one opened."""
-    by_venue: Dict[str, List[Mapping[str, Any]]] = {}
+    latest = {t.get("broker") or SIMULATOR: t["account"] for t in trades if t.get("account")}
+    connected = {venue: (accounts or {}).get(venue) or last for venue, last in latest.items()}
+    by_account: Dict[Tuple[str, str], List[Mapping[str, Any]]] = {}
     for t in trades:
-        by_venue.setdefault(t.get("broker") or SIMULATOR, []).append(t)
+        venue = t.get("broker") or SIMULATOR
+        by_account.setdefault((venue, t.get("account") or connected.get(venue, "")), []).append(t)
+
+    def is_current(key: Tuple[str, str]) -> bool:
+        return key[0] == current and key[1] == connected.get(key[0], "")
+
     venues = []
-    for venue in sorted(by_venue, key=lambda v: (v != current, -len(by_venue[v]), v)):
-        rows = session_rows(by_venue[venue], rate, include_left_out=include_left_out,
+    for key in sorted(by_account, key=lambda k: (not is_current(k), -len(by_account[k]), k)):
+        venue, account = key
+        if account == connected.get(venue) and sum(1 for v, _ in by_account if v == venue) == 1:
+            account = ""                                # the only one there: the venue's name says enough
+        rows = session_rows(by_account[key], rate, include_left_out=include_left_out,
                             equity_at=(lambda day, v=venue: equity_at(v, day)) if equity_at is not None else None)
         total = totals(rows)
         market = (yardstick(dt.date.fromisoformat(total["first"]), dt.date.fromisoformat(total["last"]),
                             total["start_equity"]) if yardstick is not None and total["first"] else None)
-        venues.append({"venue": venue, "label": labels(venue) if labels is not None else venue,
-                       "current": venue == current, "simulator": venue == SIMULATOR, "rows": rows,
-                       "total": total, "setups": setup_rows(by_venue[venue], rate, include_left_out),
+        label = labels(venue) if labels is not None else venue
+        venues.append({"venue": venue, "account": account, "label": f"{label} {account}".strip(),
+                       "current": is_current(key), "simulator": venue == SIMULATOR, "rows": rows,
+                       "total": total, "setups": setup_rows(by_account[key], rate, include_left_out),
                        "yardstick": market})
     return {"venues": venues, "rate": asdict(rate), "include_left_out": bool(include_left_out),
             "fees_since": fees_since.isoformat() if fees_since else None}

@@ -890,6 +890,10 @@ one row for every session a trade closed in:
 | R | the trades' result in R, after the same commissions |
 | Running total | net, added up from the first session to this one |
 
+Two IBKR accounts of one kind — two paper accounts, say — each get their own
+list, named by the account's last four characters. A trade with no account on
+record goes with the connected one.
+
 * **Missing commissions.** Some orders at a broker have no commission on record:
   those of the trades booked before the app recorded commissions, or the exit of
   shares found gone on a later session. A broker keeps a fill's commission report

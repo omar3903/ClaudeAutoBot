@@ -3670,6 +3670,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         rate = FeeRate.from_config(self.settings.config.replay)
         return build_results(
             self.repo.closed_trades_with_fills(), rate, labels=venue_label, current=self._venue,
+            accounts={venue: secrets_store.mask(account) for venue, account in self.repo.accounts.items()},
             equity_at=lambda venue, day: self.repo.equity_at(venue, session_open(day)),
             fees_since=self.repo.first_fee_day(), include_left_out=include_left_out, yardstick=self.yardstick)
 

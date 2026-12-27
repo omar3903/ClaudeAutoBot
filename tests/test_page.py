@@ -184,3 +184,23 @@ def test_the_pl_summary_names_the_other_ibkr_accounts_row_by_its_last_characters
         return [...el("#tab-stats").innerHTML.matchAll(/<tr><td>(.*?)<\/td>/g)].map(m => m[1].replace(/<[^>]*>/g, ""));
     """)
     assert out[:3] == ["IBKR paper · orders go here now", "IBKR paper …0001", "simulator"]
+
+
+def test_each_of_two_accounts_at_one_broker_opens_its_own_results(page):
+    out = page("""
+        const { openResults } = await load("results.js");
+        const block = (account, net) => ({ venue: "ibkr-paper", account, label: `your IBKR paper account ${account}`, current: false,
+          rows: [], setups: [], yardstick: null, total: { trades: 1, sessions: 0, net, gross: net, up: 0, down: 0, winners: 0 } });
+        answers["/api/results"] = { venues: [block("…0002", 5), block("…0001", -50)], rate: {} };
+        const buttons = ["ibkr-paper …0002", "ibkr-paper …0001"].map(key => ({ dataset: { venue: key } }));
+        const all = document.querySelectorAll;
+        document.querySelectorAll = s => s === "#results-side [data-venue]" ? buttons : all(s);
+        openResults(); await settle();
+        const shown = () => el("#results-body").innerHTML.match(/IBKR paper account \\S+/)[0];
+        const first = shown();
+        buttons[1].onclick(); await settle();
+        const side = el("#results-side").innerHTML;
+        return { first, second: shown(), keys: [...side.matchAll(/journal-day (active)?.*?data-venue="([^"]+)"/g)].map(m => [m[2], !!m[1]]) };
+    """)
+    assert (out["first"], out["second"]) == ("IBKR paper account …0002", "IBKR paper account …0001")
+    assert out["keys"] == [["ibkr-paper …0002", False], ["ibkr-paper …0001", True]]

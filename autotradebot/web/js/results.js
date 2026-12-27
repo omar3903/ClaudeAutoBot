@@ -10,6 +10,8 @@ import { YARDSTICK_NOTE, yardstickRows, yardstickSpan } from "./yardstick.js";
 
 const VENUE = "results.venue", LEFT_OUT = "results.left_out";
 let data = null, selected = store.get(VENUE);
+// two IBKR accounts of one kind share a venue: the account tells them apart
+const keyOf = v => [v.venue, v.account].filter(Boolean).join(" ");
 
 export const resultsOpen = () => sheetOpen("results");
 
@@ -34,9 +36,9 @@ async function loadResults() {
   catch (e) { $("#results-body").innerHTML = `<div class="empty">Couldn't load the results (${escapeHtml(e.message)}).</div>`; return; }
   if (!resultsOpen()) return;
   const venues = data.venues || [];
-  if (!venues.some(v => v.venue === selected)) selected = venues.length ? venues[0].venue : null;
+  if (!venues.some(v => keyOf(v) === selected)) selected = venues.length ? keyOf(venues[0]) : null;
   $("#results-side").innerHTML = venues.length ? venues.map(v => `
-    <button class="journal-day ${v.venue === selected ? "active" : ""}" data-venue="${escapeHtml(v.venue)}">
+    <button class="journal-day ${keyOf(v) === selected ? "active" : ""}" data-venue="${escapeHtml(keyOf(v))}">
       <b>${escapeHtml(titled(v.label))}</b>
       <span class="${tone(v.total.net)}">${approx(v.total)}${usd(v.total.net)} after commissions</span>
       <span class="muted">${plural(v.total.trades, "trade")} · ${plural(v.total.sessions, "session")}</span>
@@ -45,7 +47,7 @@ async function loadResults() {
   $$("#results-side [data-venue]").forEach(b => {
     b.onclick = () => { selected = b.dataset.venue; store.set(VENUE, selected); loadResults(); };
   });
-  const v = venues.find(x => x.venue === selected);
+  const v = venues.find(x => keyOf(x) === selected);
   $("#results-body").innerHTML = v ? venueHTML(v) : `<div class="empty">No closed trades yet. Each session with a closed trade gets a row here.</div>`;
   const box = $("#results-left-out");
   if (box) box.onchange = () => { store.set(LEFT_OUT, box.checked ? "1" : "0"); loadResults(); };
