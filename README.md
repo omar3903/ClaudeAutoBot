@@ -308,13 +308,14 @@ Two switches, both in the dashboard and remembered in `data/runtime.json`
   login, each with its account, and the app looks only at the connected one's: an
   order of another account, one you placed there by hand included, isn't in Active
   orders, isn't cancelled, and is never taken for an exit or an entry of this one.
-  An entry still working there is followed again once that account is connected; one
-  that filled meanwhile gets its record and its stop then, if it filled that day
-  (IBKR lists only the current day's executions) - later, its shares show as held
-  without a record. A record from before the account was kept gets it as soon as the
-  connected account is seen to hold its shares, or one of its own orders is seen
-  working in another account of the login; until then it is taken for the connected
-  one's, unless other open records are another account's.
+  An entry still working there is followed again once that account is connected;
+  one that filled meanwhile gets its record and its stop then, if it filled that
+  day (IBKR lists only the current day's executions) - later, its shares show as
+  held without a record. A **Reconnect** that leaves one behind that way says so.
+  A record from before the account was kept gets it as soon as the connected
+  account is seen to hold its shares, or one of its own orders is seen working in
+  another account of the login; until then it is taken for the connected one's,
+  unless other open records are another account's.
 - Before any exit the app asks the broker what it actually holds. If the
   position is gone or only the other side is there, nothing is sent: selling
   shares you don't have would open a new short. It never sells more than the

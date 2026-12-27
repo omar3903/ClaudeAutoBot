@@ -378,6 +378,21 @@ def test_an_order_of_this_account_or_of_none_known_is_weighed_as_before(engine, 
     assert sent() == []
 
 
+def test_reconnecting_to_another_account_says_which_entry_nothing_follows_any_more(engine, monkeypatch, caplog):
+    play = _play("AAA", Side.LONG)
+    engine.repo.record_play(play)
+    engine.repo.set_play_status(play.id, "SUBMITTED")
+    monkeypatch.setattr(TwoAccounts, "working", [_listed(7, FIRST, play.id, 5, "BUY")])
+    said = "An entry order for AAA was still working in your IBKR account …0001"
+    assert said not in engine.reconnect()["note"] and engine.working_entries()      # the same account: followed on
+    monkeypatch.setattr(TwoAccounts, "logged_in", [SECOND])
+    with caplog.at_level(logging.WARNING):
+        note = engine.reconnect()["note"]
+    assert said in note and "…0002" in note and said in caplog.text
+    assert FIRST not in note + caplog.text
+    assert said not in engine.reconnect()["note"]                           # said once: none was followed this time
+
+
 @pytest.mark.parametrize("side, action", [(Side.LONG, "BUY"), (Side.SHORT, "SELL")])
 def test_an_entry_working_in_another_account_waits_for_that_account(engine, monkeypatch, side, action):
     play = _play("AAA", side)

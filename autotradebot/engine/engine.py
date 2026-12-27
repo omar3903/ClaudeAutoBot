@@ -926,11 +926,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def reconnect(self, operator: str = "reconnect") -> Dict[str, Any]:
         """Drop and re-open the Gateway connection - after starting the Gateway or
-        changing its settings. Allowed while quitting (exits may need it)."""
+        changing its settings. Allowed while quitting (exits may need it), and while
+        an entry order works, which is followed on once connected again - unless that
+        turns out to be in another account: the answer says so then (_entries_left_note)."""
         with self._switch_lock:
-            prev = self.mode
+            prev, was = self.mode, self.repo.accounts.get(self._venue)
+            entries = sorted({w["symbol"] for w in self.working_entries()})
             self.connections.close()
             self._bind()
+            left = self._entries_left_note(was, entries)
             self._after_switch(prev, operator)
         state = self._venue_state()
         problems = self.connections.blockers or (self._live_blockers if prev != self.mode else [])
@@ -940,7 +944,21 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                     "reason": "; ".join(problems) + (" - no order goes out until it's back." if refused else "")}
         return {"ok": True, "venue": state,
                 "note": f"Connected - {'live' if self.mode == 'live' else 'paper'} orders go to "
-                        f"{venue_label(self._venue)}."}
+                        f"{venue_label(self._venue)}.{left}"}
+
+    def _entries_left_note(self, was: Optional[str], entries: List[str]) -> str:
+        """What a reconnect that landed in another account than ``was`` has to say of the ``entries`` (symbols) it left
+        working there, or "": nothing follows them now, and what they buy gets a record and a stop only once that
+        account is connected again."""
+        here = self.repo.accounts.get(self._venue)
+        if not entries or not was or was == here:
+            return ""
+        note = (f"An entry order for {', '.join(entries)} was still working in your IBKR account "
+                f"{secrets_store.mask(was)}, but the app is connected to {secrets_store.mask(here)} now. What it buys "
+                "there has no record and no stop until that account is connected again: log IB Gateway back in to it, "
+                "or cancel the order in TWS or IBKR Mobile.")
+        log.warning(note)
+        return " " + note
 
     def _save_blocked(self, values: Mapping[str, Any]) -> Optional[str]:
         """Refuse to save another account, host or port for the IBKR account orders go to while positions are open in
