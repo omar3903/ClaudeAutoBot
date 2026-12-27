@@ -116,6 +116,10 @@ Start **IB Gateway** logged in to your paper account (see
 answers, whichever starts first. The dashboard opens at `http://127.0.0.1:8787`
 in **Paper** mode.
 
+On Windows one click does all of it: `scripts\start.bat` opens IB Gateway, logs it
+in to your paper account and runs the app - see
+[One click to start](#one-click-to-start).
+
 The first full scan starts straight away when there's no watchlist yet. The very
 first one learns every symbol from IBKR and downloads a year of daily candles
 (roughly a quarter of an hour); after that each morning's scan only tops up
@@ -340,9 +344,10 @@ Open **Connections** (header button, or click the connection pill). Everything
 below can also be done by editing `.env` by hand — see `.env.example`.
 
 IBKR's API is a socket into a running **IB Gateway** (or TWS). There is **no
-token and no expiry** — the Gateway login *is* the authentication. IBKR
-restarts the Gateway once a day; **[IBC](https://github.com/IbcAlpha/IBC)**
-re-enters your login automatically, and the app reconnects on its own.
+token and no expiry** — the Gateway login *is* the authentication. The Gateway
+restarts itself once a day and the app reconnects on its own; about once a week
+IBKR asks for the login again, which [the start button](#one-click-to-start)
+fills in for your paper account.
 
 1. In **Client Portal → Settings**, enable your **paper account** (username
    `DU…`) and tick *Share real-time market data subscriptions with paper
@@ -363,9 +368,8 @@ re-enters your login automatically, and the app reconnects on its own.
    at 8:00 PM, IBKR's nightly maintenance (about 11:45 PM–12:45 AM ET) hasn't started, and
    pre-market (4:00 AM) and the pre-market scan are hours away. The app
    reconnects on its own; IBKR still asks for a full login about once a week.
-4. For a hands-off daily login, set `IbLoginId` / `IbPassword` /
-   `TradingMode=paper` in IBC's `config.ini` and start `StartGateway.bat` (add a
-   Windows "at log on" task).
+4. For a hands-off login on Windows, let [the start button](#one-click-to-start)
+   open the Gateway and fill in the paper login.
 5. In **Connections → Interactive Brokers**, check the host/ports, **Save**, then
    **Test paper** / **Test live** — a read-only connection that reports the
    account and whether data is real-time or delayed. From a terminal:
@@ -375,6 +379,55 @@ The app keeps checking (every 5 s) and connects as soon as the Gateway answers;
 a successful **Test paper** connects it straight away. It never switches to Live
 on its own (a live account it was already on is connected again the same way),
 and it never moves orders away from open positions — the connection pill says why.
+
+### One click to start
+
+`scripts\start.bat` (Windows; double-click it, or put a shortcut to it on the desktop) opens IB Gateway, logs
+it in to your **paper** account, waits until it is connected and runs the app in the same window. The same thing
+from a terminal is `python scripts/start.py`; any other option (`--no-browser`, `--port 9000`) is passed on to
+`run.py`.
+
+Give it your login once:
+
+```powershell
+.venv\Scripts\python.exe scripts\start.py --save-login
+```
+
+You type the paper username and the password (twice) yourself, and Windows keeps them in its Credential Manager,
+encrypted for your Windows user: they are never in the project, in `.env`, in a log or on a command line. Use the **paper**
+username and its own password, not your live ones (*Client Portal → Settings → Paper Trading Account* shows the
+username and sets the password): any program you run could ask Windows for a saved login. `--forget-login` deletes
+it. Without a saved login the button opens the Gateway and you log in at its window.
+
+What it does and doesn't do:
+
+* **Paper only.** It switches the Gateway's window to *Paper Trading* and presses nothing but *Paper Log In*. With
+  the app set to Live it leaves the Gateway to you.
+* **A refused login is never repeated**, not by the next start either, until the Gateway has been connected again or
+  you save another login: a wrong password can't lock the account. One that got no answer is sent again after an
+  hour, three times at most. Anything it doesn't know - another session, a second factor, a window it has never
+  seen - is left to you, and quoted in the terminal.
+* **It accepts one notice for you**: *"This is not a brokerage account"*, which IBKR shows after a paper login and
+  which keeps every program out until it is accepted.
+* **It stays on watch.** The app is started again 30 seconds after it stops unexpectedly, and the Gateway is logged
+  in again when it has been gone for three minutes - the weekly login. Quitting from the dashboard, or Ctrl+C, ends
+  it; the Gateway stays open. What it did is in `logs/start.log`.
+* **It opens the Gateway afresh.** One that is open but not logged in stands at its login window, or at a message
+  there that nobody answered, so it is closed first. At a window you opened yourself you
+  have three minutes to log in; 20 seconds when the button is clicked beside it.
+* **A Gateway that is logged in is never closed**, whichever its account or port. While one is on another port than
+  your paper one - your live account, or another bot's - none is opened beside it, and the paper login is left to you.
+* **Quit on the dashboard, not by closing the window.** Closing it ends the app at once, and open positions are then
+  only watched by the stops that rest at the broker.
+* **The app never waits for it.** If the login doesn't work out, the app starts all the same and connects by itself
+  as soon as the Gateway answers.
+
+The login goes in through Java's accessibility interface - what screen readers use - so nothing is typed on the
+keyboard: it works behind other windows, and a password can't end up in one of them.
+A Gateway installed somewhere other than `C:\Jts\ibgateway` is found through `IB_GATEWAY_EXE` in `.env`.
+
+To have it all start with Windows, put a shortcut to `scripts\start.bat` in the Startup folder (`Win+R`,
+`shell:startup`).
 
 **Accounts in another currency.** An IBKR Canada account is kept in CAD. The
 header shows equity, cash and buying power in the account's own currency (hover
@@ -484,7 +537,7 @@ computer - can still reach it:
   port, or a paper port set to 4001, is never traded as paper, out of reach of `allow_live`, the $2,000 floor
   and the day-trade cap.
 - **Turn on IB Key two-factor login for the live username** (*IBKR Mobile* → *Secure Login System*), so
-  nobody can log the live Gateway in without your phone. Keep IBC's automatic login to the paper username.
+  nobody can log the live Gateway in without your phone. Save only the paper username's login for the start button.
 - **Set IBKR's order precautions on the live login**, so IBKR itself rejects an order bigger than you would
   ever place, whatever sent it: in TWS logged in with the live username, *Global Configuration → Presets →
   Stocks → Precautionary Settings*, a *Size Limit* (shares per order) and a *Total Value Limit* (money per
@@ -498,9 +551,8 @@ And around it:
 
 - Keep `IBKR_HOST=127.0.0.1`. The API connection isn't encrypted, so never point the app at a Gateway on
   another machine across a network you don't control.
-- The app never stores your IBKR username or password - the Gateway holds the login. If you use IBC for the
-  daily login, its `config.ini` holds your password in plain text: keep it in IBC's own folder (not in this
-  repository), readable only by your Windows user, and never commit it.
+- The app never stores your IBKR username or password - the Gateway holds the login. The start button's saved
+  paper login is in the Windows Credential Manager, and only if you put it there (see *One click to start*).
 - Turn on two-factor login for GitHub too.
 - Your keys live in `.env`, which is git-ignored - never commit it. On a public GitHub repository, turn on
   *secret scanning* and *push protection* (Settings → Code security) so a key pushed by mistake is blocked.
@@ -661,8 +713,9 @@ The app is built to be left running:
 * **IBKR's nightly maintenance** (about 11:45 PM-12:45 AM ET). When the Gateway stays up but loses
   IBKR's servers, the app waits on the same connection for IBKR's all-clear; if that hasn't come after
   10 minutes it starts the connection afresh.
-* **The weekly login.** About once a week IBKR wants a full login (with two-factor). If the Gateway
-  has been gone for 10 minutes, the dashboard says so - log in and the app picks up by itself. That
+* **The weekly login.** About once a week IBKR wants a full login (with two-factor, where that is on).
+  The start button fills in the paper one (see *One click to start*). If the Gateway has been gone for
+  10 minutes, the dashboard says so - log in and the app picks up by itself. That
   notice comes at night when the 9 PM restart doesn't come back, so on a trading day a Gateway still
   gone at 07:45 ET (`scanner.gateway_alert_time`, `""` = off) is said again, once, before the full scan
   needs it.
@@ -746,10 +799,13 @@ The app is built to be left running:
   rotates at 5 MB, and the scans, the reports, Autopilot's daily counts and the pairs roll over by date.
 * **Sleep.** While the app runs it asks Windows not to go to sleep (the screen can still turn off);
   set `app.keep_awake: false` to stop that.
-* **Crashes.** `scripts\run_24_7.bat` starts the app and starts it again 30 seconds after it stops
-  unexpectedly; quitting from the dashboard ends it. So does a refused start (a bad option, or a host
-  other than this computer), which starting again wouldn't fix. A shortcut to it in the Startup folder
-  (`Win+R`, `shell:startup`) brings the app back after a reboot - Windows Update's included.
+* **Crashes.** Started with `scripts\start.bat`, the app is started again 30 seconds after it stops
+  unexpectedly; quitting from the dashboard ends it. So does a refused start (a bad option, a host other
+  than this computer, a copy that is already running), which starting again wouldn't fix. A shortcut to it
+  in the Startup folder (`Win+R`, `shell:startup`) brings the app and IB Gateway back after a reboot -
+  Windows Update's included.
+* **One copy at a time.** A second copy would trade the same account beside the first, so `run.py` refuses
+  to start while another one runs, or while another program uses the dashboard's port.
 
 ## Quitting
 
@@ -2364,7 +2420,7 @@ run.py                     boot engine + dashboard (Ctrl+C follows the quit rule
 scripts/
   init_db.py               create the MySQL schema
   ibkr_setup.py            IB Gateway connectivity doctor + setup guide  (--guide, --live)
-  run_24_7.bat             starts the app again if it stops unexpectedly
+  start.bat, start.py      one click: IB Gateway, its paper login, then the app - kept running
   export_training_set.py, validate_model.py, train_model.py
                            the training set as a CSV, a model judged, the model trained by hand
   repair_*.py, backfill_fill_times.py

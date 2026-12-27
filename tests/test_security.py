@@ -381,6 +381,7 @@ def run_py(monkeypatch):
     monkeypatch.setattr(module, "GuardedServer", _Server)
     monkeypatch.setattr(module, "setup_logging", lambda level: None)     # the real one stays for the whole run
     monkeypatch.setattr(module, "keep_awake", lambda: False)
+    monkeypatch.setattr(module, "port_is_open", lambda host, port: False)     # your own app may be running
     monkeypatch.setattr(module.uvicorn, "run", lambda target, **options: served.append(options))
     monkeypatch.setattr(module.uvicorn.Config, "configure_logging", lambda self: None)
     monkeypatch.setattr(app.state, "shutdown", app.state.shutdown)        # main() wires it to the stub server
@@ -422,7 +423,7 @@ def test_a_network_host_is_refused_before_anything_starts(run_py, monkeypatch, c
     for args in (["--host", "0.0.0.0"], ["--host", "192.168.1.20", "--reload"]):
         with pytest.raises(SystemExit) as refused:
             _start(run_py, monkeypatch, *args)
-        assert refused.value.code == run_py.REFUSED == 2                  # scripts/run_24_7.bat stops on it
+        assert refused.value.code == run_py.REFUSED == 2                  # scripts/start.py stops on it
         assert "--allow-network" in capsys.readouterr().err
     # WEB_HOST in .env is held to it too
     real = run_py.get_settings()
@@ -434,6 +435,41 @@ def test_a_network_host_is_refused_before_anything_starts(run_py, monkeypatch, c
     # ...unless the network is asked for, out loud
     config = _start(run_py, monkeypatch, "--allow-network")[0]
     assert config.host == "0.0.0.0" and config.proxy_headers is False
+
+
+def test_a_second_copy_is_refused_before_it_builds_an_engine(run_py, monkeypatch, capsys):
+    # the engine starts before the web server claims its port: without this, a second one traded beside the first
+    from autotradebot.util.file_lock import is_held, only_one
+
+    for args in ([], ["--port", "9000"], ["--reload"]):
+        with only_one(run_py.LOCK_PATH) as mine:
+            assert mine
+            with pytest.raises(SystemExit) as refused:
+                _start(run_py, monkeypatch, *args)
+        assert refused.value.code == run_py.REFUSED
+        assert "already running" in capsys.readouterr().err
+    assert run_py.served == []
+    # ...and the copy that runs holds it for as long as it does
+    held = []
+    monkeypatch.setattr(run_py.GuardedServer, "run", lambda self: held.append(is_held(run_py.LOCK_PATH)))
+    _start(run_py, monkeypatch)
+    assert held == [True] and not is_held(run_py.LOCK_PATH)
+
+
+def test_a_port_another_program_uses_is_refused_before_anything_starts(run_py, monkeypatch, capsys):
+    monkeypatch.setattr(run_py, "port_is_open", lambda host, port: port == 9000)
+    with pytest.raises(SystemExit) as refused:
+        _start(run_py, monkeypatch, "--port", "9000")
+    assert refused.value.code == run_py.REFUSED and "9000" in capsys.readouterr().err
+    assert run_py.served == []
+
+
+def test_ctrl_c_with_nothing_open_ends_the_app_like_any_other_quit(run_py, monkeypatch):
+    def interrupted(self):                                                    # what uvicorn does once all has stopped
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_py.GuardedServer, "run", interrupted)
+    _start(run_py, monkeypatch)                                               # no traceback, exit code 0
 
 
 def test_the_app_serves_no_generated_api_docs(monkeypatch):

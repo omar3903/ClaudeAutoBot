@@ -15,7 +15,7 @@ _CONFIGURED = False
 
 #: an IBKR account id: U1234567 is a live account, DU1234567 a paper one (F/DF an advisor's, I/DI a broker's);
 #: some carry one more letter before the digits (DUT123456)
-_ACCOUNT_ID = re.compile(r"\bD?[UFI][A-Z]?\d{5,9}\b")
+ACCOUNT_ID = re.compile(r"\bD?[UFI][A-Z]?\d{5,9}\b")
 
 
 class _MaskedFormatter(logging.Formatter):
@@ -24,7 +24,7 @@ class _MaskedFormatter(logging.Formatter):
     and the log is a plain file that ends up pasted into an issue or a chat."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return _ACCOUNT_ID.sub(lambda m: mask(m.group()), super().format(record))
+        return ACCOUNT_ID.sub(lambda m: mask(m.group()), super().format(record))
 
 
 class RepeatFilter(logging.Filter):

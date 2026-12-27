@@ -720,7 +720,7 @@ h1 { font-size: 22pt; margin: 0 0 6px 0; color: #1f3a68; }
 h2 { font-size: 15pt; color: #1f3a68; border-bottom: 2px solid #1f3a68; padding-bottom: 3px; margin: 0 0 10px 0;
      page-break-before: always; }
 h2.first { page-break-before: auto; }
-h3 { font-size: 12pt; color: #2b4a7a; margin: 16px 0 6px 0; }
+h3 { font-size: 12pt; color: #2b4a7a; margin: 16px 0 6px 0; page-break-after: avoid; }
 h4 { font-size: 10.5pt; margin: 12px 0 4px 0; }
 p { margin: 0 0 8px 0; }
 ul, ol { margin: 0 0 8px 0; padding-left: 22px; }
@@ -916,8 +916,8 @@ def build() -> str:
     A(fig_classes())
     A('<h3>Technology stack</h3>')
     A(table(["Concern", "Choice", "Notes"], [
-        ("Language / runtime", "Python 3.10, one process", "Started by <code>run.py</code>; "
-         "<code>scripts/run_24_7.bat</code> keeps it up"),
+        ("Language / runtime", "Python 3.10, one process", "Started by <code>run.py</code>, which "
+         "refuses a second copy; <code>scripts/start.py</code> opens IB Gateway, logs it in to paper and keeps both up"),
         ("Web server", "FastAPI + uvicorn, WebSocket", "REST routes call the engine in a thread pool; "
          "<code>security.py</code> refuses every request, and the WebSocket, that isn't the dashboard on "
          "this machine; <code>run.py</code> listens on this computer only (unless <code>--allow-network</code>) "
@@ -936,7 +936,7 @@ def build() -> str:
          "<code>account.allow_live_mode</code>)"),
         ("Dashboard", "Vanilla JS ES modules", "No bundler, no framework; <code>state.js</code> is a small "
          "pub/sub store"),
-        ("Tests", "pytest, about 1,570 tests in 72 files", "<code>tests/fakes.py</code> fakes the Gateway; "
+        ("Tests", "pytest, about 1,600 tests in 73 files", "<code>tests/fakes.py</code> fakes the Gateway; "
          "<code>test_page.py</code> runs the dashboard's scripts in node, when it is installed; "
          "<code>-m slow</code> boots the whole engine"),
         ("Optional ML", "transformers + torch (FinBERT)", "Headline sentiment; the app runs without it"),
@@ -971,10 +971,12 @@ def build() -> str:
       '  brokers/                  base (BrokerAdapter), venues, ibkr_adapter, paper_adapter\n'
       '  persistence/              db (engine + migration), models_orm (tables), repository (queries)\n'
       '  server/                   app.py (routes + WebSocket), security.py\n'
+      '  startup/                  launcher, gateway (its login), java_windows, saved_login\n'
       '  web/                      index.html, styles.css, js/*.js\n'
-      '  util/                     clock (NYSE calendar to 2028), logging, keep_awake, net\n'
+      '  util/                     clock (NYSE calendar to 2028), logging, keep_awake, net, file_lock\n'
       'tests/                      pytest (fakes.py = a synthetic Gateway)\n'
-      'scripts/                    init_db.py (MySQL schema), ibkr_setup.py (Gateway doctor), run_24_7.bat</pre>')
+      'scripts/                    start.py (one click: Gateway, login, app), init_db.py (MySQL schema),\n'
+      '                            ibkr_setup.py (Gateway doctor)</pre>')
 
     # ---- 3 runtime ------------------------------------------------------------------------------
     A('<h2>3. The runtime: process, threads and loops</h2>')
