@@ -828,7 +828,8 @@ filled as the app stopped is `quit`, not a close outside the app). Fills the
 record has booked already — a part taken off earlier, known by its order id —
 are skipped, and only those
 fills' fees come off. Shares no fill accounts for are priced as the fills found
-were, and the record's notes say they are an estimate.
+were - or at the target, when they went at it on an earlier day (below) - and the
+record's notes say they are an estimate.
 
 IBKR lists only the current day's fills, so a stop that filled on a day the app
 was off shows none. Such a record — entered on an earlier day, with an order the
@@ -839,14 +840,22 @@ since show the target was reached first; the exit time is the candle's that
 reached it. A target that rested for only a part of the shares (the half taken
 off at the first of two) sold only that part: the rest is priced at the stop, and
 the record's exit price is the average of the two by their shares, its reason the
-stop's. When both orders are gone and IBKR can't give the candles just then (no
-answer in time, or the login is in use elsewhere), the record is kept and they are
-asked for again on the next checks; after ten minutes without them it is closed at
-its stop, and the notes say the candles couldn't be read. When neither order can
-have closed it (sold by hand in TWS, say), it is
-closed at the price of its last exit booked — a part taken off earlier — or, with
-none, of its entry. An estimate leaves out the exit's fee, and what a gap through
-the stop cost.
+stop's; once that half is booked, what is left is the stop's. The same goes for a
+half the target sold on an earlier day when the stop sold the rest today, a fill
+IBKR still lists: with a target on the audit for the missing shares that no longer
+rests, and candles that show it was reached, those shares alone are priced at it.
+
+When the candles decide between the two prices and IBKR can't give them just then
+(no answer in time, the login is in use elsewhere, or any error but its word that
+it has none for the stock), the record is kept and they are asked for again on the
+next checks; after ten minutes without them it is closed without the target - at
+its stop, or as today's fills were - and the notes say the candles couldn't be
+read. A check asks for the candles of all such records in one request, so while
+IBKR doesn't answer, the account figures wait for it once a check (half a minute),
+however many positions went. When neither order can have closed it (sold by hand in
+TWS, say), it is closed at the price of its last exit booked — a part taken off
+earlier — or, with none, of its entry. An estimate leaves out the exit's fee, and
+what a gap through the stop cost.
 
 A record is **deleted** only where that can't have happened: one entered today
 whose fills show no exit, one with no sign that the broker ever had an order of
@@ -1189,7 +1198,8 @@ it and never beyond the entry plus `max_chase_r` of the risk. When IBKR has no
 live ask (for a short, no bid) - the offers are gone, or its quote was refused and
 only a candle's price is left - the entry is refused: nothing says what it would
 pay, or how wide the spread is. A quote with only the other side missing, and any
-quote on delayed data, is priced off its last trade as before. The entry is then
+quote on delayed data, is priced off its last trade as before, and no further
+beyond the entry than that either. The entry is then
 judged again: it is re-sized at that limit, the most it can cost (the risk budget
 over the wider distance to the stop, the per-position cap at the dearer price), so
 the shares that go out can be fewer than the order card's - never more - and it is
@@ -1756,7 +1766,7 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   risk over a tenth more than shown or be for over a tenth more shares, nothing is sent and the panel shows the
   new order to look at again. That is checked before the last look at the live price: when the price has run
   past the entry by no more than `execution.max_chase_r` (0.25) of the distance to the stop, the order still goes
-  out, priced and sized at where the price is now, and can risk up to that much more than the panel showed. The
+  out, priced and sized at where the price is now, and can risk up to that much more, on top of that tenth. The
   message after the click gives the shares that were sent and what they risk.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
@@ -1878,8 +1888,9 @@ new sessions; `day_stocks: 0` brings the old way back. IBKR answers a request fo
 far more slowly than one for the latest - measured at seconds each, with some timing out, against
 a dozen a second - so one replay downloads for at most `replay.day_download_minutes` (20), the
 latest sessions first, replays the stock-days it has, and says how many requests are left; the
-next replays go on from there until the sixty sessions are covered. A request that timed out is
-asked again; a session IBKR really has nothing for is remembered and isn't.
+next replays go on from there until the sixty sessions are covered. A request that timed out, or
+that IBKR answered with an error (asked too fast, the login in use elsewhere), is asked again; a
+session IBKR says it has nothing for is remembered and isn't.
 
 Every day setup is followed twice: **entered on sight** (the record of all trades) and **entered
 after it has shown two bars in a row**, one bar later - which is how Autopilot enters when it asks a
@@ -2154,7 +2165,9 @@ within the buying power and the trading capital.
 **Safety** - both legs are market orders in the regular session. If the second can't be sent,
 or both haven't filled within two minutes, what did fill is closed again: a pair is never left
 half on. A leg IBKR hasn't reported filled yet stays followed: what it bought is booked as the
-report comes, and closed then. The legs carry no stop or target of their own, so the regular exit manager leaves them
+report comes, and closed then. A pair the app was still entering when it stopped is settled at the next
+start, with pairs switched off (`pairs.enabled: false`) too: it is on when both legs filled, else what filled is
+closed and it no longer counts toward the open risk. The legs carry no stop or target of their own, so the regular exit manager leaves them
 to the pair desk; if one leg is closed outside it (Exit, Exit all, quitting, the broker check),
 the other is closed too. A pair opened in another IBKR account than the one connected waits as it is
 for that account and doesn't count against `pairs.max_open_pairs`. Live pairs need $25,000+ in a margin account.

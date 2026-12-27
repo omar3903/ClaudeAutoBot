@@ -102,6 +102,10 @@ class _FakeEvent:
         self.handlers.append(handler)
         return self
 
+    def __isub__(self, handler):
+        self.handlers.remove(handler)
+        return self
+
     def emit(self, *args):
         for handler in self.handlers:
             handler(*args)
@@ -590,6 +594,40 @@ def test_a_request_that_times_out_counts_as_failed_and_an_empty_answer_doesnt(br
     slow = broker.history_many({"AAPL": ("5 mins", "5 D")}, timeout=0.2)
     assert slow == {} and slow.failed == {"AAPL"}                 # took the whole timeout: it timed out
     assert broker.history_many({}).failed == set()
+
+
+HMDS = "Historical Market Data Service error message:"
+
+
+@pytest.mark.parametrize("code, text, has_none", [
+    (162, HMDS + "HMDS query returned no data: AAA@SMART Trades", True),
+    (162, HMDS + "No data of type EODChart is available for the exchange 'BEST' and the security type 'Stock'", True),
+    (200, "No security definition has been found for the request", True),
+    (162, HMDS + "Historical data request pacing violation", False),
+    (162, HMDS + "HMDS query timed out", False),
+    (162, HMDS + "Trading TWS session is connected from a different IP address", False),
+    (162, HMDS + "No market data permissions for AMEX STK", False),
+    (322, "Error processing request. - Max number of historical data requests has been reached", False),
+    (2174, "Warning: the request's date-time has no explicit time zone", True)])      # no answer yet: the empty one is
+def test_a_request_ibkr_answers_with_an_error_counts_as_failed_unless_it_says_it_has_none(broker, code, text, has_none):
+    """ib_async raises nothing for one: the error goes to errorEvent and the request ends at once, with no candles."""
+    from ib_async import BarDataList
+
+    ib, asked = broker._session.ib, []
+
+    async def answered(c, **kw):
+        bars = BarDataList()
+        bars.reqId = 40 + len(asked)
+        asked.append(c.symbol)
+        if c.symbol == "AAA":
+            ib.errorEvent.emit(bars.reqId, code, text, c)
+        return bars
+
+    ib.reqHistoricalDataAsync = answered
+    listening = len(ib.errorEvent.handlers)
+    got = broker.history_many({"AAA": ("5 mins", "5 D"), "BBB": ("5 mins", "5 D")})
+    assert got == {} and got.failed == (set() if has_none else {"AAA"})       # BBB's answer had no error: none for it
+    assert len(ib.errorEvent.handlers) == listening
 
 
 def test_contract_details_tell_stocks_from_unknown_symbols(broker):

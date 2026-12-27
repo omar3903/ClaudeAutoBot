@@ -2878,6 +2878,19 @@ def test_a_pair_counts_toward_the_open_risk_once_for_what_it_was_sized_to_risk(e
     assert engine.open_risk_usd() == pytest.approx(300.0 + 200.0 + 70.0 + 5.0)
 
 
+def test_a_pair_left_being_entered_is_settled_with_the_pairs_switched_off_too(engine, monkeypatch):
+    """The app stopped between sending the legs and their fills, and pairs were switched off before the next start."""
+    monkeypatch.setattr(engine.settings.config.pairs, "enabled", False)
+    for other in ("refresh", "manage"):                                         # the desk itself stays off
+        monkeypatch.setattr(engine.pairs, other, lambda *a, **k: pytest.fail("the pairs desk is off"))
+    _pair_record(engine, "never_filled", 3_900.0, status="ENTERING")
+    _pair_record(engine, "both_on", 200.0, status="ENTERING", legs=("AAA", "BBB"))
+    assert engine.open_risk_usd() == pytest.approx(3_900.0 + 200.0)
+    engine._pairs_pass()
+    assert {p["id"]: p["status"] for p in engine.repo.pair_trades()} == {"never_filled": "FAILED", "both_on": "OPEN"}
+    assert engine.open_risk_usd() == pytest.approx(200.0)
+
+
 def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):
     """Three pairs entered on the simulator with the risk of each turned up: each is given what the ones before it
     leave under the ceiling, and so is the next trade that isn't a pair."""
@@ -3250,6 +3263,21 @@ def test_the_chase_is_measured_where_the_entry_pays_and_the_limit_never_goes_bey
     _quoted(engine, monkeypatch, bid=98.76, ask=98.80, last=98.78)          # just inside: 98.71 would pass the cap, 98.75
     plan = _limit_plan()
     assert engine._chase_check(short, plan) is None and plan["limit_price"] == 98.75
+
+
+@pytest.mark.parametrize("side, stop, target, last, limit", [
+    (Side.LONG, 99.6, 105.0, 100.08, 100.10), (Side.SHORT, 100.4, 95.0, 99.92, 99.90),      # 5 bps on: 100.13, 99.87
+    (Side.LONG, 95.0, 115.0, 100.50, 100.55)])                              # a stop wide enough: 5 bps, as before
+def test_a_limit_priced_off_the_last_trade_goes_no_further_past_the_entry_either(
+        engine, monkeypatch, side, stop, target, last, limit):
+    """On delayed quotes. With a tight stop 5 bps are a good part of the risk, which would come on top of the cap."""
+    engine._refresh_account()
+    p = Play(symbol="T07", side=side, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
+             timeframe=Timeframe.INTRADAY, entry=100.0, stop=stop, targets=[target], suggested_qty=10)
+    _quoted(engine, monkeypatch, bid=last - 0.01, ask=last + 0.01, last=last)
+    engine.md.attach(SimpleNamespace(quotes_from_bars=True, name="fake"))
+    plan = _limit_plan()
+    assert engine._chase_check(p, plan) is None and plan["limit_price"] == limit
 
 
 def test_a_quote_missing_the_side_the_entry_doesnt_pay_is_priced_off_its_last_trade_as_before(engine, monkeypatch):

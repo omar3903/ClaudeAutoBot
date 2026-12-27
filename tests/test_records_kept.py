@@ -21,7 +21,7 @@ from autotradebot.brokers import get_broker
 from autotradebot.brokers.base import BrokerError
 from autotradebot.config import Secrets
 from autotradebot.core.enums import Side
-from autotradebot.core.models import OrderResult
+from autotradebot.core.models import Fill, OrderResult
 from autotradebot.engine import TradingEngine
 from autotradebot.persistence.db import session_scope
 from autotradebot.persistence.models_orm import Trade
@@ -944,6 +944,95 @@ def test_a_target_for_half_the_shares_leaves_the_rest_to_the_stop(engine, monkey
             "its stop rested at") in t["notes"]
 
 
+def _sold_today(engine, monkeypatch, tid, price, qty=5, kind="stop", side=Side.SHORT):
+    """IBKR lists one execution of today's: the trade's stop (or target) sold ``qty``."""
+    fill = Fill(order_id=kind, symbol="AAA", side=side, quantity=qty, price=price, ts=_ago(0, -5), commission=0.5,
+                tag=f"{'stop' if kind == 'stop' else 'tgt'}:{tid}")
+    monkeypatch.setattr(engine._broker, "get_fills", lambda symbol=None, **_: [fill])
+
+
+@pytest.mark.parametrize("side, stop, target, bars", [
+    (Side.LONG, 95.0, 110.0, ((2, 108.0, 110.5), (1, 97.0, 106.0))),
+    (Side.SHORT, 105.0, 90.0, ((2, 89.5, 92.0), (1, 94.0, 103.0)))])
+def test_half_sold_at_the_target_on_an_earlier_day_isnt_priced_at_the_stop_that_sold_the_rest_today(
+        engine, monkeypatch, side, stop, target, bars):
+    tid = _went(engine, monkeypatch, side=side, qty=10)
+    _rested(engine, tid, "stop", stop, qty=10)
+    _rested(engine, tid, "target", target, qty=5)
+    _candles(engine, monkeypatch, *bars)
+    _sold_today(engine, monkeypatch, tid, stop, side=Side.SHORT if side is Side.LONG else Side.LONG)
+    [settled] = _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", "stop", (stop + target) / 2)
+    assert t["realized_pl"] == pytest.approx(5 * 10.0 - 5 * 5.0 - 0.5) and settled["exit_price"] == t["exit_price"]
+    assert t["exit_time"][:10] == _ago(0, -5).strftime("%Y-%m-%d")          # when the last of them went
+    assert (f"5 of the shares closed have no execution at the broker (IBKR keeps only today's) - estimated at "
+            f"{target:.2f}, the price its target rested at") in t["notes"]
+
+
+@pytest.mark.parametrize("case", ["not reached", "reached today", "still working", "called off", "it sold today"])
+def test_shares_no_execution_explains_are_priced_as_the_others_unless_a_target_sold_them(engine, monkeypatch, case):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _candles(engine, monkeypatch, {"not reached": (2, 97.0, 109.9), "reached today": (0, 108.0, 110.5)}.get(
+        case, (2, 108.0, 110.5)))
+    if case == "still working":
+        monkeypatch.setattr(engine._broker, "list_orders", lambda status=None: [
+            OrderResult(order_id="target", status="SUBMITTED", symbol="AAA", side=Side.SHORT, submitted_qty=5,
+                        limit_price=110.0, tag=f"tgt:{tid}")])
+    if case == "called off":
+        _rested(engine, tid, "target", 110.0, 3, action="CANCEL")
+    price, kind = (110.0, "target") if case == "it sold today" else (95.0, "stop")
+    _sold_today(engine, monkeypatch, tid, price, kind=kind)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", kind, price)
+    assert f"estimated at {price:.2f}, the price of its fills found" in t["notes"]
+
+
+def test_a_target_for_fewer_shares_than_are_missing_leaves_the_others_at_the_price_of_the_fills(engine, monkeypatch):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _candles(engine, monkeypatch, (2, 108.0, 110.5))
+    _sold_today(engine, monkeypatch, tid, 95.0, qty=2)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"]) == ("stop", 102.5)
+    assert ("8 of the shares closed have no execution at the broker (IBKR keeps only today's) - estimated at 104.38: 5 "
+            "at 110.00, the price its target rested at for that many, and 3 at 95.00, the price of its fills "
+            "found") in t["notes"]
+
+
+def test_the_candles_that_say_whether_a_target_sold_the_missing_shares_are_waited_for_too(engine, monkeypatch):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _sold_today(engine, monkeypatch, tid, 95.0)
+    _candles(engine, monkeypatch)                                           # no answer
+    assert _minutes_pass(engine, checks=4) == [] and engine.repo.get_trade(tid)["status"] == "OPEN"
+    [settled] = _minutes_pass(engine, checks=8)
+    assert settled["exit_price"] == 95.0
+    assert ("the price of its fills found - the candles that would say whether its target was reached first couldn't be "
+            "read") in engine.repo.get_trade(tid)["notes"]
+
+
+def test_half_sold_at_the_target_while_off_counts_when_the_app_books_the_stops_fill_itself(engine, monkeypatch):
+    """Started again before the stop filled: the app moved it, followed it and booked its fill."""
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _rested(engine, tid, "stop", 98.0, 0, action="MODIFY")
+    engine.repo.reduce_trade(tid, 5, 98.0, "trailing-stop", broker_order_id="stop")
+    _candles(engine, monkeypatch, (2, 108.0, 110.5), (1, 97.0, 106.0))
+    _sold_today(engine, monkeypatch, tid, 98.0)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"]) == ("CLOSED", "target")
+    assert t["realized_pl"] == pytest.approx(5 * 10.0 - 5 * 2.0)
+
+
 def test_a_target_for_half_the_shares_with_the_stop_still_working_says_nothing_shows_what_sold_the_rest(
         engine, monkeypatch):
     tid = _went(engine, monkeypatch, qty=10)
@@ -1014,6 +1103,69 @@ def test_candles_that_cant_be_read_for_a_moment_dont_decide_what_closed_it(engin
     assert "couldn't be read" not in t["notes"]
 
 
+def test_an_error_for_the_candles_isnt_ibkrs_word_that_it_has_none(engine, monkeypatch):
+    """The real adapter: IBKR refuses the first request for going too fast, and answers the next."""
+    from ib_async import BarDataList
+
+    tid, asked = _went(engine, monkeypatch), []
+    _rested(engine, tid, "stop", 95.0)
+    _rested(engine, tid, "target", 110.0)
+
+    async def candles(ib, contract, **kw):
+        bars = BarDataList()
+        bars.reqId = 40 + len(asked)
+        asked.append(contract)
+        if len(asked) == 1:
+            ib.errorEvent.emit(bars.reqId, 162, "Historical Market Data Service error message:Historical data request "
+                                                "pacing violation", contract)
+        else:
+            bars.append(SimpleNamespace(date=_ago(2), open=109.0, high=110.5, low=108.0, close=109.0, volume=1000.0))
+        return bars
+
+    monkeypatch.setattr(TwoAccounts, "reqHistoricalDataAsync", candles)
+    assert _minutes_pass(engine) == [] and engine.repo.get_trade(tid)["status"] == "OPEN"
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"], len(asked)) == ("target", 110.0, 2)
+
+
+def test_the_candles_of_all_the_positions_gone_are_asked_for_in_one_request(engine, monkeypatch):
+    """One request IBKR doesn't answer holds the check up until it times out: never one after another for each."""
+    held = {s: _went(engine, monkeypatch, symbol=s, days_ago=d) for s, d in (("AAA", 4), ("BBB", 4), ("CCC", 30))}
+    older = _opened(engine, "BBB", days_ago=6)                              # two records of one stock
+    for tid, days_ago in ((held["AAA"], 4), (held["BBB"], 4), (held["CCC"], 30), (older, 6)):
+        _rested(engine, tid, "stop", 95.0, days_ago)
+        _rested(engine, tid, "target", 110.0, days_ago)
+    _candles(engine, monkeypatch, (3, 97.0, 104.0), (2, 108.0, 110.5))
+    source, asked = engine.md._source.history_many, []
+
+    def no_answer_for_ccc(requests, con_ids=None, **kw):
+        asked.append(requests)
+        got = source(requests, con_ids, **kw)
+        return adapter.Candles({s: f for s, f in got.items() if s != "CCC"}, failed=set(requests) & {"CCC"})
+
+    monkeypatch.setattr(engine.md._source, "history_many", no_answer_for_ccc)
+    settled = _minutes_pass(engine, checks=2)
+    assert {r["id"]: r["exit_price"] for r in settled} == {held["AAA"]: 110.0, held["BBB"]: 110.0, older: 110.0}
+    [requests] = asked
+    assert {s: bar for s, (bar, _) in requests.items()} == {"AAA": "5 mins", "BBB": "5 mins", "CCC": "1 day"}
+    assert int(requests["BBB"][1].split()[0]) > int(requests["AAA"][1].split()[0])      # as far back as its older one
+    assert engine.repo.get_trade(held["CCC"])["status"] == "OPEN"
+    _minutes_pass(engine, checks=2)
+    assert [sorted(r) for r in asked[1:]] == [["CCC"]]                      # it alone is asked for again
+
+
+def test_two_records_of_a_stock_are_each_judged_on_the_candles_that_reach_back_to_it(engine, monkeypatch):
+    young, old = _went(engine, monkeypatch), _opened(engine, days_ago=30)
+    for tid, days_ago in ((young, 4), (old, 30)):
+        _rested(engine, tid, "stop", 95.0, days_ago)
+        _rested(engine, tid, "target", 110.0, days_ago)
+    asked = _candles(engine, monkeypatch, (3, 97.0, 104.0), (2, 108.0, 110.5))
+    settled = _minutes_pass(engine, checks=4)                               # (a request brings a stock's candles once)
+    assert {r["id"]: r["exit_price"] for r in settled} == {young: 110.0, old: 110.0}
+    assert sorted(bar for requests in asked for bar, _ in requests.values()) == ["1 day", "5 mins"]
+
+
 def test_candles_that_stay_unreadable_leave_it_to_the_stop_after_a_while(engine, monkeypatch):
     tid = _went(engine, monkeypatch)
     _rested(engine, tid, "stop", 95.0)
@@ -1070,6 +1222,20 @@ def test_the_rest_of_a_position_with_a_part_off_is_closed_at_its_stop_too(engine
     t = engine.repo.get_trade(tid)
     assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", "trailing-stop", 100.05)
     assert "3 of the shares closed have no execution" in t["notes"]
+
+
+def test_a_target_the_record_has_booked_already_isnt_what_sold_the_rest(engine, monkeypatch):
+    """Half off at the first target, booked; the app worked the second one itself, so no other target rested."""
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, order_id="t1", qty=5)
+    engine.repo.reduce_trade(tid, 5, 110.0, stop_price=100.05, target_price=120.0, broker_order_id="t1")
+    _rested(engine, tid, "stop", 100.05, 3, action="MODIFY")
+    _candles(engine, monkeypatch, (2, 104.0, 111.0), (1, 99.0, 108.0))      # over 110 again, then back to the stop
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["realized_pl"]) == ("trailing-stop", pytest.approx(5 * 10.0 + 5 * 0.05))
+    assert "estimated at 100.05, the price its stop rested at" in t["notes"]
 
 
 def test_a_gone_position_is_kept_while_ibkr_cant_say_which_orders_work(engine, monkeypatch, caplog):

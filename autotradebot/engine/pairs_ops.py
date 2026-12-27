@@ -48,10 +48,14 @@ class PairsOps:
 
     def _pairs_pass(self) -> None:
         cfg = self.settings.config.pairs
-        if not cfg.enabled or self.executor is None:
+        if self.executor is None:
+            return
+        # with pairs switched off as well: one an earlier run was still entering would never be opened or taken off
+        # again, and its risk would count toward the open-risk ceiling for good (open_risk_usd)
+        self.pairs.sync(self.executor)
+        if not cfg.enabled:
             return
         self._refresh_pairs()
-        self.pairs.sync(self.executor)
         now = clock.now_ny()
         window = decision_window(now, cfg)
         watch = (window or time.monotonic() < self._pairs_live_until

@@ -46,6 +46,8 @@ _DELAYED_ERRS = {10167, 10168, 10197, 10089, 354}
 COMPETING_SESSION = 10197
 _COMPETING_WORDS = "different ip address"          # error 162: historical data refused for the same reason
 _SCAN_CANCELLED = "scanner subscription cancelled"  # error 162 again: IBKR's echo of a market scan's cancel
+# error 162 once more: IBKR has no candles for the stock and the time asked about
+_NO_CANDLES_WORDS = ("returned no data", "no data of type", "no historical market data for")
 #: what the dashboard says about delayed or refused data
 COMPETING_REASON = ("IBKR sends no market data to this login while your live account is logged in somewhere else "
                     "(IBKR Mobile, Client Portal, TWS or the web trader) - with market data shared to the paper "
@@ -189,9 +191,16 @@ class _IBSession:
             self._loop.call_soon_threadsafe(self._loop.stop)
 
 
+def _has_no_candles(code: int, text: str) -> bool:
+    """Whether an error that ended a candle request is IBKR's word that it has none: no such stock, or no data for it.
+    Any other - asked too fast, its data servers timed out, the login in use elsewhere, no permission for the stock's
+    exchange - says nothing about what it has."""
+    return code == 200 or (code == 162 and any(words in str(text).lower() for words in _NO_CANDLES_WORDS))
+
+
 class Candles(dict):
-    """history_many's answer, symbol -> candles. ``failed``: the symbols whose request timed out or
-    errored - not the same as IBKR having nothing for them."""
+    """history_many's answer, symbol -> candles. ``failed``: the symbols whose request timed out or was answered
+    with an error - not the same as IBKR having nothing for them, which it says in one of its own (_has_no_candles)."""
 
     def __init__(self, *args, failed=(), **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -1180,13 +1189,21 @@ class IbkrBroker(BrokerAdapter):
         ``end`` (default: now); ``rth`` False includes the pre-market and after-hours
         candles. Symbols IBKR has nothing for are left out of the result; the ones whose request
         timed out or failed are left out too and named in the result's ``failed`` - they may well
-        have candles, so a caller that remembers what IBKR lacks mustn't count them."""
+        have candles, so a caller that remembers what IBKR lacks mustn't count them. ib_async raises
+        nothing for a request IBKR answers with an error: it comes back empty at once, as one with no
+        candles does, and only errorEvent says why - before the request's answer is handed on."""
         if not self.is_connected:
             raise AuthError("IBKR not connected")
         if not requests:
             return Candles()
         con_ids = con_ids or {}
         failed: set = set()
+        errors: set = set()                              # the ids of the requests answered with an error
+
+        def heard(req_id: int, code: int, text: str, _contract: Any = None) -> None:
+            # a warning doesn't end the request: its answer is still to come
+            if not (code in _IB_WARNINGS or 2100 <= code < 2200 or _has_no_candles(code, text)):
+                errors.add(req_id)
 
         async def one(ib, gate: asyncio.Semaphore, symbol: str, bar: str, duration: str):
             async with gate:
@@ -1199,13 +1216,18 @@ class IbkrBroker(BrokerAdapter):
                 except Exception:  # noqa: BLE001
                     failed.add(symbol)
                     return symbol, None
-                if not bars and time.monotonic() - asked_at >= timeout - 0.5:
-                    failed.add(symbol)                   # ib_async answers a timeout with an empty list
+                if not bars and (time.monotonic() - asked_at >= timeout - 0.5
+                                 or getattr(bars, "reqId", None) in errors):
+                    failed.add(symbol)                   # ib_async answers a timeout with an empty list too
                 return symbol, _bars_to_df(bars) if bars else None
 
         async def run(ib):
             gate = asyncio.Semaphore(self.HISTORY_CONCURRENCY)
-            return await asyncio.gather(*(one(ib, gate, s, bar, dur) for s, (bar, dur) in requests.items()))
+            ib.errorEvent += heard
+            try:
+                return await asyncio.gather(*(one(ib, gate, s, bar, dur) for s, (bar, dur) in requests.items()))
+            finally:
+                ib.errorEvent -= heard
 
         budget = timeout * (len(requests) / self.HISTORY_CONCURRENCY + 1) + 30
         got = self._session.run_coro(run, timeout=budget)
