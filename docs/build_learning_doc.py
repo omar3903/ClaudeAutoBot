@@ -31,7 +31,7 @@ def fig_pipeline() -> str:
     rev = s.box(255, 20, 210, 80, "The 16:15 review", ["research/journal.py", "every day-trade play shown and not "
                                                        "taken,", "followed on the session's candles"], lsize=8.5,
                 fill="#fff8e1")
-    rep = s.box(490, 20, 210, 80, "The replay", ["research/replay.py + runner.py", "60 day sessions, 250 swing "
+    rep = s.box(490, 20, 210, 80, "The replay", ["research/replay.py + runner.py", "60 day sessions, 700 swing "
                                                  "sessions,", "costs charged, latest third held out"], lsize=8.5,
                 fill="#f3f0ff")
     t1 = s.box(20, 150, 210, 74, "trades.entry_context", ["+ submitted_at, mfe_at", "one JSON row of features per "
@@ -87,9 +87,9 @@ def fig_validation() -> str:
     s.rect(x0, 262, w, 46, "#fffbe6", "#c9b26b", rx=3)
     s.text(x0 + 8, 278, "Purge: rows whose trade was still open when the test window starts are dropped from "
                         "training, so nothing the model sees overlaps in time with what it is judged on.", 8.5)
-    s.text(x0 + 8, 292, "Embargo (not drawn): a further few sessions after each test window are kept out of "
-                        "the next fold's training, against slow-moving leakage.", 8.5)
-    s.text(x0 + 8, 304, "Score = the average over folds. Never a random split: rows from one session are not "
+    s.text(x0 + 8, 292, "Embargo (not drawn): one day more - a row trains only if its trade ended a day or more "
+                        "before the test window starts, against slow-moving leakage.", 8.5)
+    s.text(x0 + 8, 304, "Score = all test rows judged together. Never a random split: rows from one session are not "
                         "independent.", 8.5)
     return s.render("Figure 2 - Purged walk-forward validation: each fold trains on the past only, skips a purge "
                     "gap, and is judged on the sessions after it (Lopez de Prado, ch. 7).")
@@ -104,25 +104,25 @@ def fig_integration() -> str:
                                                           "confidence: the setup's own"], lsize=8.5)
     feat = s.box(230, 30, 170, 70, "play_features()", ["the same row the training", "set was built from",
                                                        "(schema checked)"], lsize=8.5, fill="#eef4ff")
-    model = s.box(440, 30, 260, 70, "The model  (research/model.py, later)", [
-        "P(reaches its target before its stop | features)", "calibrated; per strategy where there are rows,",
-        "pooled otherwise; a version id on every answer"], lsize=8.5, fill="#f3f0ff")
+    model = s.box(440, 30, 260, 70, "The model  (research/model.py)", [
+        "P(the trade pays | features), calibrated;", "one model for all setups, the setup a feature;",
+        "a version id on every answer"], lsize=8.5, fill="#f3f0ff")
     connect(s, play, feat)
     connect(s, feat, model)
-    prob = s.box(440, 140, 260, 50, "probability on the play", ["replaces calibrated_probability()'s blend",
-                                                                "shown with its top three reasons"], lsize=8.5)
-    connect(s, model, prob, "P, reasons")
-    gate = s.box(20, 230, 200, 70, "Autopilot gate", ["P >= the floor for its timeframe", "(instead of the flat "
+    prob = s.box(440, 140, 260, 50, "the model's odds, kept on the play", ["in its evidence, with the model's id;",
+                                                                "the play's own probability stays"], lsize=8.5)
+    connect(s, model, prob, "P, id")
+    gate = s.box(20, 230, 200, 70, "Autopilot gate", ["gate mode: refuses P under 55%", "(on top of the flat "
                                                       "confidence);", "proof rule stays"], lsize=8.5, fill="#fff3e0")
-    size = s.box(260, 230, 200, 70, "Sizing", ["half-Kelly from P and the payoff;", "can only lower the "
+    size = s.box(260, 230, 200, 70, "Sizing", ["size mode: 0.25 to 1 of the risk, by P;", "can only lower the "
                                               "configured risk;", "the caps stay"], lsize=8.5, fill="#fff3e0")
     never = s.box(500, 230, 200, 70, "Never touched by the model", ["stops, targets, exits,", "the daily loss stop, "
                                                                      "the PDT rule,", "the position caps"],
                   lsize=8.5, fill="#fdecea")
     s.path("M570,190 L570,210 L120,210 L120,230", end="arr")
     s.path("M570,190 L570,210 L360,210 L360,230", end="arr")
-    s.text(360, 335, "First two weeks in shadow: the model's verdict is logged next to Autopilot's ('would enter' "
-                     "/ 'would skip') and nothing changes until the two are compared.", 8.5, "middle", italic=True,
+    s.text(360, 335, "In shadow mode, the default, the odds are logged with each play and nothing acts on them. "
+                     "Gate and size act only on a usable model.", 8.5, "middle", italic=True,
            fill="#444")
     return s.render("Figure 3 - Where the model's probability goes: the gate and the size, never the exits.")
 
@@ -171,7 +171,8 @@ FEATURE_NOTES = {
     "side": ("LONG or SHORT", "the play"),
     "sector": ("the stock's sector (IBKR contract details)", "the play"),
     "confidence": ("the setup's own conviction, 0-1, scaled by time of day", "the strategy"),
-    "probability": ("the odds the play stated (calibrated against the record)", "strategies/base.py"),
+    "probability": ("the odds the play stated: blended with the setup's record live, the setup's own in the replay",
+                    "strategies/base.py"),
     "reward_risk": ("(target - entry) / (entry - stop)", "the play"),
     "score": ("the board rank: expected R x weight + bumps", "scanner/filters.py"),
     "expected_r": ("odds x reward - (1 - odds), before costs", "scanner/filters.py"),
@@ -233,7 +234,7 @@ def build() -> str:
 
     # ---- 1 --------------------------------------------------------------------------------
     A('<h2 class="first">1. What we are trying to learn, and what we are not</h2>')
-    A('<p><b>The one question.</b> The app already has twenty hand-written setups that say <i>when</i> a trade '
+    A('<p><b>The one question.</b> The app already has twenty-three hand-written setups that say <i>when</i> a trade '
       'is worth proposing. What it lacks is a calibrated answer to: <i>given this play, right now, how likely is '
       'it to reach its target before it hits its stop?</i> Today that number is a flat confidence the strategy '
       'states (0.55 to 0.62 for most setups), nudged by a pooled win rate. The plan is to replace it with a '
@@ -247,7 +248,7 @@ def build() -> str:
       'explainable: the play panel can show the probability and the three features that moved it.</p>')
     A('<p><b>What the model never does.</b> It never moves a stop or a target, never overrides the daily loss '
       'stop, the position caps or the pattern-day-trader rule, and never sizes a trade directly. It feeds two '
-      'existing inputs: the gate\'s probability floor and the half-Kelly risk fraction.</p>')
+      'places: a probability floor in Autopilot\'s gate, and the share of the usual risk a play is sized with.</p>')
     A('<p><b>Is it worth it?</b> Only with enough rows and honest validation. Section 4 is the part that decides '
       'whether the model is used at all: if it cannot beat the hand-written confidence on purged walk-forward '
       'folds, it stays in shadow mode and the app is no worse than today.</p>')
@@ -258,7 +259,8 @@ def build() -> str:
     A('<p>Learning only from the trades the app took would teach it the gates\' preferences, not the market: '
       'Autopilot refuses most plays, so the taken ones are a biased slice. Two more populations fix that.</p>')
     A(table(["Population", "Rows", "Label", "Strength", "Weakness"], [
-        ("<b>live</b>", "trades the app took, paper or live; features kept at the fill in "
+        ("<b>live</b>", "trades the app took, paper or live, but for pair legs and the records marked as left out of "
+         "statistics; features kept at the fill in "
          "<code>trades.entry_context</code>", "the real R multiple, MFE, exit reason",
          "real fills, real slippage, the only rows that count double in the evidence weights",
          "few - tens per month - and biased by the gates"),
@@ -271,14 +273,14 @@ def build() -> str:
          "simulated R, with a <code>held_out</code> flag for the latest third of sessions",
          "thousands of rows at once, across many stocks and regimes",
          "no live readings in the replay (the volatility and character readings are None there); "
-         "fills are idealised"),
+         "the odds are the setup's own, not blended with its record; fills are idealised"),
     ]))
     A('<h3>How many rows to expect</h3>')
-    A(table(["Source", "Today", "After the first full-universe replay", "After a month of paper trading"], [
+    A(table(["Source", "At the start", "After the first full-universe replay", "After a month of paper trading"], [
         ("live", "0 (older trades carry no context)", "0", "50 to 150"),
         ("shadow", "0", "0", "roughly 20 to 60 per session, 400 to 1,200"),
         ("replay", "0 until the next run", "about 9,000 (37 stocks gave 9,073); the full list gives more",
-         "the same, refreshed weekly"),
+         "the same, refreshed daily"),
     ]))
     A('<p>The first model will therefore rest on replay rows, be checked against shadow rows as they arrive, '
       'and be trusted only once the live rows agree with it.</p>')
@@ -318,7 +320,7 @@ def build() -> str:
       '<li><b>Selection bias.</b> Training only on taken trades. Guarded by the shadow rows (section 2).</li>'
       '<li><b>Overlapping labels.</b> Two rows from the same stock and session are not independent: a random '
       'train/test split leaks. Guarded by walk-forward folds with a purge gap (figure 2).</li>'
-      '<li><b>Multiple testing.</b> Twenty setups, dozens of features and several models means something will '
+      '<li><b>Multiple testing.</b> Twenty-three setups, dozens of features and several models means something will '
       'look good by chance. Guarded by the shuffled-label baseline and by reporting how many configurations '
       'were tried (the deflated Sharpe idea).</li>'
       '<li><b>Regime drift.</b> A model fitted on a calm year fails in a turbulent one. Guarded by the regime '
@@ -327,17 +329,24 @@ def build() -> str:
     A(fig_validation())
     A('<h3>What gets measured, per fold</h3>')
     A(table(["Metric", "Question it answers", "Pass mark"], [
-        ("log loss and Brier score", "are the probabilities honest?", "better than the hand-written confidence "
-         "on the same rows"),
-        ("calibration curve", "does a 0.6 mean 60%?", "within 5 points across deciles"),
-        ("precision at the top decile", "if we only took the plays the model likes most, how often do they win?",
-         "clearly above the base rate"),
-        ("expectancy of the plays above the floor", "in R, the number that matters", "above the expectancy of "
-         "the plays the current gates would take"),
-        ("shuffled-label baseline", "how good does a model look on random labels?", "the real model must beat "
-         "the best of 100 shuffles"),
-        ("held-out replay sessions", "the same test the strategies pass", "the gain survives out of sample"),
+        ("log loss (the Brier score beside it)", "are the probabilities honest?", "lower than that of the odds the "
+         "plays state, on the same rows"),
+        ("calibration", "does a 0.6 mean 60%?", "within 5 points in each fifth of the scale"),
+        ("win rate of the top decile", "if we only took the plays the model likes most, how often do they win?",
+         "more than 2 points above the base rate"),
+        ("expectancy of the top decile", "in R, the number that matters", "above that of the plays the stated odds "
+         "like most"),
+        ("shuffled-label baseline", "how good does a model look on random labels?", "a top decile that wins more "
+         "than in 95% of the shuffles"),
     ]))
+    A('<p>A model is <b>usable</b> only when it passes all five (<code>research/validate.py verdicts()</code>).</p>')
+    A('<h3>Testing an idea that isn\'t a play</h3>')
+    A('<p>A question such as "do stocks keep going for five sessions after this kind of news?" has no rows here. '
+      '<code>research/event_study.py</code> answers it on daily candles, with the market\'s move and the costs taken '
+      'off and ranges from resampling runs of four whole weeks, never single trades. The multiple-testing trap is '
+      'guarded against by a ledger (<code>research/ledger.py</code>): a rule is written down, with a hash of its code, '
+      'settings and inputs, before it runs; it runs once; and each further test on the same sessions has to clear a '
+      'lower chance of luck. Both are for research by hand - the running app imports neither.</p>')
 
     # ---- 5 --------------------------------------------------------------------------------
     A('<h2>5. The model</h2>')
@@ -347,18 +356,19 @@ def build() -> str:
       'problem, not the model.</p>')
     A('<p><b>Then trees.</b> Gradient-boosted trees (scikit-learn\'s <code>HistGradientBoostingClassifier</code>; '
       'no GPU, no new heavy dependency) capture interactions such as "a Bollinger fade works at midday in a calm '
-      'regime but not in the first hour". Use monotone constraints where the books are clear (more confirmations '
-      'should not lower the probability), small depth, and early stopping on the walk-forward folds.</p>')
-    A('<p><b>Calibrate.</b> Whatever the model, its raw scores are passed through isotonic or Platt calibration '
-      'fitted on the folds, so the number shown is a probability and the half-Kelly formula can use it.</p>')
-    A('<p><b>Pooled or per strategy.</b> One pooled model with <code>strategy</code> as a feature, plus '
-      'per-strategy models only where a strategy has more than about 300 rows. The pooled one is the fallback.</p>')
-    A('<p><b>Explain every answer.</b> For each play, the three features that moved the probability most, in '
-      'words ("relative volume 3.1x: +0.08", "against the trend: -0.11"). Logistic coefficients give this '
-      'directly; for trees, per-row contributions (SHAP-style) are cheap at this size.</p>')
+      'regime but not in the first hour". The trees are shallow (depth 3) and learn slowly (200 rounds at a rate of '
+      '0.05), because the rows are few and noisy. They are the model in use; the logistic regression is judged beside '
+      'them.</p>')
+    A('<p><b>Calibrate.</b> The raw scores are passed through isotonic calibration fitted on the out-of-fold '
+      'predictions, so the number is a probability the gate and the sizing can use.</p>')
+    A('<p><b>One pooled model</b> for every setup, with <code>strategy</code> as a feature. No setup has a model of '
+      'its own.</p>')
+    A('<p><b>Explain the model.</b> Its card lists the features that matter most: how much worse the out-of-sample '
+      'log loss gets when each is shuffled, and how each ranks with the outcome in R (its information '
+      'coefficient). The reasons for one play\'s odds are not worked out.</p>')
     A('<p><b>Version everything.</b> A model file carries the feature schema it was trained on, the rows it saw '
-      '(counts per source, first and last session), the fold scores and a model id. The play panel and the '
-      'journal show the id, so a bad week can be traced to the model that made it.</p>')
+      '(counts per source, first and last session), the scores and a model id. The id is kept with every '
+      'play it scores, so a bad week can be traced to the model that made it.</p>')
     A('<p><b>Retrain nightly.</b> The engine retrains in the background after each day\'s 16:15 review has added '
       'its rows (<code>ResearchOps.train_model</code>); <code>scripts/train_model.py</code> does the same by hand. '
       'The scorer picks a new model up within a minute, without a restart.</p>')
@@ -366,20 +376,22 @@ def build() -> str:
     # ---- 6 --------------------------------------------------------------------------------
     A('<h2>6. How it plugs into the app</h2>')
     A(fig_integration())
-    A('<ol><li><b>Shadow mode first.</b> The model scores every play on the board and the verdict is logged '
-      'next to Autopilot\'s. Nothing changes for two weeks. The journal reports where the two disagree and who '
-      'was right.</li>'
-      '<li><b>Then the probability.</b> The play\'s <code>probability</code> field comes from the model instead of '
-      'the pooled blend; the board, the expected R, the rank score and the sizing all read it already.</li>'
-      '<li><b>Then the gate.</b> Autopilot\'s confidence floor becomes a probability floor per timeframe. The '
-      'proof rule stays: a strategy still has to earn its place in the replay.</li>'
-      '<li><b>Sizing follows.</b> Half-Kelly already takes the win rate and the payoff; it now takes the play\'s '
-      'own probability, still capped by the configured risk and the exposure ceilings.</li>'
-      '<li><b>A kill switch.</b> One setting turns the model off and restores the hand-written confidence; the '
-      'journal watches the live win rate against the predicted one and warns when they diverge.</li></ol>')
+    A('<ol><li><b>Shadow mode is the default</b> (<code>autopilot.model_mode</code>). The model scores every play as '
+      'it is found, and its odds are logged with the play. Nothing acts on them.</li>'
+      '<li><b>The play\'s own probability stays.</b> The board, the expected R and the rank score go on reading the '
+      'setup\'s odds blended with its record; the model\'s stand beside them (<code>evidence.model</code>).</li>'
+      '<li><b>Gate mode.</b> Autopilot refuses a play the model gives less than 55% '
+      '(<code>model_min_p</code>), besides its confidence floor. The proof rule stays: a strategy still has to earn '
+      'its place in the replay.</li>'
+      '<li><b>Size mode.</b> The gate, and the risk a play is sized with - the strategy\'s half-Kelly share - is '
+      'multiplied by 0.25 to 1 by the model\'s odds. It is never raised, and the exposure ceilings still cap it.</li>'
+      '<li><b>Only a usable model acts.</b> A model that hasn\'t passed section 4 has no say in any mode, and without '
+      'a trained one the plays carry no odds and nothing else changes. Shadow mode takes the say away again.</li></ol>')
 
     # ---- 7 --------------------------------------------------------------------------------
     A('<h2>7. The timeline and what "done" means</h2>')
+    A('<p>This is the plan as it was drawn up. Section 8 says what is built; the model is retrained after each day\'s '
+      'review, not weekly as drawn.</p>')
     A(fig_timeline())
     A(table(["Milestone", "Deliverable", "Acceptance"], [
         ("Storage (this week)", "the tables and the export", "rows appear for all three sources after one "
@@ -430,8 +442,9 @@ def build() -> str:
       'not for expecting profit.</p>')
 
     A('<h2>9. What would help most, and what to read</h2>')
-    A('<p><b>Data before books.</b> The single most useful thing is to run the replay after each morning\'s full '
-      'scan and to keep the app paper trading with the proof rule on. Rows are the constraint.</p>')
+    A('<p><b>Data before books.</b> The replay runs by itself after each morning\'s full scan '
+      '(<code>replay.daily</code>), so the most useful thing is to keep the app running and paper trading. Rows are '
+      'the constraint.</p>')
     A('<p><b>Books and papers, in the order they will be used:</b></p>')
     A(table(["Title", "Why it matters here", "Used in"], [
         ("<b>Advances in Financial Machine Learning</b>, Marcos López de Prado (Wiley, 2018)",
@@ -440,7 +453,7 @@ def build() -> str:
          "sections 1, 4, 5"),
         ("<b>Evidence-Based Technical Analysis</b>, David Aronson (Wiley, 2006)",
          "data-mining bias in chart patterns; how to test a rule and how many rules you can test before the "
-         "best one is noise", "section 4; deciding which of the 13 technical setups to keep"),
+         "best one is noise", "section 4; deciding which of the 20 technical setups to keep"),
         ("<b>The Probability of Backtest Overfitting</b>, Bailey, Borwein, López de Prado and Zhu (Journal of "
          "Computational Finance, 2017)", "the CSCV method: how likely it is that the best configuration found "
          "in-sample underperforms out of sample", "section 4's multiple-testing check"),
@@ -459,7 +472,7 @@ def build() -> str:
         ("Meta-labelling", "a second model that decides whether to act on a first model's signal, and how much"),
         ("Calibration", "a predicted 0.6 should come true about 60% of the time"),
         ("Purged walk-forward", "train on the past, test on the future, drop the rows that overlap the boundary"),
-        ("Embargo", "extra sessions after a test window kept out of the next training set"),
+        ("Embargo", "extra time, a day here, kept free between the last training trade and the test window"),
         ("Shuffled-label baseline", "train on random labels to see how good 'nothing' looks"),
         ("Deflated Sharpe / PBO", "corrections for having tried many configurations before picking the best"),
         ("Base rate", "the win rate before any model: what you must beat"),
@@ -469,7 +482,8 @@ def build() -> str:
         ("Shadow mode", "the model runs and is logged, but nothing acts on it"),
         ("Drift", "the world changing under a fitted model; watched by comparing live outcomes with predictions"),
     ]))
-    A('<p class="small">Generated from the code on the learning-storage branch, 16 September 2026.</p>')
+    A('<p class="small">Generated from the code as of 27 December 2026 (master). The measurements in section 8 are of '
+      '18 September 2026.</p>')
     return "".join(parts)
 
 

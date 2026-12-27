@@ -178,7 +178,7 @@ Every stock's pre-market high and low are kept as the day's first support and
 resistance levels for the setups. **Settings → Check gappers now** runs it on
 demand.
 
-**The cycle — during the session** (default every 15 minutes, 5–60 in Settings):
+**The cycle — during the session** (default every 5 minutes, 3–5 in Settings):
 5-minute candles for the hot list, the buffer names being kept, and the next two
 names from each sector's buffer. Day-trade and swing setups run on all of them,
 and each gets an **intraday heat** (today's relative volume, the move so far
@@ -193,7 +193,7 @@ A hot-list stock whose candles didn't come this cycle keeps the heat it had, so
 a missed request doesn't make it the coolest and cost it its slot.
 
 So each sector's buffer is worked through over the day for a handful of requests
-per cycle — about 60 every 15 minutes. While **Autopilot** is day-trading an
+per cycle — about 60 every 5 minutes. While **Autopilot** is day-trading an
 open session, the hot list alone is also rescanned every minute.
 
 **The wide scan — every 30 minutes** (15–120 in Settings, 0 = off): every
@@ -233,7 +233,7 @@ next buffer names.
 | setting (dashboard) | default | range | `config.yaml → scanner` |
 |---|---|---|---|
 | Full scan at | 08:30 ET | 04:00–09:00 | `premarket_time` |
-| Rescan every | 15 min | 5–60 | `cycle_minutes` |
+| Rescan every | 5 min | 3–5 | `cycle_minutes` |
 | Hot list size | 20 | 5–50 | `hot_list_size` |
 | Buffer per sector | 25 | 10–50 | `sector_queue_size` |
 | Gap check at | 09:15 ET | 08:00–09:25 | `gapper_time` |
@@ -631,7 +631,7 @@ Times are New York time, with the default settings.
 | **8:30 AM** (`premarket_time`, 4:00–9:00) | **The full scan.** Every listed stock's daily candles, through yesterday's close, are brought up to date (after a report the evening before, there's almost nothing left to download). Every liquid stock is ranked by *yesterday's* heat: relative volume, the move in average daily ranges, closeness to a 20-day high or low, daily range and dollar volume. The hottest become today's **hot list** (at most a third per sector) and the next ones each sector's **buffer**. Swing and valuation setups are looked for, and pairs are fitted. |
 | 8:30 – 9:15 AM | News follows the new hot list. |
 | **9:15 AM** (`gapper_time`, 8:00–9:25) | **The gap check.** One read of the hot list and buffer names' pre-market candles. The stocks gapping 2 % or more on 50,000+ pre-market shares take hot-list slots, and every name's pre-market high and low become levels for the day's setups. |
-| **9:30 AM – 4:00 PM** | **Cycles** every 15 minutes rescan the hot list on 5-minute candles and try the next names from each sector's buffer — adopting a hotter one into the hot list, keeping or dropping the rest. With Autopilot day-trading, a fast cycle over the hot list every minute. Plays are offered, taken by you or Autopilot, and exits are managed. Pairs are decided in the last 30 minutes. |
+| **9:30 AM – 4:00 PM** | **Cycles** every 5 minutes rescan the hot list on 5-minute candles and try the next names from each sector's buffer — adopting a hotter one into the hot list, keeping or dropping the rest. With Autopilot day-trading, a fast cycle over the hot list every minute. Plays are offered, taken by you or Autopilot, and exits are managed. Pairs are decided in the last 30 minutes. |
 | **4:15 PM** (`journal.review_at`) | **The report**: the session's daily candles for every stock, the market's biggest movers and what the bot made of them, then the bot's own trades, mistakes and missed plays. |
 | 9:00 PM | IB Gateway's daily restart — the app rides through it (see below). |
 
@@ -913,7 +913,7 @@ holding more shares than it, so two bookings of one record at once — the order
 sync's and the position check's, say — can't both land. A part's fill counts in
 the trade's best and worst prices (MFE, MAE, high-water mark) as the exit's does.
 
-The header's **P/L today** and the **P/L summary**'s *Realized today* and
+The header's **Realized today** and the **P/L summary**'s *Realized today* and
 *Realized week* add up the trades closed this session and in the last five, by
 when they closed — a swing trade entered last week and closed today is today's —
 on the account orders go to now (the simulator, the IBKR paper account or the
@@ -1552,7 +1552,8 @@ full, the pacing, a loss stop - the play's row keeps it
 `setup_not_ticked`, `trade_type_off`, `late`, `model`, `already_held`,
 `cooloff`, `pacing`, `day_cap`, `sent_ceiling`, `positions_full`, `kind_full`,
 `setup_cap`, `open_risk`, `exposure`, `assessment`, `last_look`, `daily_stop`,
-`rolling_stop`, `blind`, `unread`), the reason in words, the time, and the
+`rolling_stop`, `blind`, `unread`, `valuation`, `no_catalyst`, `entry_working`,
+`account_holds`), the reason in words, the time, and the
 play's confidence, reward:risk, confirmations and noise flags then. A play that
 arrives while Autopilot is pausing (a stop, the pacing, no prices) is noted for
 the check of its own it fails, if it fails one. Every day trade starts out short
@@ -2315,8 +2316,14 @@ taking precedence, cached for a week. Companies that don't file US-GAAP figures
 | the day so far: the board's plays, settled setups, the gap check's levels, the last scans | the scans | `data/day_state.bin` (the current session) |
 | your dashboard choices | you | `data/runtime.json` (and a copy, `runtime.json.bak`: read if the first is damaged; delete the first to start over, with Autopilot off) |
 | the simulator's balance and positions | the simulator | `data/paper_state.json` |
+| plays, trades, fills, orders, replay results | the app | `data/autotradebot.sqlite` (or your MySQL database) |
+| the daily reviews | the app | `data/journal/` (and the database) |
+| the ledger of tests | the event-study bench | `data/research/ledger.jsonl` and `ledger.head` |
 
-`data/` is git-ignored. Deleting any of it is safe; it's rebuilt on the next scan.
+`data/` is git-ignored. Candles, listings, contract ids, the SEC cache and the watchlists can be
+deleted: the next scans and replays bring them back (the replay's past 5-minute candles over several mornings).
+The database, the ledger of tests, the daily reviews, your dashboard choices and the simulator's state can't be
+rebuilt, so back those up.
 
 ---
 
@@ -2342,6 +2349,12 @@ run.py                     boot engine + dashboard (Ctrl+C follows the quit rule
 scripts/
   init_db.py               create the MySQL schema
   ibkr_setup.py            IB Gateway connectivity doctor + setup guide  (--guide, --live)
+  run_24_7.bat             starts the app again if it stops unexpectedly
+  export_training_set.py, validate_model.py, train_model.py
+                           the training set as a CSV, a model judged, the model trained by hand
+  repair_*.py, backfill_fill_times.py
+                           put stored records right; they only say what they would change until given --apply
+  r/audit_records.R        the statistics checked independently, in base R
 autotradebot/
   config.py                .env + config.yaml loader
   secrets_store.py         the Connections panel's validated, allow-listed .env writer
@@ -2378,6 +2391,7 @@ autotradebot/
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans
   risk/                    position sizing + PDT guard
   execution/               order_builder + executor + exit_manager + autopilot
+                           + protective_stops (the stop and target resting at IBKR for each open trade)
   util/                    clock (sessions + NYSE calendar to 2028), net, logging
   brokers/                 base, venues (routing), paper (simulator), ibkr
   persistence/             SQLAlchemy models, repository, schema.sql
