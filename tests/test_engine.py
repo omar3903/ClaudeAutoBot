@@ -2878,6 +2878,19 @@ def test_a_pair_counts_toward_the_open_risk_once_for_what_it_was_sized_to_risk(e
     assert engine.open_risk_usd() == pytest.approx(300.0 + 200.0 + 70.0 + 5.0)
 
 
+def test_a_pair_left_being_entered_is_settled_with_the_pairs_switched_off_too(engine, monkeypatch):
+    """The app stopped between sending the legs and their fills, and pairs were switched off before the next start."""
+    monkeypatch.setattr(engine.settings.config.pairs, "enabled", False)
+    for other in ("refresh", "manage"):                                         # the desk itself stays off
+        monkeypatch.setattr(engine.pairs, other, lambda *a, **k: pytest.fail("the pairs desk is off"))
+    _pair_record(engine, "never_filled", 3_900.0, status="ENTERING")
+    _pair_record(engine, "both_on", 200.0, status="ENTERING", legs=("AAA", "BBB"))
+    assert engine.open_risk_usd() == pytest.approx(3_900.0 + 200.0)
+    engine._pairs_pass()
+    assert {p["id"]: p["status"] for p in engine.repo.pair_trades()} == {"never_filled": "FAILED", "both_on": "OPEN"}
+    assert engine.open_risk_usd() == pytest.approx(200.0)
+
+
 def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):
     """Three pairs entered on the simulator with the risk of each turned up: each is given what the ones before it
     leave under the ceiling, and so is the next trade that isn't a pair."""
