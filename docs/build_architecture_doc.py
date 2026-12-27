@@ -1001,8 +1001,9 @@ def build() -> str:
         ("<b>cycle</b>", "every 5 minutes while the market is open", "5-minute candles of the hot list + 2 buffer "
          "names per sector", "day-trade and swing plays; adopt / keep / drop decisions on the buffers"),
         ("<b>wide</b>", "every 30 minutes while the market is open (settable 15-120, 0 = off)", "5-minute candles of "
-         "every liquid stock the full scan ranked, 250 at a time", "day-trade and swing plays on stocks the morning's "
-         "ranking had cold; the hottest, and the day's biggest movers, take hot-list slots"),
+         "every liquid stock the full scan ranked, 100 at a time from the hottest down", "day-trade and swing plays "
+         "on stocks the morning's ranking had cold, on the board as each hundred is worked out; the hottest, and the "
+         "day's biggest movers, take hot-list slots"),
         ("<b>close</b>", "8 s after each 5-minute candle closes, on real-time data; at once for a stock whose streamed "
          "minute was a big move", "IBKR's newest 5-minute candles of the watch tier: the hot list, IBKR's live-scan "
          "movers and the next buffer names, up to 50", "the same plays seconds after the candle they stand on; it "
@@ -1015,7 +1016,8 @@ def build() -> str:
       'candle request takes the Gateway about half a second whatever its length; twelve in flight read ~17 '
       'stocks/s, and thirty-two time out). So the whole market is ranked once a day, the '
       'day\'s attention goes to a small, sector-diverse list, and the wide scan - two to three minutes of requests '
-      'each time - catches what heats up outside it. Between its chunks it steps aside for a <b>close</b> or '
+      'each time, and about as long again for the setups - catches what heats up outside it. Each chunk\'s plays '
+      'are on the board at once, and between its chunks it steps aside for a <b>close</b> or '
       '<b>plays</b> check that has come due. Swing setups read daily candles with today\'s partial one on the end, '
       'so one that forms during the session is on the board within the half hour.</p>')
 
@@ -1029,7 +1031,8 @@ def build() -> str:
     A('<h3>Step by step</h3><ol>'
       '<li><b>Candles.</b> <code>MarketData.intraday()</code> returns a pandas DataFrame per symbol (5-minute '
       'OHLCV in New York time). Daily candles come from the pickle cache in <code>data/bars/</code>, topped up '
-      'from IBKR.</li>'
+      'from IBKR; a top-up overlaps what is stored, so a stock split since is seen and the older candles are put '
+      'on the new scale (<code>data/bars.py joined()</code>).</li>'
       '<li><b>Evaluate.</b> <code>scanner/evaluator.py evaluate()</code> builds a <code>StrategyContext</code> '
       '(candles, quote, activity, signals, market regime, the strategy records) and calls each enabled '
       'strategy\'s <code>generate(ctx)</code>. Expensive series (ATR, VWAP, levels) are memoised on the context '
@@ -1274,13 +1277,14 @@ def build() -> str:
       'plain dicts, so the rest of the app never touches ORM objects.</p>')
     A(fig_er())
     A(table(["Table", "One row is", "Written by"], [
-        ("scan_runs", "one scan (full, cycle, fast, wide, close) with its timings and counts; the gap check and the "
-         "15-second re-check of the plays leave no row",
+        ("scan_runs", "one scan (full, cycle, fast, wide, close) with its timings and counts, and one more for each "
+         "hundred stocks of a wide scan; the gap check and the 15-second re-check of the plays leave no row",
          "engine._run_scan -> repo.record_scan"),
         ("play_logs", "one play shown on the board, with its decision (approved, rejected, auto), what became "
          "of it once sent (SUBMITTED, FILLED, CANCELED/ERROR with evidence.entry_outcome) and why Autopilot refused "
          "it at the assessment or the last look (evidence.autopilot_refused), and the first "
-         "check or cap that turned it away in the session, by a short key (evidence.autopilot_first_refusal)",
+         "check or cap that turned it away in the session, by a short key (evidence.autopilot_first_refusal); the "
+         "long explanation and the little chart only once it is taken",
          "repo.record_scan / record_play / set_play_status / settle_play / note_refusal / note_first_refusals"),
         ("trades", "one position from entry to exit, including partial exits (banked_pl), the R multiple, the "
          "play's features at the decision (entry_context) and what the fills cost: decision_price, spread_bps, "

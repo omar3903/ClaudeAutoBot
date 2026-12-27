@@ -150,8 +150,11 @@ Settings so it's done before the bell):
    stock type (common stock, ADR, REIT…) and IBKR's industry, which maps onto the
    11 sectors. Kept in `data/symbols.json`, so only new listings cost a request.
 3. **Daily candles.** Each stock's daily candles live on disk (`data/bars/`); a
-   stock is downloaded in full once, then only the sessions it's missing. The
-   ranking lets a stock miss one session, and a download can fail: during the
+   stock is downloaded in full once, then only the sessions it's missing, with a
+   few it already has: when those come back on another scale the stock has split
+   (IBKR restates every earlier price and volume), and the older candles are put
+   on the new scale; after more than a month away the whole year is asked for
+   again. The ranking lets a stock miss one session, and a download can fail: during the
    session such a stock's candle for yesterday is built from its 5-minute bars,
    so its gap, its prior close and its intraday heat start from yesterday's
    close and never an older one. When the 5-minute bars don't hold yesterday
@@ -202,18 +205,19 @@ open session, the hot list alone is also rescanned every minute.
 
 **The wide scan — every 30 minutes** (15–120 in Settings, 0 = off): every
 liquid stock the full scan ranked (about 2,400; `wide_stocks` caps it to the
-hottest N) gets one request for its 5-minute candles, in chunks of 250, and the
-day-trade and swing setups the filters allow run on all of them with today's
-partial candle — so a stock that heats up mid-session is seen even if the
+hottest N) gets one request for its 5-minute candles, in chunks of 100 from the
+hottest down, and the day-trade and swing setups the filters allow run on all of
+them with today's partial candle. Each chunk's plays are on the board as soon as
+it is worked out. So a stock that heats up mid-session is seen even if the
 morning's ranking had it cold, and a swing setup that forms during the day is on
 the board within the half hour. Its intraday heat refreshes the hot list: a
 stock hotter than the coolest hot-list name by 10 % takes its slot (within the
 cap of a third per sector), and the best of the rest per sector are kept
-waiting. It takes two to three minutes of Gateway time and the 5-minute cycle
-waits for it. Between its chunks it steps aside for a candle-close check that
-has come due and for the 15-second re-check of the plays, each followed by
-Autopilot's pass, so neither waits out the sweep; a stock such a check read
-after the sweep did keeps the check's plays, which are on the newer candle.
+waiting. It takes two to three minutes of Gateway time, about as long again to
+work the setups out, and the 5-minute cycle waits for it. Between its chunks it
+steps aside for a candle-close check that has come due and for the 15-second
+re-check of the plays, each followed by Autopilot's pass, so neither they nor
+the plays already found wait out the sweep.
 (The Gateway takes about half a second over a candle request
 whether it asks for an hour or a week, so the rate is set by how many are in
 flight: twelve at once read about 17 stocks a second, none refused in a test of
@@ -371,7 +375,7 @@ fills in for your paper account.
    account and whether data is real-time or delayed. From a terminal:
    `python scripts/ibkr_setup.py` (`--guide` prints the full walkthrough).
 
-The app keeps checking (every 15 s) and connects as soon as the Gateway answers;
+The app keeps checking (every 5 s) and connects as soon as the Gateway answers;
 a successful **Test paper** connects it straight away. It never switches to Live
 on its own (a live account it was already on is connected again the same way),
 and it never moves orders away from open positions — the connection pill says why.
@@ -697,8 +701,8 @@ ones that weren't, every day.
 The app is built to be left running:
 
 * **IB Gateway's daily restart** (set it to *Auto restart* at 9:00 PM ET - see *Connecting IB Gateway*).
-  The dashboard says the Gateway disconnected; the app keeps trying (5 s, 10 s, 15 s, 30 s, then every
-  minute or two) and reconnects once the Gateway has logged back in. A Gateway that takes connections
+  The dashboard says the Gateway disconnected; the app looks at its port every 5 seconds, which asks
+  IBKR nothing, and reconnects once the Gateway has logged back in. A Gateway that takes connections
   before it has loaded the account isn't trusted - the app tries again - and for a minute after any
   reconnect, positions aren't compared with the trade records and working orders aren't given up on,
   so nothing is deleted because an answer came back half-loaded. An order that finished while the
@@ -851,7 +855,10 @@ force-quit (positions, and entry orders still working, are then left **unmanaged
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
-the market at any time, including while quitting. When Exit all can't send every
+the market at any time, including while quitting. The resting stop is cancelled
+first; when the broker hasn't confirmed that within 3 seconds the exit is tried
+again every 2 seconds, up to four times, and the message says so if none could be
+sent. When Exit all can't send every
 exit, the message says how many it sent and why each of the others didn't go;
 **Exit pair** says which leg didn't, and why.
 
@@ -1025,8 +1032,10 @@ record goes with the connected one.
   and the **dollars a session**. An average R counts every trade alike; when
   the size differs from trade to trade the two can point opposite ways, and the
   R per dollar risked is the one the account felt. The dollars a session are
-  over the sessions that had one of the setup's trades closing, here, in the
-  session's report and in the replay's line in the Strategies panel alike.
+  over the sessions that had one of the setup's trades closing, here and in the
+  session's report. The replay's line in the Strategies panel gives dollars a
+  trade instead: it takes every signal on every stock at once, far more than the
+  account could hold, so its total is no day's result.
 * The account's value is the app's own reading of it. An account kept in
   another currency moves with the exchange rate too, so it is the base for the
   percentage and not a check on the trades' P/L.
@@ -1596,7 +1605,10 @@ chase) or the broker - gets the faded robot with the refusal, and a note in
 **Autopilot notes**; it isn't tried again that day unless a setting changes (one
 refused only for want of room under the open-risk ceiling is tried on each pass
 until room frees, and so is one that met an unread account, a missing exchange
-rate or IB Gateway gone for a moment). The
+rate or IB Gateway gone for a moment; one whose price couldn't be read is asked
+about again after a minute). The status strip counts the day's refused tries and
+gives the last one's reason, and the session's report says how many there were.
+The
 refusal is logged too, and kept on the play's row (`evidence.autopilot_refused`)
 with the play's confidence, reward:risk, confirmations and noise flags then.
 
@@ -1933,8 +1945,9 @@ is tested on simulated series whose answer is known.
   play's expected value, and so its score and the `low_expected_value` flag.
   The replay never uses them, so it can't flatter itself.
 * **Mid-day size** — a day trade sized between 12 and 3 pm ET risks
-  `risk.midday_size_pct` (60 %) of the usual: Aziz's thin, choppy hours, when
-  he lowers his share size. Swing trades are untouched.
+  `risk.midday_size_pct` (60 %) of the usual, and its position may hold that
+  share of the usual maximum - the cap that sizes most day trades: Aziz's thin,
+  choppy hours, when he lowers his share size. Swing trades are untouched.
 * **Liquidity cap** — one order never takes more than `risk.max_adv_pct` (1 %)
   of the stock's median daily volume over its last 20 completed sessions
   (today's candle counts only once the session has closed, and the median
@@ -2288,7 +2301,8 @@ spread with its band, stop and past trades); and the recent pair trades.
 **Replay and Autopilot** - **Strategies → Run replay** also chooses pairs on the sessions *before*
 the replayed ones and trades them only on those, paying costs on both legs; their record is
 `pairs_reversion`. Autopilot takes pairs only with the **Pairs** box over the plays ticked, once that
-record is proven (held-out sessions included), and at most `pairs.max_new_per_day` a day.
+record is proven (held-out sessions included) - or at practice size before that, with *Only trade
+strategies the replay has proven* unticked - and at most `pairs.max_new_per_day` a day.
 
 ---
 
@@ -2353,9 +2367,10 @@ Also: `gap_reversion` and `earnings_drift` (see [What the books taught it](#what
 | `valuation_football_field` | Ch. 12 | overlay 52-week range + comps range + both DCF ranges into one band. Below the band ⇒ long; above ⇒ short. |
 
 Financial statements come from each company's **SEC EDGAR** XBRL filings — the
-last five fiscal years of annual (10-K / 20-F / 40-F) figures, with restatements
-taking precedence, cached for a week. Companies that don't file US-GAAP figures
-(most foreign ADRs file IFRS) aren't covered, so their valuation setups sit out.
+last five fiscal years of annual (10-K) figures in US dollars, with restatements
+taking precedence, cached for a week. Companies that report another way (foreign
+ones on 20-F or 40-F, where one share here may stand for several there) aren't
+covered, so their valuation setups sit out.
 
 ---
 

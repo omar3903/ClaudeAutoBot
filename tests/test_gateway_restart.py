@@ -83,15 +83,24 @@ def test_the_reconnect_waits_out_a_server_outage_then_starts_afresh(broker, monk
     assert naps == [5, 5, 5] and broker.is_connected and broker._servers_lost_at is None and not broker._reconnecting
 
 
-def test_a_dropped_gateway_is_retried_quickly_at_first(broker, monkeypatch):
+def test_a_dropped_gateway_is_noticed_as_soon_as_it_answers(broker, monkeypatch):
     broker._connected, broker._reconnecting = False, True
     broker._session.ib.disconnect()                                      # the Gateway is restarting
-    answers = iter([False, False, False, True])
+    away = 200                                                           # ...or waits for a login: a quarter of an hour
+    answers = iter([False] * away + [True] * 4)
     monkeypatch.setattr(mod, "port_is_open", lambda *a, **k: next(answers))
-    naps = []
+    naps, tries, connect = [], [], broker._do_connect
+
+    def still_loading():
+        tries.append(len(naps))
+        if len(tries) < 4:
+            raise AuthError("IB Gateway hasn't finished loading the account")
+        connect()
+    monkeypatch.setattr(broker, "_do_connect", still_loading)
     monkeypatch.setattr(mod.time, "sleep", naps.append)
     broker._reconnect_loop()
-    assert naps == [5, 10, 15] and broker.is_connected and broker.down_since is None
+    assert naps == [5] * away + [5, 10, 15] and tries[0] == away         # only connects that failed are spaced out
+    assert broker.is_connected and broker.down_since is None
 
 
 # ---------------------------------------------------------------- orders

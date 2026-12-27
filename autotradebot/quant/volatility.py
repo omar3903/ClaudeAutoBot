@@ -43,11 +43,12 @@ class GarchFit:
 
 
 def _variances(a: np.ndarray, omega: float, alpha: float, beta: float, start: float) -> np.ndarray:
-    out = np.empty(len(a) + 1)
-    out[0] = start
-    for i, shock in enumerate(a):
-        out[i + 1] = omega + alpha * shock * shock + beta * out[i]
-    return out
+    var = float(start)
+    out = [var]
+    for shock in a.tolist():                 # plain floats: numpy's own scalars make this loop several times slower
+        var = omega + alpha * shock * shock + beta * var
+        out.append(var)
+    return np.array(out)
 
 
 def _nelder_mead(f: Callable[[np.ndarray], float], x0, step: float = 0.6, iterations: int = 250,

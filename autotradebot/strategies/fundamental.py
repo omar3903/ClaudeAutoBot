@@ -56,7 +56,7 @@ class RelativeValueComps(Strategy):
         "Consistently cheaper than the peer set implies undervalued (long); "
         "consistently richer implies overvalued (short)."
     )
-    default_params = {"peer_count": 8, "discount_trigger": 0.20, "premium_trigger": 0.20,
+    default_params = {"discount_trigger": 0.20, "premium_trigger": 0.20,
                       "stop_atr": 2.0}
 
     def generate(self, ctx: StrategyContext) -> List[Play]:

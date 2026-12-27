@@ -4,6 +4,7 @@ which masks the IBKR account id and which the tests write to their own folder.""
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import importlib.util
 import io
@@ -17,7 +18,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import Depends, FastAPI, WebSocketDisconnect
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
+from autotradebot.core.eventbus import BUS, Event
 from autotradebot.server import security
 
 OK = {"X-ATB-Request": "1"}
@@ -251,6 +254,45 @@ def test_the_dashboards_own_live_feed_opens(monkeypatch):
         assert ws.receive_json()["topic"] == "hello"
         assert ws.receive_json()["topic"] == "plays.updated"
     assert engine.calls == [("snapshot",), ("plays",)]
+
+
+def test_the_live_feed_ends_with_its_tab_and_not_at_the_next_event(monkeypatch):
+    """The server waits for every feed when the app quits: on a quiet day the next event is half a minute away."""
+    client, _ = _dashboard(monkeypatch)
+    [feed] = [r.endpoint for r in client.app.routes if getattr(r, "path", "") == "/ws"]
+    before = set(BUS._queues)
+
+    class Tab:
+        client, headers, url = SimpleNamespace(host="127.0.0.1"), Headers(HOME), SimpleNamespace(path="/ws")
+
+        def __init__(self):
+            self.got, self.left = [], asyncio.Event()
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, message):
+            self.got.append(message["topic"])
+
+        async def receive(self):
+            await self.left.wait()
+            return {"type": "websocket.disconnect", "code": 1012}
+
+    async def visit():
+        tab = Tab()
+        running = asyncio.ensure_future(feed(tab))
+        while len(tab.got) < 2:
+            await asyncio.sleep(0.01)
+        [queue] = BUS._queues - before
+        queue.put_nowait(Event("plays.updated", {}))
+        while len(tab.got) < 3:                                              # what happens is still passed on
+            await asyncio.sleep(0.01)
+        tab.left.set()
+        await asyncio.wait_for(running, 3)
+        return tab.got
+
+    assert asyncio.run(asyncio.wait_for(visit(), 20)) == ["hello", "plays.updated", "plays.updated"]
+    assert BUS._queues == before
 
 
 @pytest.mark.parametrize("headers", [{"Origin": "https://evil.example"},      # another website's page

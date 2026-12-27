@@ -18,7 +18,7 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, 
 import pandas as pd
 
 from ..core.models import Quote
-from .bars import DailyBarStore
+from .bars import DailyBarStore, joined
 from .candles import LiveCandles
 from .streams import StreamManager
 
@@ -172,6 +172,15 @@ class MarketData:
                     progress(done, len(items))
             return len(plan)
 
+    def recheck_daily(self, symbols: Iterable[str], through: dt.date,
+                      con_ids: Optional[Mapping[str, int]] = None) -> None:
+        """Ask for the last week of ``symbols`` again though it is on disk: after a split the answer puts the
+        stored candles on the new scale (data/bars.py joined)."""
+        with self._daily_lock:
+            got = self.source.history_many({s: ("1 day", "5 D") for s in symbols}, con_ids)
+            for symbol, frame in got.items():
+                self.bars.merge(symbol, frame, through)
+
     def deepen_daily(self, symbols: Iterable[str], through: dt.date,
                      con_ids: Optional[Mapping[str, int]] = None,
                      progress: Optional[Callable[[int, int], None]] = None) -> int:
@@ -188,7 +197,7 @@ class MarketData:
                     continue
                 last, live = self.deep.last_session(s), self.bars.frame(s)
                 if last is not None and live is not None and len(live) and live.index[0].date() <= last:
-                    self.deep.merge(s, live[live.index.date > last], through)      # the live store covers the gap
+                    self.deep.merge(s, live, through)     # the live store covers the gap, and shows a split since
                     continue
                 plan[s] = need
             items, done = list(plan.items()), 0
@@ -215,7 +224,7 @@ class MarketData:
             return deep
         if live.index[0] > deep.index[-1]:
             return live                                   # a hole between them: the long history is too old to join
-        return pd.concat([deep, live[live.index > deep.index[-1]]])
+        return joined(deep, live)
 
     def daily(self, symbols: Iterable[str]) -> Dict[str, pd.DataFrame]:
         return self.bars.frames(symbols)

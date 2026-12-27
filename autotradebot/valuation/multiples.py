@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional
 
 from ..data.fundamentals import Financials
-from .enterprise_value import enterprise_value
+from .enterprise_value import enterprise_value, equity_value
 
 
 def _pos(x: float) -> Optional[float]:
@@ -109,9 +109,7 @@ def implied_price_from_multiple(fin: Financials, metric: str, target_multiple: f
     }.get(metric, math.nan)
     if not _pos(base):
         return math.nan
-    implied_ev = target_multiple * base
-    equity_value = implied_ev - fin.net_debt - fin.minority_interest - fin.preferred_equity
-    return equity_value / shares
+    return equity_value(target_multiple * base, fin) / shares
 
 
 def relative_value_signal(

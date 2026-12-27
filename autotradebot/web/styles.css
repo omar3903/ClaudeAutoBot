@@ -134,7 +134,7 @@ tbody tr.ap-waiting.selected{box-shadow:inset 3px 0 0 var(--accent)}
 .actions button,.filters button{white-space:nowrap}
 
 /* ---- layout ---- */
-main{display:flex; flex:1; min-height:0}
+main{display:flex; flex:1; min-height:420px}          /* a low window scrolls: the plays aren't squeezed away */
 .plays{flex:1; display:flex; flex-direction:column; min-width:0; border-right:1px solid var(--line)}
 .detail{width:390px; background:var(--bg2); overflow-y:auto; padding:16px}
 .section-head{
@@ -351,7 +351,7 @@ tr.clickable-row{cursor:pointer}
 .chip{display:inline-block; font-size:11px; font-weight:600; padding:1px 6px; margin:1px 0; border-radius:4px; background:var(--bg2); border:1px solid var(--line)}
 
 @media(max-width:1100px){ .detail{width:320px} .acct{gap:12px} }
-@media(max-width:860px){ main{flex-direction:column} .detail{width:auto; border-right:none; border-top:1px solid var(--line)} .field-grid{grid-template-columns:1fr} }
+@media(max-width:860px){ main{flex-direction:column; flex:1 0 auto; min-height:0} .plays .table-wrap{max-height:60vh} .detail{width:auto; border-right:none; border-top:1px solid var(--line)} .field-grid{grid-template-columns:1fr} }
 
 /* ---- strategy replay ---- */
 .replay-box{margin:4px 0 14px}

@@ -93,6 +93,27 @@ def test_a_refusal_noted_on_a_play_row_outlasts_the_scans_and_the_approval_that_
     assert repo.get_play(unlogged.id)["evidence"]["autopilot_refused"] == note
 
 
+def test_a_plays_explanation_and_chart_are_saved_once_it_is_taken(repo):
+    """They were two thirds of the play log - some 10 MB a session - and only a trade's record shows them."""
+    from autotradebot.scanner.scanner import ScanResult
+
+    p = _play(symbol="RFE")
+    p.explanation, p.rationale = "why this setup works, at length", "in one line"
+    p.evidence = {"spark": [100.0] * 60, "atr": 1.5}
+    repo.record_scan(ScanResult(kind="cycle", plays=[p]), plays=[p])
+    row = repo.get_play(p.id)
+    assert (row["explanation"], row["rationale"]) == ("", "in one line")
+    assert "spark" not in row["evidence"] and row["evidence"]["atr"] == 1.5 and row["evidence"]["expected_hold"]
+    assert len(p.evidence["spark"]) == 60 and p.explanation                     # the board's play stays whole
+
+    repo.record_play(p)                                                         # taken: written again before its order
+    tid = repo.open_trade(p, 100.0, 5, "paper")
+    row = repo.get_play(p.id)
+    assert row["explanation"] == "why this setup works, at length" and len(row["evidence"]["spark"]) == 60
+    assert repo.trade_record(tid)["play"]["explanation"] == "why this setup works, at length"
+    repo.delete_trade(tid)
+
+
 def test_the_first_refusal_of_a_session_is_kept_on_the_play_row_and_the_first_stands(repo):
     import dataclasses
 

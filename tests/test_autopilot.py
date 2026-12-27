@@ -1694,6 +1694,55 @@ def test_the_strip_says_done_once_the_days_entries_are_used(session_open):
     assert h["state"] == "done" and "(1 more bought nothing and gave their slots back)" in h["text"]
 
 
+def test_the_strip_counts_the_tries_refused_after_every_check(session_open, monkeypatch):
+    """A day whose every entry is refused at the last look before the order says so, and why."""
+    eng = FakeEngine()
+    real = eng.approve_play
+    eng.approve_play = lambda pid, operator="operator": {"ok": False, "reason": "the spread is too dear to cross"}
+    ap = AutoPilot(eng, _cfg(max_auto_positions=9), bus=SILENT)
+    assert "refused" not in _headline(ap)["text"]
+    a, b = mkplay(sym="AAA"), mkplay(sym="BBB")
+    _run(ap, a, b)
+    assert _headline(ap)["state"] == "taking"
+    assert " · 2 tried and refused today, the last: BBB - the spread is too dear to cross" in _headline(ap)["text"]
+    assert _run(ap, a, b) == [] and "2 tried" in _headline(ap)["text"]          # not asked again, nor counted twice
+
+    # a price that couldn't be read is no answer about the play: asked again after a while, counted and noted once
+    noted, tries = [], []
+    eng.repo.note_refusal = lambda play, note: noted.append(play.symbol)
+
+    def unread(pid, operator="operator"):
+        tries.append(pid)
+        return {"ok": False, "unread": True, "reason": "no current price for CCC - not entering blind"}
+    eng.approve_play = unread
+    c = mkplay(sym="CCC")
+    _run(ap, c)
+    _run(ap, c)
+    assert tries == [c.id] and "3 tried and refused today, the last: CCC" in _headline(ap)["text"]
+    monkeypatch.setattr(ap, "_ask_again", {c.id: 0.0})                          # the while is over
+    _run(ap, c)
+    assert tries == [c.id, c.id] and noted == ["CCC"] and "3 tried" in _headline(ap)["text"]
+    eng.approve_play = real
+    monkeypatch.setattr(ap, "_ask_again", {})
+    assert [x["play_id"] for x in _run(ap, c)] == [c.id] and "2 tried" in _headline(ap)["text"]
+    ap._day = None                                                              # the next session starts from nothing
+    ap._roll_day()
+    assert "refused" not in _headline(ap)["text"]
+
+
+def test_the_strip_says_when_none_of_the_ticked_setups_can_enter(session_open):
+    eng = FakeEngine()
+    ap = AutoPilot(eng, _cfg(max_auto_positions=9, max_per_strategy=1, strategies=["opening_range_breakout"]), bus=SILENT)
+    assert _headline(ap)["state"] == "taking"
+    _run(ap, mkplay())
+    h = _headline(ap)
+    assert h["state"] == "full" and "opening_range_breakout holds 1 of its 1 positions" in h["text"]
+    ap.configure(strategies=["opening_range_breakout", "vwap_reclaim"])         # one that still can
+    assert _headline(ap)["state"] == "taking"
+    eng.scanner = SimpleNamespace(strategies=[SimpleNamespace(key="opening_range_breakout")])
+    assert "vwap_reclaim is switched off in the Strategies panel" in _headline(ap)["text"]
+
+
 def test_the_strip_says_full_while_every_position_is_taken(session_open):
     ap = AutoPilot(FakeEngine(), _cfg(max_auto_positions=1, max_auto_trades_per_day=5), bus=SILENT)
     _run(ap, mkplay())
