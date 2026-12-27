@@ -2189,6 +2189,34 @@ def test_close_all_sends_every_exit(engine):
     assert [t["id"] for t in engine.repo.open_trades()] == [parked]         # other platforms untouched
 
 
+def test_an_exit_asked_for_on_the_page_is_sent_once_the_stops_cancel_is_confirmed(engine, monkeypatch):
+    """IBKR took longer than the three seconds an exit waits for it: the click was dropped, the stop went all the same,
+    and nothing sent the exit."""
+    first, second = _open(engine, "AAA"), _open(engine, "BBB")
+    engine.EXIT_AGAIN_S, asked = 0.0, []
+    waits = {"ok": False, "wait": True, "reason": "Waiting for the broker to confirm the cancel."}
+
+    def close(tid, reason="manual"):
+        asked.append(tid)
+        return {"ok": True, "status": "SUBMITTED"} if asked.count(tid) >= needed else waits
+
+    monkeypatch.setattr(engine.executor, "close_trade", close)
+    needed = 3
+    assert engine.close_position(first)["ok"] and asked == [first] * 3
+    asked.clear()
+    assert engine.close_all_positions()["ok"] and sorted(asked) == sorted([first, second] * 3)
+
+    asked.clear()
+    needed = 99                                                             # it never comes: said, not left hanging
+    out = engine.close_position(first)
+    assert not out["ok"] and len(asked) == engine.EXIT_AGAIN_TRIES + 1
+    assert out["reason"] == "Waiting for the broker to confirm the cancel - no exit was sent: ask for it again in a moment."
+    for answer in ({**waits, "sent_unknown": True}, {"ok": False, "reason": "no quote"}):
+        asked.clear()                                                       # one that may be working, or was refused
+        monkeypatch.setattr(engine.executor, "close_trade", lambda tid, reason="manual": asked.append(tid) or answer)
+        assert engine.close_position(first) == answer and asked == [first]
+
+
 def test_an_exit_all_that_couldnt_close_everything_says_what_was_sent_and_why_the_rest_wasnt(engine, monkeypatch):
     """The page reads why something was refused in ``reason``: without one it said only that the app had answered with
     an error - as if nothing had been sent."""
@@ -2272,6 +2300,23 @@ def test_a_position_of_another_size_than_its_records_is_reported_and_left_alone(
     engine._account.positions[0].quantity = 5                               # back in agreement
     engine._reconcile_open_trades()
     assert engine.snapshot()["mismatches"] == []
+
+
+def test_what_a_resting_target_has_sold_so_far_is_no_difference_from_the_account(engine, monkeypatch):
+    """It comes off the record when the order is done: the page told the owner to check the position meanwhile."""
+    tid = _open(engine, "AAA", qty=200)
+    engine.position_check.SETTLE_S = 0.0
+    engine._refresh_account()
+    engine._account.positions = [Position(symbol="AAA", quantity=160, avg_price=100.0)]
+    monkeypatch.setattr(engine.executor, "resting_filled", lambda trade_id: 40.0 if trade_id == tid else None)
+    for _ in range(3):
+        engine._reconcile_open_trades()
+    assert engine.snapshot()["mismatches"] == [] and engine.repo.get_trade(tid)["quantity"] == 200
+    engine._account.positions[0].quantity = 130                             # thirty more that nothing here sold
+    for _ in range(2):
+        engine._reconcile_open_trades()
+    [m] = engine.snapshot()["mismatches"]
+    assert (m["recorded"], m["held"]) == (160.0, 130.0)
 
 
 def test_an_account_that_cant_be_read_keeps_the_last_snapshot_and_touches_nothing(engine, monkeypatch):

@@ -169,6 +169,8 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
     #: Longer than the minute an entry looked for after a restart takes: the executor leaves the broker's lists that
     #: long to reload after a connect (Executor.RESYNC_GRACE_S)
     QUIT_ENTRY_WAIT_S = 90.0
+    #: an exit asked for on the page that the broker keeps waiting is asked for again this many times, this far apart
+    EXIT_AGAIN_TRIES, EXIT_AGAIN_S = 4, 2.0
     WEIGHT_RANGE = (0.1, 3.0)
     BOARD_ROWS = 80
 
@@ -2145,9 +2147,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         # an entry that filled whose booking the database keeps refusing is no order in flight here: its shares are
         # held for good, with no record and no stop until the booking takes, and these checks must see them
         flying = self.executor.symbols_in_flight(unbooked=False)
+        # what a resting target or stop has sold while it works on has left the account, and comes off its record when
+        # the order is done: no difference between the two
+        counted = [{**t, "quantity": abs(float(t["quantity"] or 0.0)) - (self.executor.resting_filled(t["id"]) or 0.0)}
+                   for t in mine if t["id"] not in removed_ids]
         new = self.position_check.share_counts(
-            venue, venue_label(venue), [t for t in mine if t["id"] not in removed_ids], held=held,
-            in_flight=flying,
+            venue, venue_label(venue), counted, held=held, in_flight=flying,
             account_age_s=account_age_s, connection_age_s=connection_age_s)
         for m in new:
             log.warning("share counts disagree: %s", m["note"])
@@ -3537,10 +3542,23 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def close_position(self, trade_id: str, reason: str = "manual") -> Dict[str, Any]:
         """Exit one position at the market - always allowed, including while quitting."""
-        out = self.executor.close_trade(trade_id, reason=reason)
+        out = self._exit_asked_for(trade_id, reason)
         self._refresh_account()
         self._publish("account.snapshot", state=self.snapshot())
         return out
+
+    def _exit_asked_for(self, trade_id: str, reason: str) -> Dict[str, Any]:
+        """An exit asked for on the page. While the answer is only a wait - the broker confirming the cancel of the
+        stop, mostly - it is asked for again for some seconds: nobody else sends it, and the stop is on its way out
+        already. One that may be working at the broker (``sent_unknown``) is the order syncs' to look for."""
+        for left in range(self.EXIT_AGAIN_TRIES, -1, -1):
+            out = self.executor.close_trade(trade_id, reason=reason)
+            if out.get("ok") or not out.get("wait") or out.get("sent_unknown"):
+                return out
+            if left == 0 or not self._broker.is_connected:
+                break
+            time.sleep(self.EXIT_AGAIN_S)
+        return {**out, "reason": f"{out['reason'].rstrip('.')} - no exit was sent: ask for it again in a moment."}
 
     def close_all_positions(self, reason: str = "manual-all") -> Dict[str, Any]:
         """Exit every position held on the account orders go to, at the market. When some exits weren't sent the answer
@@ -3554,7 +3572,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         held = self._held_here(trades)
         if not held:
             return {"ok": True, "note": "No open positions to exit.", "results": []}
-        results = self._close_all(held, reason=reason)
+        results = self._close_all(held, reason=reason, send=self._exit_asked_for)
         failed = [r for r in results if not r["ok"]]
         note = f"Exit sent for {len(held) - len(failed)} of {len(held)} position(s)."
         if not failed:
@@ -3565,15 +3583,16 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         note = " ".join([note] + [f"{', '.join(symbols)}: {text}." for text, symbols in why.items()])
         return {"ok": False, "reason": note, "note": note, "results": results}
 
-    def _close_all(self, trades: List[Dict[str, Any]], reason: str) -> List[Dict[str, Any]]:
+    def _close_all(self, trades: List[Dict[str, Any]], reason: str,
+                   send: Optional[Callable[[str, str], Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
         """Send every close, a thread per position - the executor still sends them one at a
-        time (Executor._lock), never beside the order sync or one another."""
+        time (Executor._lock), never beside the order sync or one another. A quit asks once and tries again itself."""
         if not trades:
             return []
 
         def close(t: Dict[str, Any]) -> Dict[str, Any]:
             try:
-                out = self.executor.close_trade(t["id"], reason=reason)
+                out = send(t["id"], reason) if send else self.executor.close_trade(t["id"], reason=reason)
             except Exception as e:  # noqa: BLE001
                 out = {"ok": False, "reason": str(e)}
             return {"trade_id": t["id"], "symbol": t["symbol"], "ok": bool(out.get("ok")),

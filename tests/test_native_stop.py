@@ -94,6 +94,7 @@ def test_a_short_is_protected_by_a_buy_stop_above_it():
 
 def test_no_stop_is_rested_that_the_account_could_not_cover():
     broker, _, ex, heard = _setup(positions={})                                 # closed outside the app
+    ex.SHARES_RETRY_S = 0.0                                                    # past the moment a fill may take
     ex.sync_open_orders()
     assert broker.stops() == [] and heard[-1][0] == "stop.failed" and "no stop placed" in heard[-1][1]["reason"]
     broker.positions["AAA"] = -10                                              # or the account is the other way round
@@ -119,14 +120,17 @@ def test_shares_the_account_shows_only_a_few_seconds_after_the_fill_dont_wait_ha
     now = [1000.0]
     monkeypatch.setattr(ps.time, "monotonic", lambda: now[0])
     ex.sync_open_orders()
-    assert broker.stops() == [] and [topic for topic, _ in heard] == ["stop.failed"]
-    now[0] += ex.SHARES_RETRY_S
+    assert broker.stops() == [] and heard == []                               # nothing to warn of yet...
+    now[0] += 4.0
     broker.positions["AAA"] = 10
-    ex.sync_open_orders()
-    assert [s.quantity for s in broker.stops()] == [10]
+    ex.sync_open_orders()                                                      # ...and the very next pass places it
+    assert [s.quantity for s in broker.stops()] == [10] and [topic for topic, _ in heard] == ["stop.placed"]
 
     broker, _, ex, heard = _setup(positions={})                               # still none long after: no fill landing
     ex.sync_open_orders()
+    now[0] += ex.SHARES_RETRY_S
+    ex.sync_open_orders()
+    assert [topic for topic, _ in heard] == ["stop.failed"]
     now[0] += ex.SHARES_LAND_S
     ex.sync_open_orders()
     broker.positions["AAA"] = 10
@@ -1705,6 +1709,7 @@ def test_a_closing_order_working_at_the_broker_is_no_cover_for_a_stop_nor_room_f
     unwind = OrderResult(order_id="u1", status="SUBMITTED", symbol="AAA", submitted_qty=10, side=Side.SHORT,
                          tag="unwind:AAA", raw={"mine": True})
     broker, repo, ex, heard = _setup(working=[unwind])
+    ex.SHARES_RETRY_S = 0.0
     ex.sync_open_orders()
     assert broker.stops() == []                                                # it would sell the same shares twice
     [why] = [p["reason"] for topic, p in heard if topic == "stop.failed"]

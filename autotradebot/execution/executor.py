@@ -1006,12 +1006,8 @@ class Executor(ProtectiveStops):
             if not fresh or fresh["status"] == "CLOSED":     # one filled while the app was off, for all of it
                 return {"ok": True, "status": "FILLED", "trade": fresh or t, "by": "broker-stop"}
             return {"ok": False, "wait": True, "reason": wait}
-        if working is None:
-            # not known is not "none working": an exit an earlier run left, or one placed by hand, can't be
-            # seen - the exits this run is following and the shares the broker holds still cap this one
-            log.warning("order list unavailable - the exit for %s goes out without checking %s for one already "
-                        "working", trade_id, venue_label(held_on))
-            working = []
+        unlisted = working is None
+        working = working or []
         order = _match_exit(t, working, set(self._pending))
         if order is not None:
             # an earlier run of the app already sent this exit - follow it rather than send another
@@ -1038,6 +1034,7 @@ class Executor(ProtectiveStops):
                         "reason": "The stop at the broker couldn't be resized for the part coming off - "
                                   "trying again shortly."}
         else:
+            self._replacing.discard(trade_id)       # these cancels are the exit's: no new stop gets in its way
             stood = self._stand_down(trade_id)
             if stood == "busy":
                 return {"ok": False, "wait": True,
@@ -1095,6 +1092,11 @@ class Executor(ProtectiveStops):
         # the audit keeps why it was sent: a record whose position is gone is closed with this reason when the broker's
         # fills show this order sold the shares (the engine's _settle_gone) - a quit's exit is no close outside the app
         asked = {**_req_dict(req), "reason": reason}
+        if unlisted:
+            # not known is not "none working": an exit an earlier run left, or one placed by hand, can't be
+            # seen - the exits this run is following and the shares the broker holds still cap this one
+            log.warning("order list unavailable - the exit for %s goes out without checking %s for one already "
+                        "working", trade_id, venue_label(held_on))
         sent_at = dt.datetime.now(dt.timezone.utc)
         try:
             res = self.broker.place_order(req)
