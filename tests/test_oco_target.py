@@ -753,6 +753,90 @@ def test_what_a_stop_sold_while_the_app_was_off_is_booked_before_an_entry_that_f
     assert [(t["entry_price"], t["quantity"]) for t in repo.open_trades()] == [(99.0, 10)]   # its ten are the entry's
 
 
+def _first_time(f, error):
+    """``f``, but its first call raises."""
+    calls = []
+
+    def g(*a, **kw):
+        calls.append(a)
+        if len(calls) == 1:
+            raise error
+        return f(*a, **kw)
+
+    return g
+
+
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("why", ["executions unread", "booking refused", "exit unanswered"])
+def test_an_entry_that_filled_while_the_app_was_off_is_booked_beside_a_record_whose_sale_isnt_booked_yet(why, side):
+    from test_native_stop import _sent
+
+    sign, out, into = (1, Side.SHORT, Side.LONG) if side == "LONG" else (-1, Side.LONG, Side.SHORT)
+    entry = Fill(order_id="75", symbol="AAA", side=into, quantity=4, price=99.0, tag="play_off")
+    broker, repo, ex, fills = _back_on(side, held=14, fills=[entry], submitted_qty=10)
+    repo.submitted_plays = lambda since, until: [{**_sent("play_off", "AAA"), "side": side, "stop": 100 - 2 * sign}]
+    opened = repo.open_trade
+    repo.open_trade = lambda play, *a, **kw: (tid := opened(play, *a, **kw), repo.t[tid].update(
+        side=side, stop_price=100 - 2 * sign, initial_stop_price=100 - 2 * sign, target_price=None))[0]
+    if why == "exit unanswered":
+        broker.place_order = _first_time(broker.place_order, OrderOutcomeUnknown("no answer in time"))
+        assert ex.close_trade("t1", reason="stop")["sent_unknown"]             # in the first minute: it went, and fills
+        fills.append(_sold(10, order_id="76", side=out, price=97.9, tag="exit:t1"))
+    else:
+        broker.live["70"].status, broker.live["70"].filled_qty = "FILLED", 10
+        fills.append(_sold(10, order_id="70", side=out, price=97.9, tag="stop:t1"))
+        if why == "executions unread":
+            broker.get_fills = _first_time(broker.get_fills, BrokerError("no answer in time"))
+        else:
+            repo.close_trade = _first_time(repo.close_trade, RuntimeError("database is locked"))
+    broker.positions["AAA"] = 4 * sign                                         # the entry's four are all that is left
+    _reloaded(broker, ex)
+    ex.sync_open_orders()
+    assert [(t["entry_price"], t["quantity"]) for t in repo.open_trades() if t["id"] != "t1"] == [(99.0, 4)]
+    for _ in range(3):
+        ex.sync_open_orders()
+    assert repo.get_trade("t1")["status"] == "CLOSED" and repo.paid[-1][2] in ("70", "76")
+    [t] = repo.open_trades()                                                   # booked once, and protected
+    assert t["quantity"] == 4 and _resting(broker) == [(f"stop:{t['id']}", 4.0)]
+
+
+def test_an_entry_that_filled_while_the_app_was_off_gets_its_shares_beside_a_stop_that_has_filled_in_part():
+    from test_native_stop import _sent
+
+    fills = [_sold(3, order_id="70", price=97.9, tag="stop:t1"),               # seven to go, still working
+             Fill(order_id="75", symbol="AAA", side=Side.LONG, quantity=4, price=99.0, tag="play_off")]
+    broker, repo, ex, _ = _back_on(held=11, filled_qty=3, submitted_qty=10, fills=fills)
+    broker.get_fills = lambda symbol=None: list(fills)                         # (a venue whose read takes no timeout)
+    repo.submitted_plays = lambda since, until: [_sent("play_off", "AAA")]
+    _reloaded(broker, ex)
+    ex.sync_open_orders()
+    assert repo.open_trades()[-1]["quantity"] == 4 and ("stop:t2", 4.0) in _resting(broker)
+
+
+@pytest.mark.parametrize("sold", [True, False])
+def test_an_entry_short_of_shares_waits_for_another_records_unanswered_exit_to_be_settled_and_no_longer(sold):
+    from test_native_stop import _sent
+
+    entry = Fill(order_id="75", symbol="AAA", side=Side.LONG, quantity=4, price=99.0, tag="play_off")
+    broker, repo, ex, fills = _back_on(held=14, fills=[entry], submitted_qty=10)
+    repo.submitted_plays = lambda since, until: [_sent("play_off", "AAA")]
+    broker.place_order = _first_time(broker.place_order, OrderOutcomeUnknown("no answer in time"))
+    assert ex.close_trade("t1", reason="stop")["sent_unknown"]
+    broker.positions["AAA"] = 4 if sold else 12                                # sold, or two sold by hand meanwhile
+    _reloaded(broker, ex)
+    ex.sync_open_orders()                                                      # the executions don't show the exit
+    assert [(t["id"], t["quantity"]) for t in repo.open_trades()] == [("t1", 10)] and ex._entries_due
+    if sold:
+        fills.append(_sold(10, order_id="76", price=97.9, tag="exit:t1"))
+    else:
+        ex.UNKNOWN_GIVE_UP_S = 0.0                                             # half a minute on: it never went out
+        ex.sync_open_orders()
+    ex._entries_retry_at = 0.0
+    ex.sync_open_orders()
+    assert [(t["id"], t["quantity"]) for t in repo.open_trades()] == ([("t2", 4)] if sold else [("t1", 10), ("t2", 2)])
+    assert not ex._entries_due
+
+
 def test_a_booking_the_database_refuses_holds_the_exit_back_until_it_is_saved():
     broker, repo, ex, _ = _back_on()
     saved, tries = repo.reduce_trade, []

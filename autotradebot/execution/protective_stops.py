@@ -533,24 +533,20 @@ class ProtectiveStops:
         working there unfollowed, nor a target still looked for that got no answer as it was placed. Of that one a
         part filled isn't booked: it may work on, though the list doesn't show it yet. Raises BookingFailed when the
         database refuses. Under the executor's lock."""
-        tid, symbol = t["id"], t["symbol"]
+        tid = t["id"]
         if tid in self._fills_looked or f"exit:{tid}" in self._unknown:
             return False                                 # (an exit that got no answer is _look_for_unknown's to book)
         kinds = {target_tag(tid): "target", stop_tag(tid): "stop", f"exit:{tid}": "exit"}
-        exit_side = Side.SHORT if t["side"] == "LONG" else Side.LONG
         followed = self.resting_order_ids(tid) | set(self._pending)
         listed = {o.order_id for o in working if o.tag in kinds}
         if self._broker_resyncing() and not listed:
             return False
         unfollowed = listed - followed
-        entered = _utc(t.get("entry_time"))
 
         def tag(f: Any) -> str:
             return getattr(f, "tag", "") or ""
 
-        # (with the sales from outside the app: shares a share-count fix booked off under no order's id are theirs)
-        sold = [f for f in executions if f.symbol == symbol and f.side is exit_side
-                and (tag(f) in kinds or (not tag(f) and (entered is None or _utc(f.ts) >= entered)))]
+        sold = self._sales_of(t, executions)
         orders: Dict[str, List[Tuple[Any, float]]] = {}      # order id -> its executions and their shares not booked
         if any(tag(f) in kinds and str(f.order_id) not in followed | unfollowed for f in sold):
             record = self._record_of(t)
@@ -572,6 +568,27 @@ class ProtectiveStops:
         if not unfollowed and cut is not None and tid not in self._targets_unknown:
             self._fills_looked.add(tid)
         return bool(orders) or bool(cut)
+
+    @staticmethod
+    def _sales_of(t: Mapping[str, Any], executions: Sequence[Any]) -> List[Any]:
+        """The ``executions`` that may have come off a trade's record: its own orders', by the tag its stop, target and
+        exits carry - and the sales from outside the app since it was entered: shares a share-count fix booked off
+        under no order's id are theirs (not_booked)."""
+        tid, exit_side = t["id"], Side.SHORT if t["side"] == "LONG" else Side.LONG
+        own, entered = (stop_tag(tid), target_tag(tid), f"exit:{tid}"), _utc(t.get("entry_time"))
+        return [f for f in executions if f.symbol == t["symbol"] and f.side is exit_side
+                and ((getattr(f, "tag", "") or "") in own
+                     or (not getattr(f, "tag", "") and (entered is None or _utc(f.ts) >= entered)))]
+
+    def _sold_unbooked(self, t: Mapping[str, Any], executions: Sequence[Any]) -> float:
+        """The shares on a trade's record that the ``executions`` show its own orders to have sold already: they are out
+        of the account, whether the order still works or its booking is yet to come. Raises BookingFailed when what is
+        booked already can't be read."""
+        sales = self._sales_of(t, executions)
+        if not any(getattr(f, "tag", "") for f in sales):
+            return 0.0
+        unbooked = not_booked(self._record_of(t).get("fills") or [], sales)
+        return min(abs(float(t.get("quantity") or 0.0)), sum(q for f, q in unbooked if getattr(f, "tag", "")))
 
     def _look_again(self, trade_id: str) -> None:
         """One of a trade's resting orders is let go, or never came to be followed, with the broker's last word on it

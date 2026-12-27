@@ -717,7 +717,11 @@ The app is built to be left running:
   positions and their resting stop and target orders are found again from the trade records and the
   order tags. An entry sent before the restart that filled while the app was off (its play still
   *sent*, with no trade and no order working) is booked from IBKR's executions tagged with the play (a
-  read of them that fails is tried again), and gets its stop. Its record, like that of an entry still
+  read of them that fails is tried again), and gets its stop. It is given only shares the account
+  holds beyond the stock's other records. A record whose own stop, target or exit has sold shares by
+  then, as the executions show, counts without them, though that sale may not be booked yet; and while
+  an exit of such a record got no answer from IBKR, an entry short of shares waits until the exit is
+  found, or is taken as never sent half a minute later. Its record, like that of an entry still
   working that the app takes over, says what it was taken on and who took it, from the play log: one
   Autopilot sent goes on counting against Autopilot's limits, whatever restarts follow. An entry, and
   what a resting stop or target filled meanwhile, are booked at the time they filled at IBKR, however
