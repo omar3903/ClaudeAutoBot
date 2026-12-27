@@ -700,8 +700,9 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         doesn't hand its risk back; an entry order still working risks what it was sized for. A pair's legs have no
         stop of their own to measure from - the one they are sent with is a placeholder, the desk closes them
         together - so a pair counts once, for the risk it was sized at (its record's dollar_risk), from before its
-        legs are sent until neither is held. A trade's prices are dollars and so is the account sizing sees
-        (Account: US stocks are sized in dollars), so nothing needs converting.
+        legs are sent until neither is held. Nothing held in another account counts, a pair no more than a single
+        trade: a pair's own record names no account, its legs' do. A trade's prices are dollars and so is the account
+        sizing sees (Account: US stocks are sized in dollars), so nothing needs converting.
         None when the open trades can't be read: no trades read would hand a new trade the whole ceiling, so the
         callers size nothing instead (_risk_used). The working entries are read first: one whose fill the order sync
         books in between is then counted twice - working, and in the records - rather than not at all. The pairs being
@@ -709,8 +710,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         working = sum(float(w.get("risk") or 0.0) for w in self.working_entries() if not w.get("pair_leg"))
         try:
             pairs = {p["id"]: p for p in self.repo.pair_trades(statuses=["ENTERING"]) if p["venue"] == self._venue}
-            opens = [t for t in self.repo.open_trades()
-                     if (t.get("broker") or "paper") == self._venue and not t.get("other_account")]
+            held = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self._venue]
+            opens = [t for t in held if not t.get("other_account")]
+            for t in held:
+                if t.get("other_account"):
+                    pairs.pop(t.get("pair_id"), None)
             # by the legs held, not the pair's status: with the pairs desk off a pair stays OPEN once its legs are out
             for pid in {t["pair_id"] for t in opens if t.get("pair_id")} - set(pairs):
                 pairs[pid] = self.repo.get_pair_trade(pid) or {}

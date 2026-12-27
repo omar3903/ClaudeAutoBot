@@ -1082,10 +1082,10 @@ Either way:
   each was sized at when it was sent - one whose fill is being saved counts as
   working until its record is there. A pair counts once, for the risk it was sized
   at, until both its legs are closed (the legs have no stop of their own to measure
-  from). A new position, a pair too, is sized with only what's
-  left under it - and is refused when that isn't enough for one share (Autopilot
-  asks again on its next pass: room frees as trades close). While the open trades
-  can't be read, nothing is sized.
+  from). What is held in another account doesn't count, pairs included. A new
+  position, a pair too, is sized with only what's left under it - and is refused
+  when that isn't enough for one share (Autopilot asks again on its next pass: room
+  frees as trades close). While the open trades can't be read, nothing is sized.
 - Two sliders over the plays tune position size for you and Autopilot alike:
   the **Position Size factor** (0-5, every new position's risk times this) and
   **Max % per position** (1-100, the most one position may hold, as a share of

@@ -760,6 +760,25 @@ def test_nothing_is_sized_on_the_account_before_while_the_new_one_hasnt_been_rea
     assert not [r for r in engine.assess_play(play.id)["reasons"] if "hasn't been read" in r]
 
 
+@pytest.mark.parametrize("status, legs", [("ENTERING", ("AAA",)), ("ENTERING", ("AAA", "BBB")),
+                                          ("OPEN", ("AAA", "BBB"))])
+def test_a_pair_of_another_account_takes_no_open_risk_here(engine, monkeypatch, status, legs):
+    engine.repo.create_pair_trade({"id": "p1", "pair": "AAA/BBB", "first": "AAA", "second": "BBB", "status": status,
+                                   "side": "LONG_SPREAD", "venue": "ibkr-paper", "dollar_risk": 300.0})
+    for symbol, side in zip(legs, (Side.LONG, Side.SHORT)):
+        leg = _play(symbol, side)
+        leg.pair_id = "p1"
+        engine.repo.record_play(leg)
+        engine.repo.open_trade(leg, 100.0, 5, broker="ibkr-paper")
+    assert engine.open_risk_usd() == pytest.approx(300.0)
+    _log_in(engine, monkeypatch, SECOND)
+    assert engine.open_risk_usd() == 0.0
+    _log_in(engine, monkeypatch, FIRST)
+    assert engine.open_risk_usd() == pytest.approx(300.0)
+    engine.repo.accounts.clear()                                            # whose account it is isn't known: it counts
+    assert engine.open_risk_usd() == pytest.approx(300.0)
+
+
 def test_the_results_page_has_a_block_for_each_account(engine, monkeypatch):
     _made_in_both(engine, monkeypatch)
     out = engine.results()["venues"]
