@@ -1084,6 +1084,7 @@ def test_a_carried_position_whose_previous_close_is_not_known_counts_from_its_en
     monkeypatch.setattr(clock, "is_market_open", lambda ts=None: True)
     ap, day = engine.autopilot, clock.session_date()
     ap.configure(enabled=True, max_daily_loss_pct=2.0)
+    ap.OPEN_LOSS_NOTE_S = 0.0                                                     # logged at the first reading
     before = clock.prev_trading_day(day)
     older, entered = clock.prev_trading_day(before), _at(clock.last_n_sessions(day, 6)[0], 11)
     row = ("AAA", "LONG", 100.0, 100, entered, None)
