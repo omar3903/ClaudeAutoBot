@@ -578,6 +578,26 @@ def test_nothing_is_booked_from_an_order_that_may_still_work_before_the_brokers_
     assert [(f["broker_order_id"], f["quantity"]) for f in repo.fills] == [("71", 2)]   # once, as it was stood down
 
 
+def test_a_partly_filled_target_booked_before_its_cancel_landed_isnt_booked_again_by_the_next_run():
+    broker, repo, ex, _ = _back_on(held=8, fills=[_sold(2)], submitted_qty=8)
+    broker.live["71"] = OrderResult(order_id="71", status="SUBMITTED", symbol="AAA", submitted_qty=5, filled_qty=2,
+                                    side=Side.SHORT, avg_fill_price=104.0, tag="tgt:t1", order_type="LIMIT",
+                                    limit_price=104.0)
+    broker.cancel_order = lambda order_id: broker.cancelled.append(order_id)   # asked for, but it never arrives
+    _reloaded(broker, ex)
+    ex.sync_open_orders()
+    assert [(f["broker_order_id"], f["quantity"]) for f in repo.fills] == [("71", 2)]
+    broker.connected_since = time.monotonic()
+    ex = _started(broker, repo)
+    ex.close_trade("t1", reason="stop")                                        # in the first minute...
+    broker.live["71"].status = "CANCELED"
+    broker.live["70"].status = "CANCELED"
+    _reloaded(broker, ex)
+    for _ in range(3):
+        ex.sync_open_orders()                                                  # ...and after it
+    assert len(repo.fills) == 1 and repo.get_trade("t1")["quantity"] == 8
+
+
 def test_an_exit_of_the_apps_that_filled_while_it_was_off_is_booked_with_the_reason_it_was_sent_for():
     broker, repo, ex, fills = _back_on(held=10, fills=[], repo_type=_AuditedRepo, submitted_qty=10)
     _reloaded(broker, ex)

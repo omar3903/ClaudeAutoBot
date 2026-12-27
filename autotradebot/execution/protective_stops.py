@@ -1661,7 +1661,11 @@ class ProtectiveStops:
         of each order (or the order's own count, where the executions don't reach back that far), and never more
         than the records hold beyond what the account shows, so nothing is booked twice. The record then matches
         the account. When the executions or the account can't be read nothing is booked and False is returned:
-        the orders are followed as before, and the share-count warning says what disagrees."""
+        the orders are followed as before, and the share-count warning says what disagrees.
+
+        One that has shares on the record already - booked on an earlier look, its cancel still to land, or
+        while the broker's list of orders didn't show it yet - is never followed either (True): done, it would report
+        those shares again. Only the rest of them is booked here."""
         tid, symbol = t["id"], t["symbol"]
         if executions is UNREAD:
             executions = self._executions(symbol)
@@ -1687,9 +1691,15 @@ class ProtectiveStops:
             found.append((o, tag, qty, price, fee, filled_at(mine, qty)))
         if not found:
             return False
+        booked: Dict[str, float] = {}                    # order id -> its shares on the record already
+        for b in self._record_of(t).get("fills") or []:
+            if b.get("leg") == "EXIT":
+                oid = str(b.get("broker_order_id") or "")
+                booked[oid] = booked.get(oid, 0.0) + float(b.get("quantity") or 0.0)
         held = self._held_quantity(symbol)
         if held is None or self._broker_resyncing():
-            return False                                 # nothing to check a booking against: change nothing
+            # nothing to check a booking against: change nothing
+            return any(booked.get(str(o.order_id), 0.0) > 1e-9 for o, *_ in found)
         recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self.repo.open_trades()
                        if x["symbol"] == symbol and x["side"] == t["side"]
                        and (x.get("broker") or "paper") == self.venue)
@@ -1699,7 +1709,7 @@ class ProtectiveStops:
             if not fresh or fresh.get("status") == "CLOSED":
                 break
             on_record = abs(float(fresh.get("quantity") or 0.0))
-            take = min(qty, over, on_record)
+            take = min(qty - booked.get(str(o.order_id), 0.0), over, on_record)
             if take <= 1e-9:
                 continue
             partial = take < on_record - 1e-9
