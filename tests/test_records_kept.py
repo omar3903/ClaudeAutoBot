@@ -274,11 +274,12 @@ def _ago(days, minutes=0):
     return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days) + dt.timedelta(minutes=minutes)
 
 
-def _rested(engine, tid, kind, price, days_ago=4, action="PLACE", order_id=None):
-    """The audit's row of the trade's stop or target taken by IBKR - or, with ``action`` CANCEL, called off."""
+def _rested(engine, tid, kind, price, days_ago=4, action="PLACE", order_id=None, qty=None):
+    """The audit's row of the trade's stop or target taken by IBKR - or, with ``action`` CANCEL, called off. ``qty``:
+    the shares it was for (a stop moved to another price names none)."""
     tag, order_id = f"{'stop' if kind == 'stop' else 'tgt'}:{tid}", order_id or kind
     request = ({"order_id": order_id, "symbol": "AAA", "why": "an exit goes first"} if action == "CANCEL" else
-               {"symbol": "AAA", "stop": price if kind == "stop" else None,
+               {"symbol": "AAA", "qty": qty, "stop": price if kind == "stop" else None,
                 "limit": price if kind == "target" else None, "tag": tag})
     engine.repo.record_order_audit(action, request, {"order_id": order_id, "status": "SUBMITTED"}, True, "ibkr",
                                    trade_id=tid, ts=_ago(days_ago, 5))
@@ -343,6 +344,43 @@ def test_a_target_reached_before_the_stop_is_what_closed_it(engine, monkeypatch,
     assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", "target", 110.0) and settled["estimated"]
     assert "the price its target rested at" in t["notes"]
     assert [bar for request in asked for bar, _ in request.values()] == ["5 mins" if days_ago == 4 else "1 day"]
+
+
+@pytest.mark.parametrize("bars, sold_on", [
+    (((3, 97.0, 104.0), (2, 108.0, 110.5), (1, 90.0, 95.0)), 1),            # the first target, then the stop
+    (((3, 97.0, 104.0), (2, 108.0, 110.5), (1, 99.0, 106.0)), 0)])          # the stop isn't seen reached: gone, though
+def test_a_target_for_half_the_shares_leaves_the_rest_to_the_stop(engine, monkeypatch, bars, sold_on):
+    """With a second target the app rests the first for only the part it takes off there."""
+    tid = _went(engine, monkeypatch, qty=10)
+    with session_scope() as s:
+        s.get(Trade, tid).target2_price = 120.0
+    part, price = engine.executor._target_plan(engine.repo.get_trade(tid))
+    assert (part, price) == (5, 110.0)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", price, qty=part)
+    _candles(engine, monkeypatch, *bars)
+    [settled] = _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", "stop", 102.5) and settled["estimated"]
+    assert t["realized_pl"] == pytest.approx(5 * 10.0 - 5 * 5.0)
+    assert t["exit_time"][:10] == _ago(sold_on).strftime("%Y-%m-%d")        # when the last of them went
+    assert ("estimated at 102.50: 5 at 110.00, the price its target rested at for that many, and 5 at 95.00, the price "
+            "its stop rested at") in t["notes"]
+
+
+def test_a_target_for_half_the_shares_with_the_stop_still_working_says_nothing_shows_what_sold_the_rest(
+        engine, monkeypatch):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, order_id="s1", qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _candles(engine, monkeypatch, (2, 108.0, 110.5), (1, 90.0, 95.0))
+    monkeypatch.setattr(engine._broker, "list_orders", lambda status=None: [
+        OrderResult(order_id="s1", status="SUBMITTED", symbol="AAA", side=Side.SHORT, submitted_qty=5, stop_price=95.0,
+                    tag=f"stop:{tid}")])
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"]) == ("closed-outside", 110.0)
+    assert "the price its target rested at for 5 of them - nothing shows what sold the rest" in t["notes"]
 
 
 def test_a_moved_stop_counts_from_where_it_rested_last(engine, monkeypatch):

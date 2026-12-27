@@ -820,7 +820,10 @@ broker is known to have taken — is **closed on an estimate**, which its notes 
 and counts in the results like any other trade: at the price its stop rested at
 once that order is no longer working at IBKR, or its target's when the candles
 since show the target was reached first; the exit time is the candle's that
-reached it. When neither can have closed it (sold by hand in TWS, say), it is
+reached it. A target that rested for only a part of the shares (the half taken
+off at the first of two) sold only that part: the rest is priced at the stop, and
+the record's exit price is the average of the two by their shares, its reason the
+stop's. When neither can have closed it (sold by hand in TWS, say), it is
 closed at the price of its last exit booked — a part taken off earlier — or, with
 none, of its entry. An estimate leaves out the exit's fee, and what a gap through
 the stop cost.

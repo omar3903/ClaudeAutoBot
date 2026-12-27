@@ -2190,20 +2190,20 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                                         ", and nothing says the broker ever had an order of it" if earlier else "")
                             removed.append(row)
                         continue
-                    basis = "the price of its fills found"
+                    basis = ", the price of its fills found"
                     if fill is None:
                         # nothing the broker reports sold these shares: they went on an earlier day
                         price = round(float(exits[-1]["price"] if exits else now["entry_price"]), 4)
-                        basis = "the price of its last exit booked" if exits else "the price it was entered at"
+                        basis = ", the price of its last exit booked" if exits else ", the price it was entered at"
                         fill = {"price": price, "quantity": 0.0, "fills": 0, "commission": 0.0, "at": None,
                                 "order_id": "", "reason": "closed-outside", "orders": set()}
                         if resting is not None:
-                            basis = f"the price its {resting['order']} rested at"
-                            fill.update(resting)
+                            basis = resting["basis"]
+                            fill.update({k: resting[k] for k in ("price", "reason", "at")})
                     rest = holds - fill["quantity"]
                     note = "" if rest <= 1e-9 else (
                         f"{rest:,.0f} of the shares closed have no execution at the broker (IBKR keeps only today's) - "
-                        f"estimated at {fill['price']:.2f}, {basis}")
+                        f"estimated at {fill['price']:.2f}{basis}")
                     reason = fill["reason"]
                     out = self.repo.close_trade(tid, fill["price"], exit_reason=reason,
                                                 commission=fill["commission"], exit_time=fill["at"],
@@ -2226,13 +2226,19 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def _resting_exit(self, t: Mapping[str, Any], rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         """The order resting at the broker that most likely closed a position which went on an earlier day, for an
-        estimate of its exit: ``order`` (stop or target), its ``price``, the exit ``reason``, and ``at``, when (None:
-        not known, booked as now). The order audit (``rec``: the trade's Repository.trade_record) says which stop and
-        target rested there, at what price and since when. One still among the working orders hasn't filled, and nor
-        had one the app called off. Of what is left it is the one the candles since show reached first - the stop when
-        one candle holds both, or none shows either: IBKR takes the other off when one fills, so that both are gone
-        doesn't tell which it was. None when neither can have closed it: sold by hand in the broker's app, say.
-        Raises when the broker can't say which orders are working."""
+        estimate of its exit: the ``price`` it rested at, the exit ``reason``, ``at``, when (None: not known, booked as
+        now), and the ``basis`` of the price, as the record's note goes on to say it. The order audit (``rec``: the
+        trade's Repository.trade_record) says which stop and target rested there, at what price, for how many shares
+        and since when. One still among the working orders hasn't filled, and nor had one the app called off. Of what is
+        left it is the one the candles since show reached first - the stop when one candle holds both, or none shows
+        either: IBKR takes the other off when one fills, so that both are gone doesn't tell which it was. None when
+        neither can have closed it: sold by hand in the broker's app, say. Raises when the broker can't say which
+        orders are working.
+
+        A target may rest for only a part of the shares, those that come off at the first of two. Reached first, it
+        sold no more than its part. With the stop gone as well, that is what sold the others later: the price is both
+        orders', averaged by their shares, with the stop's reason and time. With the stop still working, nothing shows
+        what sold them: all are booked at the target's price, the last exit known, as closed outside the app."""
         tags = {f"{STOP_TAG}{t['id']}": "stop", f"{TARGET_TAG}{t['id']}": "target"}
         rested: Dict[str, Dict[str, Any]] = {}
         for o in rec.get("orders") or []:                                   # oldest first
@@ -2245,41 +2251,48 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 rested = {k: v for k, v in rested.items() if v["id"] != str(req.get("order_id"))}
             elif o.get("action") in ("PLACE", "MODIFY") and order and price > 0:
                 rested[order] = {"id": o.get("order_id") or str(req.get("order_id") or ""), "price": price,
-                                 "since": _utc(o.get("ts"))}
+                                 "qty": float(req.get("qty") or 0.0), "since": _utc(o.get("ts"))}
         if not rested:
             return None
         working = {tags.get(getattr(o, "tag", "") or "") for o in self._broker.list_orders("WORKING")}
         prices = {k: v["price"] for k, v in rested.items() if k not in working}
         if not prices:
             return None
-        order, at = self._first_reached(t, prices, max(v["since"] for v in rested.values()))
+        bars, long = self._bars_since(t["symbol"], max(v["since"] for v in rested.values())), t["side"] == "LONG"
+        order, at = _first_reached(long, prices, bars)
         order = order or ("stop" if "stop" in prices else "target")
-        reason = stop_exit_reason(t.get("initial_stop_price"), prices[order]) if order == "stop" else "target"
-        return {"order": order, "price": round(prices[order], 4), "reason": reason, "at": at}
+        price, basis = prices[order], f", the price its {order} rested at"
+        stopped = stop_exit_reason(t.get("initial_stop_price"), prices["stop"]) if "stop" in prices else ""
+        reason = stopped if order == "stop" else "target"
+        holds, part = abs(float(t.get("quantity") or 0.0)), rested[order]["qty"]
+        if order == "target" and 0 < part < holds - 1e-9:
+            if stopped:
+                _, at = _first_reached(long, {"stop": prices["stop"]}, [b for b in bars if b[0] > at])
+                basis = (f": {part:,.0f} at {price:.2f}, the price its target rested at for that many, and "
+                         f"{holds - part:,.0f} at {prices['stop']:.2f}, the price its stop rested at")
+                price, reason = (part * price + (holds - part) * prices["stop"]) / holds, stopped
+            else:
+                basis += f" for {part:,.0f} of them - nothing shows what sold the rest"
+                reason = "closed-outside"
+        return {"price": round(price, 4), "reason": reason, "at": at, "basis": basis}
 
-    def _first_reached(self, t: Mapping[str, Any], prices: Mapping[str, float],
-                       since: dt.datetime) -> Tuple[str, Optional[dt.datetime]]:
-        """Which of ``prices`` (a trade's stop and target) the candles after ``since`` reached first - the stop when one
-        candle holds both - and when: 5-minute candles, or daily ones (the day's close) once that is longer ago than an
-        intraday request goes back. Only before today: a fill of today's would be among the broker's executions.
-        ("", None) when none shows either, or there are no candles to be had."""
-        sym, long = t["symbol"], t["side"] == "LONG"
-        stop, target = prices.get("stop"), prices.get("target")
+    def _bars_since(self, sym: str, since: dt.datetime) -> List[Tuple[dt.datetime, float, float]]:
+        """The candles of ``sym`` after ``since``, for what its price reached: (when, low, high) each, oldest first -
+        5-minute candles, or daily ones (at the day's close) once that is longer ago than an intraday request goes
+        back. Only before today: a fill of today's would be among the broker's executions. Empty when there are no
+        candles to be had."""
         today = dt.datetime.combine(clock.now_ny().date(), dt.time(), clock.NY)
         sessions = trade_sessions({"entry_time": since.isoformat()}, clock.session_date())
         intraday = sessions <= INTRADAY_MAX_SESSIONS
         request = (INTRADAY_BAR, f"{sessions + 1} D") if intraday else ("1 day", "1 Y")
         try:
             frame = self.md.source.history_many({sym: request}, self.scanner.con_ids([sym]), rth=True).get(sym)
-            for bar in (frame[(frame.index > since) & (frame.index < today)].itertuples() if frame is not None else ()):
-                at = _utc(bar.Index.to_pydatetime() + dt.timedelta(hours=0 if intraday else 16))
-                if stop and (bar.low <= stop if long else bar.high >= stop):
-                    return "stop", at
-                if target and (bar.high >= target if long else bar.low <= target):
-                    return "target", at
+            if frame is not None:
+                return [(_utc(bar.Index.to_pydatetime() + dt.timedelta(hours=0 if intraday else 16)), bar.low, bar.high)
+                        for bar in frame[(frame.index > since) & (frame.index < today)].itertuples()]
         except Exception:  # noqa: BLE001 - no candles: the estimate goes without
             log.debug("the candles since %s's exit orders rested couldn't be read", sym, exc_info=True)
-        return "", None
+        return []
 
     #: seconds before a booking from the broker's fills that the database keeps refusing is said on the dashboard again
     BOOKING_REPEAT_S = 300.0
@@ -3778,6 +3791,19 @@ def _ordered(rec: Mapping[str, Any]) -> bool:
     has it take, or the order its entry filled from."""
     return (any(o.get("action") == "PLACE" and o.get("ok") and o.get("order_id") for o in rec.get("orders") or [])
             or any(f.get("leg") == "ENTRY" and f.get("broker_order_id") for f in rec.get("fills") or []))
+
+
+def _first_reached(long: bool, prices: Mapping[str, float],
+                   bars: Sequence[Tuple[dt.datetime, float, float]]) -> Tuple[str, Optional[dt.datetime]]:
+    """Which of a trade's ``prices`` (its stop and target, those given) the ``bars`` (when, low, high) reached first -
+    the stop when one candle holds both - and when. ("", None) when none shows either."""
+    stop, target = prices.get("stop"), prices.get("target")
+    for at, low, high in bars:
+        if stop and (low <= stop if long else high >= stop):
+            return "stop", at
+        if target and (high >= target if long else low <= target):
+            return "target", at
+    return "", None
 
 
 def _not_booked(booked: Sequence[Mapping[str, Any]], executions: Sequence[Any]) -> List[Tuple[Any, float]]:
