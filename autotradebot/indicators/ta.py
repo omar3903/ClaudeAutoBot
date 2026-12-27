@@ -8,6 +8,7 @@ tz-aware DatetimeIndex. Pure pandas / numpy - no TA-Lib.
 from __future__ import annotations
 
 import math
+from typing import Tuple
 
 import numpy as np
 import pandas as pd
@@ -98,21 +99,26 @@ def beta(asset_close: pd.Series, market_close: pd.Series, sessions: int = 252) -
 
 
 # ---- intraday -------------------------------------------------------------- #
+def _ny_clock(index: pd.DatetimeIndex) -> Tuple[np.ndarray, np.ndarray]:
+    """Each bar's New York day and minute of the day, as numbers (index.date builds a Python object per bar)."""
+    local = index.tz_convert(_NY).tz_localize(None).to_numpy()
+    day = local.astype("datetime64[D]")
+    return day.astype(np.int64), (local - day).astype("timedelta64[m]").astype(np.int64)
+
+
 def session_vwap(df: pd.DataFrame) -> pd.Series:
     """Volume-weighted average price, reset at each session."""
     typical = (df["high"] + df["low"] + df["close"]) / 3.0
-    day = df.index.tz_convert(_NY).date
+    day, _ = _ny_clock(df.index)
     pv = (typical * df["volume"]).groupby(day).cumsum()
-    volume = df["volume"].groupby(day).cumsum().replace(0.0, np.nan)
-    return pv / volume
+    volume = df["volume"].groupby(day).cumsum()
+    return pv / volume.where(volume != 0.0)
 
 
 def opening_range(df: pd.DataFrame, minutes: int = 15) -> pd.DataFrame:
     """Each session's first-``minutes`` high and low, aligned to every bar."""
-    ny = df.index.tz_convert(_NY)
-    since_open = (ny.hour - 9) * 60 + (ny.minute - 30)
-    in_range = (since_open >= 0) & (since_open < minutes)
-    day = ny.date
+    day, minute = _ny_clock(df.index)
+    in_range = (minute >= 570) & (minute < 570 + minutes)
     return pd.DataFrame({
         "or_high": df["high"].where(in_range).groupby(day).transform("max").ffill(),
         "or_low": df["low"].where(in_range).groupby(day).transform("min").ffill(),
@@ -127,9 +133,7 @@ def rel_volume_intraday(intraday: pd.DataFrame, lookback_days: int = 20) -> floa
     seconds since it began, so both sides are measured through today's last closed candle - today's
     closed candles against each earlier session's candles up to the same start. Counting it would
     read a normal stock as quiet just after every close."""
-    ny = intraday.index.tz_convert(_NY)
-    day = np.asarray(ny.date)
-    minute = np.asarray(ny.hour * 60 + ny.minute)
+    day, minute = _ny_clock(intraday.index)
     volume = intraday["volume"].to_numpy(dtype=float)
     today = day == day[-1]
     today[-1] = False                       # the candle still printing

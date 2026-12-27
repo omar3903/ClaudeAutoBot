@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import functools
 import logging
@@ -202,6 +203,8 @@ class Repository:
         #: the account orders go to on each venue (the engine sets it as it connects one): stamped on the trades opened
         #: there, and what a record's own account is held against (_elsewhere). Whole ids - they never leave here
         self.accounts: Dict[str, str] = {}
+        #: venue -> (what the last P/L summary was made from, the summary): see pnl_summary
+        self._pnl_kept: Dict[Optional[str], tuple] = {}
 
     # -------------------------------------------------------------- #
     #  Scans + plays                                                #
@@ -943,6 +946,22 @@ class Repository:
     #  P/L analytics                                                #
     # -------------------------------------------------------------- #
     def pnl_summary(self, venue: Optional[str] = None) -> Dict[str, Any]:
+        """The closed trades' P/L figures (_pnl_summary), worked out again only once a closed trade, an open pair, the
+        session or an account has changed. Every account snapshot asks for them, and beside a running scan reading
+        the closed trades again costs some 5 ms each: a second for a couple of hundred."""
+        with session_scope() as s:
+            count, last = s.execute(select(func.count(), func.max(Trade.updated_at)).where(Trade.status == "CLOSED")).one()
+            pairs = s.execute(select(Trade.pair_id).where(Trade.status != "CLOSED",
+                                                          Trade.pair_id.is_not(None))).scalars().all()
+        key = (clock.session_date(), count, last, tuple(sorted(pairs)), tuple(sorted(self.accounts.items())))
+        kept = self._pnl_kept.get(venue)
+        if kept is None or kept[0] != key:
+            kept = (key, self._pnl_summary(venue))
+            if last is None or dt.datetime.utcnow() - last > dt.timedelta(seconds=2):
+                self._pnl_kept[venue] = kept      # (a database that keeps whole seconds hides a second change in one)
+        return copy.deepcopy(kept[1])
+
+    def _pnl_summary(self, venue: Optional[str] = None) -> Dict[str, Any]:
         """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in the
         last five, by when they closed - a swing trade entered last week and closed today is today's - and with
         ``venue`` only those booked there, in the account orders go to now (none opened in another one, _elsewhere):
