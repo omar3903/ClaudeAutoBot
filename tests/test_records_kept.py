@@ -638,6 +638,92 @@ def test_a_best_gain_saved_without_its_account_counts_only_when_todays_trades_ar
     assert ap.to_runtime()["peak_day_realized"] == 0.0
 
 
+def _equity(monkeypatch, **by_account):
+    """What each account is worth, by its last four digits."""
+    monkeypatch.setattr(TwoAccounts, "accountValues", lambda self, acct="": [
+        SimpleNamespace(tag=t, currency="USD", value=str(by_account.get("a" + acct[-4:], 1.0)), account=acct)
+        for t in ("NetLiquidation", "TotalCashValue", "BuyingPower")])
+
+
+@pytest.mark.parametrize("step", ["rebind", "adopt_working_orders", "_refresh_account"])
+@pytest.mark.parametrize("first, second", [(160.0, None), (None, 60.0)])
+def test_a_pass_in_the_middle_of_a_switch_judges_nothing(engine, monkeypatch, step, first, second):
+    # 300 made in the first account, none of it lost in the second; or 200 lost in the second, a lot for the first
+    _equity(monkeypatch, a0001=5_000.0, a0002=100_000.0)
+    if second:
+        _log_in(engine, monkeypatch, SECOND)
+        _day_trade(engine, second, "BBB")
+        _log_in(engine, monkeypatch, FIRST)
+    if first:
+        _day_trade(engine, first)
+    ap = _pass(engine)
+    assert not ap.stopped_for_the_day and not ap.rolling_stopped
+    where = engine if step == "_refresh_account" else engine.executor
+    real, passes = getattr(where, step), []
+
+    def in_between(*a, **kw):
+        if step != "rebind":
+            passes.append(ap.consider({}))
+            ap.status()                                                     # the dashboard asks meanwhile, too
+        out = real(*a, **kw)
+        if step == "rebind":
+            passes.append(ap.consider({}))
+        return out
+
+    monkeypatch.setattr(where, step, in_between)
+    ap._realized = ap._rolling = (float("-inf"), 0.0)                       # due to be read afresh
+    _log_in(engine, monkeypatch, SECOND)
+    assert passes and not ap.stopped_for_the_day and not ap.rolling_stopped
+    ap.consider({})
+    assert not ap.stopped_for_the_day and not ap.rolling_stopped and ap.status()["peak_realized"] == 0.0
+    assert ap.status()["realized_today"] == (-200.0 if second else 0.0)
+
+
+def test_figures_read_while_the_account_changed_are_nobodys(engine, monkeypatch):
+    _day_trade(engine, 160.0)
+    ap, read = _pass(engine), engine.repo.trades_on
+    ap._realized = (float("-inf"), 0.0)                                     # due to be read afresh
+
+    def switched_meanwhile(day):
+        rows = read(day)
+        engine.repo.accounts["ibkr-paper"] = SECOND
+        return rows
+
+    monkeypatch.setattr(engine.repo, "trades_on", switched_meanwhile)
+    assert ap.daily_loss_reason(100_000.0) is None
+    assert ap.status()["realized_today"] == 0.0 and ap.status()["peak_realized"] == 0.0
+
+
+def test_no_entries_while_the_account_orders_go_to_hasnt_been_read(engine, monkeypatch, caplog):
+    engine._refresh_account()
+    play = _play("AAA", Side.LONG)
+    engine.board.replace([play], None)
+    ap = engine.autopilot
+    ap.enabled = True
+    values = TwoAccounts.accountValues
+    broke = [False]
+
+    def unanswered(self, acct=""):
+        if broke[0]:
+            raise TimeoutError
+        return values(self, acct)
+
+    monkeypatch.setattr(TwoAccounts, "accountValues", unanswered)
+    monkeypatch.setattr(adapter.IbkrBroker, "_account_loaded", lambda self: True)
+    broke[0] = True
+    _log_in(engine, monkeypatch, SECOND)
+    with caplog.at_level(logging.INFO):
+        assert ap.consider(engine.board.plays) == [] and ap.consider(engine.board.plays) == []
+        [held] = engine.board.plays.values()
+        assert "account" in ap.verdict(held) and "read" in ap.verdict(held)
+        assert held.id not in ap._acted                                     # nothing is settled for it
+        broke[0] = False
+        engine._refresh_account()
+        ap.consider(engine.board.plays)
+    assert "hasn't been read" not in ap.verdict(held)
+    assert len([r for r in caplog.records if "skipped the pass" in r.getMessage()]) == 1
+
+
 def test_the_results_page_has_a_block_for_each_account(engine, monkeypatch):
     _made_in_both(engine, monkeypatch)
     out = engine.results()["venues"]

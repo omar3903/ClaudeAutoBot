@@ -205,7 +205,7 @@ class AutoPilot:
         self._count_today: int = 0
         self._last_reason: Dict[str, str] = {}  # play_id -> why skipped (for the UI)
         self._blocked_note: str = ""
-        self._unread: bool = False              # its open trades couldn't be read on the last try (_skip_pass)
+        self._unread: str = ""                  # what couldn't be read on the last try, in words (_skip_pass)
         self._loss_stop_day: str = ""           # the session the daily loss limit was reached on
         self._loss_stop_reason: str = ""        # ...and why, in the words of daily_loss_reason, for the status strip
         #: the several-session stop: the session it was reached on ("" = not stopped) and why. It holds across
@@ -246,8 +246,10 @@ class AutoPilot:
         #: today's closed trades by setup, read with the realized P/L above (_realized_today)
         self._tally: List[Dict[str, Any]] = []
         #: whose figures all of these are - the venue orders went to and the account connected there, noted with the
-        #: first read (_follow_account)
+        #: first read (_follow_account). The lock: the scan thread's pass and the dashboard's reads each may be the
+        #: first to find the account changed, or be reading the trades of the one before as it does
         self._figures_of: Optional[tuple] = None
+        self._figures_lock = threading.Lock()
         self._entries_at: List[float] = []      # monotonic times of the latest entries, for the per-cycle cap
         #: (monotonic time read, {strategy: replayed record}) - the dashboard's rows share one read (_board_record)
         self._record_cache: Optional[tuple] = None
@@ -609,32 +611,39 @@ class AutoPilot:
         the strategies, Autopilot's own settings, the account orders go to. Every gate reads its setting
         afresh on each pass; what would not follow by itself is a play already refused for the day and
         the reason shown for it. Both are dropped here, so the next pass judges the board on the settings
-        as they are now - and, once orders go to another account, the figures of the one before
-        (_follow_account). Plays it entered stay handled. It never enters anything itself."""
-        self._follow_account()
+        as they are now. Plays it entered stay handled. It never enters anything itself."""
         self._acted -= self._refused
         self._refused.clear()
         self._last_reason.clear()
         self._record_cache = self._pass_cache = None   # the rows read the records afresh too - a new replay lands here
 
-    def _follow_account(self) -> None:
+    def _follow_account(self) -> tuple:
         """The loss stops are judged on the closed trades of the account orders go to, against its equity, and the
         figures read are kept for up to a minute: orders sent to another account since, they are the money of the
-        one before, and are dropped, so the next pass reads the new account's. The day's best gain, which the
-        give-back rule measures against, is kept by its account (_peaks). A stop already reached stands: it is the
-        owner's to re-arm, or the next session's to lift."""
-        was, here = self._figures_of, self._trading_account()
-        if was is None or was == here:
-            return
-        self._figures_of = here
-        self._rolling = self._realized = self._open_loss = (float("-inf"), 0.0)
-        self._realized_day, self._tally = 0.0, []
-        self._open_loss_note = self._open_loss_said = ""
+        one before, and are dropped, so the new account's are read. Asked before each of them is, so it doesn't matter
+        who asks first after a switch - or in the middle of one. The day's best gain, which the give-back rule
+        measures against, is kept by its account (_peaks). A stop already reached stands: it is the owner's to re-arm,
+        or the next session's to lift. Returns the account the figures are of now."""
+        with self._figures_lock:
+            was, here = self._figures_of, self._trading_account()
+            if was != here:
+                self._figures_of = here
+                if was is not None:
+                    self._rolling = self._realized = self._open_loss = (float("-inf"), 0.0)
+                    self._realized_day, self._tally = 0.0, []
+                    self._open_loss_note = self._open_loss_said = ""
+            return here
 
     def _trading_account(self) -> tuple:
         """The venue orders go to, and the account connected there (None: none known yet, or none to tell apart)."""
         venue = getattr(self.engine, "_venue", None)
         return venue, (getattr(getattr(self.engine, "repo", None), "accounts", None) or {}).get(venue)
+
+    def _account_read(self) -> Optional[tuple]:
+        """The account orders go to (_trading_account), once the engine's account snapshot is of it. None from a
+        switch until the new account has been read: its trades would be judged against the equity of the one before."""
+        current = getattr(self.engine, "account_is_current", None)
+        return None if callable(current) and not current() else self._trading_account()
 
     @staticmethod
     def _account_key(of: tuple) -> str:
@@ -1012,16 +1021,18 @@ class AutoPilot:
                 total += abs(entry - stp) * qty
         return total
 
-    #: why a pass took nothing when Autopilot's open trades couldn't be read
+    #: why a pass took nothing when Autopilot's open trades couldn't be read, and while orders go to another account
+    #: than the one read last
     UNREAD_POSITIONS = "positions could not be read - no entries until they can"
+    UNREAD_ACCOUNT = "the account orders go to now hasn't been read yet - no entries until it has"
 
     def _skip_pass(self, plays: Iterable[Any], why: str) -> None:
         """Autopilot's own state couldn't be read: the rest of the pass is skipped rather than judged on
         nothing, and the plays not yet handled say why. Nothing is marked handled - the next pass tries again.
         The log warns once, when the reads start failing, not on every pass (a scan and every 15 s) while they
         go on failing; consider() logs when they work again."""
-        if not self._unread:
-            self._unread = True
+        if self._unread != why:
+            self._unread = why
             log.warning("autopilot skipped the pass: %s", why)
         for p in plays:
             if p.id not in self._acted:
@@ -1069,6 +1080,13 @@ class AutoPilot:
             return []
         self._blocked_note = ""
 
+        # nothing is judged on another account's figures: from here on the pass is this one's, and it ends the moment
+        # orders go to another (a switch runs on a web thread, beside it)
+        here = self._account_read()
+        if here is None:
+            self._skip_pass(plays.values(), self.UNREAD_ACCOUNT)
+            self._save_first_refusals()
+            return []
         # the account as sizing sees it - a trading-capital limit shrinks it
         equity = self._equity()
         actions: List[Dict[str, Any]] = []
@@ -1081,7 +1099,7 @@ class AutoPilot:
             stopped = self._rolling_stop_reason or "the several-session loss stop was reached"
         else:
             stopped = self._rearm_wait() or self.rolling_loss_reason(equity)
-            if stopped and not self._rearm_wait():
+            if stopped and not self._rearm_wait() and self._account_read() == here:
                 self._rolling_stop_reason = stopped
                 self._rolling_stop_day = self._day
                 self._persist()                    # a restart keeps it
@@ -1095,12 +1113,16 @@ class AutoPilot:
                 stopped = self._loss_stop_reason or "the daily loss limit or the give-back rule was reached"
             else:
                 stopped = self.daily_loss_reason(equity)
-                if stopped:
+                if stopped and self._account_read() == here:
                     self._loss_stop_reason = stopped    # the reason first: the strip, on a web thread, reads the day
                     self._loss_stop_day = self._day
                     self._persist()                    # a restart keeps it
                     log.warning("autopilot stopped for the day: %s", stopped)
                     self.bus.publish("autopilot.daily_loss", reason=stopped, day=self._day)
+        if self._account_read() != here:
+            self._skip_pass(plays.values(), self.UNREAD_ACCOUNT)
+            self._save_first_refusals()
+            return []
         if stopped:
             for p in plays.values():
                 if p.id not in self._acted:
@@ -1114,8 +1136,9 @@ class AutoPilot:
             self._save_first_refusals()
             return []
         if self._unread:
-            self._unread = False
-            log.info("autopilot can read its open trades again - entries resume")
+            log.info("autopilot %s - entries resume", "can read its open trades again"
+                     if self._unread == self.UNREAD_POSITIONS else "has read the account orders go to now")
+            self._unread = ""
 
         # highest-conviction first; the records the checks read are read once for the pass
         self._pass_cache = (time.monotonic(), {}, [])
@@ -1123,6 +1146,9 @@ class AutoPilot:
         for i, p in enumerate(ordered):
             if p.id in self._acted:
                 continue
+            if self._account_read() != here:
+                self._skip_pass(ordered[i:], self.UNREAD_ACCOUNT)
+                break
             wait = self._pace_wait(p.timeframe.value, taken)
             if wait is not None:
                 self._refuse(p, "pacing", (f"{self.max_new_per_cycle} new entr{'y' if self.max_new_per_cycle == 1 else 'ies'} "
@@ -1383,10 +1409,10 @@ class AutoPilot:
         them by setup for the status strip (_today_by_setup); a pair's legs count in the P/L but not in the tally,
         where two legs with no stop of their own would read as two trades without an R. The day trades' part of the P/L
         is kept beside it (_realized_day), for the give-back rule."""
-        mono = time.monotonic()
+        here, mono = self._follow_account(), time.monotonic()
         if mono - self._realized[0] < self.REALIZED_CACHE_S:
             return self._realized[1]
-        venue = getattr(self.engine, "_venue", None)
+        venue = here[0]
         total, day, by_setup, elsewhere = 0.0, 0.0, {}, False
         try:
             for t in self.engine.repo.trades_on(clock.session_date()):
@@ -1411,15 +1437,18 @@ class AutoPilot:
             # a part-sum would read as a day without its losses, and the daily stop is judged on these
             log.debug("could not read today's closed trades", exc_info=True)
             return self._realized[1]
-        self._figures_of = self._figures_of or self._trading_account()
-        self._claim_peak(ours=bool(by_setup) and not elsewhere)
-        # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
-        self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
-                        "pl": round(row["pl"], 2)}
-                       for key, row in sorted(by_setup.items(), key=lambda kv: (-kv[1]["closed"], kv[0]))]
-        self._realized_day = day
-        self._realized = (mono, total)
-        return total
+        with self._figures_lock:
+            ours = self._trading_account() == here
+            if ours:
+                self._claim_peak(ours=bool(by_setup) and not elsewhere)
+                # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
+                self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
+                                "pl": round(row["pl"], 2)}
+                               for key, row in sorted(by_setup.items(), key=lambda kv: (-kv[1]["closed"], kv[0]))]
+                self._realized_day = day
+                self._realized = (mono, total)
+        # orders went to another account while this was read: it is neither's, and the new one's trades are read
+        return total if ours else self._realized_today()
 
     @property
     def stopped_for_the_day(self) -> bool:
@@ -1437,7 +1466,7 @@ class AutoPilot:
         if not self.daily_loss_counts_open or not clock.is_market_open():
             self._open_loss_note = ""
             return 0.0
-        mono = time.monotonic()
+        here, mono = self._follow_account(), time.monotonic()
         if not fresh and mono - self._open_loss[0] < self.OPEN_LOSS_CACHE_S:
             return self._open_loss[1]
         losses = getattr(self.engine, "open_losses_usd", None)
@@ -1450,7 +1479,9 @@ class AutoPilot:
         if note and note != self._open_loss_said:
             self._open_loss_said = note
             log.warning("autopilot's daily loss stop: %s", note)
-        self._open_loss = (mono, value)
+        with self._figures_lock:
+            if self._trading_account() == here:
+                self._open_loss = (mono, value)
         return value
 
     #: seconds the open losses are kept for the status strip, which asks every second or so
@@ -1465,7 +1496,7 @@ class AutoPilot:
         ``rolling_loss_sessions`` sessions, today's included, and none before the session, or the moment, a re-arm set
         (_rolling_from, _rolling_since) - a trade without the time it closed counts. None when it can't be read at all
         - a failed read keeps the last figure read, like today's (_realized_today)."""
-        mono = time.monotonic()
+        here, mono = self._follow_account(), time.monotonic()
         if mono - self._rolling[0] < self.ROLLING_CACHE_S:
             return self._rolling[1]
         read = getattr(getattr(self.engine, "repo", None), "closed_trades_between", None)
@@ -1480,7 +1511,7 @@ class AutoPilot:
                 pass
         if first > today:
             return 0.0
-        venue = getattr(self.engine, "_venue", None)
+        venue = here[0]
         try:
             since = self._rolling_since
             total = sum(float(t.get("realized_pl") or 0.0) for t in read(first, today)
@@ -1489,9 +1520,11 @@ class AutoPilot:
         except Exception:  # noqa: BLE001
             log.debug("could not read the last sessions' closed trades", exc_info=True)
             return self._rolling[1] if self._rolling[0] > float("-inf") else None
-        self._figures_of = self._figures_of or self._trading_account()
-        self._rolling = (mono, total)
-        return total
+        with self._figures_lock:
+            ours = self._trading_account() == here
+            if ours:
+                self._rolling = (mono, total)
+        return total if ours else self._realized_rolling()          # another account since: its trades, read afresh
 
     def rolling_loss_reason(self, equity: float) -> Optional[str]:
         """Why the last sessions' results stop new entries until Autopilot is re-armed, if they do: the trades
@@ -1528,8 +1561,10 @@ class AutoPilot:
         if equity <= 0:
             return None
         realized = self._realized_today()
-        day = self._realized_day                   # read with it
-        peak = self._peaks[self._account_key(self._trading_account())] = max(self._best_today(), day)
+        with self._figures_lock:
+            day = self._realized_day               # read with it - and of the same account, as its best is
+            whose = self._account_key(self._figures_of or self._trading_account())
+            peak = self._peaks[whose] = max(self._peaks.get(whose, 0.0), day)
         if self.max_daily_loss_pct > 0:
             limit = equity * self.max_daily_loss_pct / 100.0
             open_losses = self._open_losses(fresh=True)    # read after the closed trades: never both sides of a close

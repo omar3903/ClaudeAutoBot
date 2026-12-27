@@ -303,6 +303,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self._gateway_down_since: Optional[dt.datetime] = None
         self._gateway_late_on: Optional[dt.date] = None
         self._account: Optional[Account] = None
+        self._account_broker: Optional[BrokerAdapter] = None    # the broker it was read from (account_is_current)
         #: what open_losses_usd couldn't measure as it should on its last reading, in words ("" = nothing)
         self.open_losses_note: str = ""
         self._account_at = 0.0
@@ -2034,10 +2035,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
 
     def _refresh_account(self) -> bool:
         """Read the account; when the broker can't answer, keep the last snapshot - it then reads as
-        stale, so nothing is deleted or closed on its say-so until a fresh one arrives."""
+        stale, so nothing is deleted or closed on its say-so until a fresh one arrives. An answer that comes once
+        orders go to another broker is the account's before, and is let go."""
+        broker = self._broker
         try:
-            if self._broker:
-                self._account = self._broker.get_account()
+            if broker:
+                account = broker.get_account()
+                if broker is not self._broker:
+                    return False
+                self._account, self._account_broker = account, broker
                 self._account_at = time.monotonic()
                 return True
         except Exception as e:  # noqa: BLE001
@@ -2049,6 +2055,11 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             else:
                 log.debug("get_account failed: %s", e)
         return False
+
+    def account_is_current(self) -> bool:
+        """Whether the account snapshot is of the account orders go to now. From a switch until the new account has
+        been read it is the one before's: another equity, and other positions."""
+        return self._account_broker in (None, self._broker)
 
     def _check_arm(self) -> None:
         if self.mode == "paper":
