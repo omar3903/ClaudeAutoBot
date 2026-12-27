@@ -647,6 +647,43 @@ def test_an_error_for_the_candles_isnt_ibkrs_word_that_it_has_none(engine, monke
     assert (t["exit_reason"], t["exit_price"], len(asked)) == ("target", 110.0, 2)
 
 
+def test_the_candles_of_all_the_positions_gone_are_asked_for_in_one_request(engine, monkeypatch):
+    """One request IBKR doesn't answer holds the check up until it times out: never one after another for each."""
+    held = {s: _went(engine, monkeypatch, symbol=s, days_ago=d) for s, d in (("AAA", 4), ("BBB", 4), ("CCC", 30))}
+    older = _opened(engine, "BBB", days_ago=6)                              # two records of one stock
+    for tid, days_ago in ((held["AAA"], 4), (held["BBB"], 4), (held["CCC"], 30), (older, 6)):
+        _rested(engine, tid, "stop", 95.0, days_ago)
+        _rested(engine, tid, "target", 110.0, days_ago)
+    _candles(engine, monkeypatch, (3, 97.0, 104.0), (2, 108.0, 110.5))
+    source, asked = engine.md._source.history_many, []
+
+    def no_answer_for_ccc(requests, con_ids=None, **kw):
+        asked.append(requests)
+        got = source(requests, con_ids, **kw)
+        return adapter.Candles({s: f for s, f in got.items() if s != "CCC"}, failed=set(requests) & {"CCC"})
+
+    monkeypatch.setattr(engine.md._source, "history_many", no_answer_for_ccc)
+    settled = _minutes_pass(engine, checks=2)
+    assert {r["id"]: r["exit_price"] for r in settled} == {held["AAA"]: 110.0, held["BBB"]: 110.0, older: 110.0}
+    [requests] = asked
+    assert {s: bar for s, (bar, _) in requests.items()} == {"AAA": "5 mins", "BBB": "5 mins", "CCC": "1 day"}
+    assert int(requests["BBB"][1].split()[0]) > int(requests["AAA"][1].split()[0])      # as far back as its older one
+    assert engine.repo.get_trade(held["CCC"])["status"] == "OPEN"
+    _minutes_pass(engine, checks=2)
+    assert [sorted(r) for r in asked[1:]] == [["CCC"]]                      # it alone is asked for again
+
+
+def test_two_records_of_a_stock_are_each_judged_on_the_candles_that_reach_back_to_it(engine, monkeypatch):
+    young, old = _went(engine, monkeypatch), _opened(engine, days_ago=30)
+    for tid, days_ago in ((young, 4), (old, 30)):
+        _rested(engine, tid, "stop", 95.0, days_ago)
+        _rested(engine, tid, "target", 110.0, days_ago)
+    asked = _candles(engine, monkeypatch, (3, 97.0, 104.0), (2, 108.0, 110.5))
+    settled = _minutes_pass(engine, checks=4)                               # (a request brings a stock's candles once)
+    assert {r["id"]: r["exit_price"] for r in settled} == {young: 110.0, old: 110.0}
+    assert sorted(bar for requests in asked for bar, _ in requests.values()) == ["1 day", "5 mins"]
+
+
 def test_candles_that_stay_unreadable_leave_it_to_the_stop_after_a_while(engine, monkeypatch):
     tid = _went(engine, monkeypatch)
     _rested(engine, tid, "stop", 95.0)

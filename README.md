@@ -830,9 +830,10 @@ stop's. When both orders are gone and IBKR can't give the candles just then (no
 answer in time, the login is in use elsewhere, or any error but its word that it
 has none for the stock), the record is kept and they are asked for again on the
 next checks; after ten minutes without them it is closed at its stop, and the
-notes say the candles couldn't be read. When neither order can
-have closed it (sold by hand in TWS, say), it is
-closed at the price of its last exit booked — a part taken off earlier — or, with
+notes say the candles couldn't be read. A check asks for the candles of all such
+records in one request, so while IBKR doesn't answer, the account figures wait for
+it once a check (half a minute), however many positions went. When neither order
+can have closed it (sold by hand in TWS, say), it is closed at the price of its last exit booked — a part taken off earlier — or, with
 none, of its entry. An estimate leaves out the exit's fee, and what a gap through
 the stop cost.
 
