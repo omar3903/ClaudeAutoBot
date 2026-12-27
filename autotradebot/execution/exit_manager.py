@@ -531,7 +531,10 @@ class ExitManager:
             if (side == "LONG" and px >= float(target)) or (side == "SHORT" and px <= float(target)):
                 part = self._scale_out(t, managed, entry, sign, risk_ps)
                 if part is not None:
-                    return close("target-1", qty=part[0], after_fill=part[1])
+                    # a time exit due by now takes the whole position: the part may be waiting on the broker, pass
+                    # after pass (Executor._too_soon), and that mustn't hold a day trade past the close
+                    due = self._time_exit(t) if full else None
+                    return close(due) if due else close("target-1", qty=part[0], after_fill=part[1])
                 return close("target")
 
         # --- 2. time / session exits ------------------------------- #

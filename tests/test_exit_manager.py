@@ -658,6 +658,28 @@ def test_the_time_exits_go_out_on_a_pass_with_no_price(monkeypatch):
         assert ex.seen == {"t1": None, "t2": None, "t3": None}     # measured against no price
 
 
+def test_a_first_target_whose_part_waits_on_the_broker_doesnt_hold_up_the_time_exits(monkeypatch):
+    today = dict(timeframe="INTRADAY", entry_time="2026-09-17T14:00:00", session_date="2026-09-17",
+                 target_price=104.0, target2_price=110.0, initial_quantity=10)
+
+    class _PartWaits(FakeExecutor):
+        def close_trade(self, tid, reason="manual", **kw):
+            if reason == "target-1":
+                return {"ok": False, "wait": True, "reason": "waiting to be sure"}
+            return super().close_trade(tid, reason=reason, **kw)
+
+    for at, over, reason in (((2026, 9, 17, 15, 55), {}, "eod-flatten"),
+                             ((2026, 9, 17, 13, 0), {"time_status": "overdue"}, "time-stop")):
+        _at(monkeypatch, *at)
+        repo = FakeRepo([_trade(**today, **over)])
+        ex = _PartWaits(repo)
+        em = ExitManager(repo, ex, quote_fn=lambda s: Quote(symbol=s, bid=105.0, ask=105.0, last=105.0),   # past it
+                         cfg=_day_cfg(flatten_intraday_before_close_min=10, scale_out_pct=50.0),
+                         bus=SimpleNamespace(publish=lambda *a, **k: None))
+        em.run_once()
+        assert ex.closed == [("t1", reason)]
+
+
 def test_what_tick_passes_saw_is_written_before_an_exit_sent_with_no_price(monkeypatch):
     # the trade gets no full pass once its exit is out: the high a tick pass saw and the stop it moved go on the
     # record first, as before an exit a price set off
