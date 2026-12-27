@@ -26,7 +26,7 @@ from autotradebot.engine import TradingEngine
 from autotradebot.persistence.db import session_scope
 from autotradebot.persistence.models_orm import Trade
 from autotradebot.util import clock
-from test_engine import _open
+from test_engine import _open, _play
 from test_ibkr_adapter import FakeIB, FakeSession
 
 FIRST, SECOND = "DU1110001", "DU2220002"
@@ -259,6 +259,55 @@ def test_the_stop_of_another_account_covers_none_of_the_shares_held_here(engine,
     engine.executor._protect_positions()
     assert [(o.tag, o.submitted_qty) for o in orders.sent if o.tag.startswith("stop:")] == [(f"stop:{mine}", 5)]
     assert orders.cancelled == [] and engine.executor.unprotected() == []
+
+
+def test_shares_without_a_record_here_can_be_exited_beside_another_accounts_record(engine, monkeypatch):
+    away = _in_both(engine, monkeypatch)
+    [row] = engine.untracked_positions()
+    assert (row["symbol"], row["qty"], row["recorded"]) == ("AAA", 5.0, 0.0)
+    # the other account's own exit is waiting for the open too: it sells the shares held there
+    orders = Orders(engine, _order("7", f"exit:{away}", 5))
+    r = engine.close_untracked("AAA")
+    assert r["ok"], r["reason"]
+    assert [(o.tag, o.submitted_qty) for o in orders.sent] == [("unwind:AAA", 5)] and orders.cancelled == []
+
+
+def test_an_entry_filled_while_the_app_was_off_is_booked_beside_another_accounts_record(engine, monkeypatch):
+    _in_both(engine, monkeypatch)
+    play = _play("AAA", Side.LONG)
+    engine.repo.record_play(play)
+    tid = engine.executor._book_entry_filled_while_off(engine.repo.get_play(play.id), Side.LONG, 5.0, 100.0, "77")
+    t = engine.repo.get_trade(tid)
+    assert (t["quantity"], t["account"]) == (5.0, "…0002")
+
+
+def test_a_part_filled_stop_is_booked_once_beside_another_accounts_record(engine, monkeypatch):
+    _in_both(engine, monkeypatch, here=7.0)
+    tid = _opened(engine, qty=7)                        # what is left of 10: the stop sold 3 of them, booked since
+    stop = _order("50", f"stop:{tid}", 10, filled_qty=3, avg_fill_price=95.0, stop_price=95.0)
+    engine.executor._book_filled_while_off(engine.repo.get_trade(tid), stop, None)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["quantity"]) == ("OPEN", 7.0)
+
+
+def test_exits_an_earlier_run_left_are_told_apart_by_account(engine, monkeypatch):
+    away = _in_both(engine, monkeypatch)
+    mine = _opened(engine)
+    left = [_order("7", f"exit:{away}", 5), _order("8", f"exit:{mine}", 5), _order("9", f"exit:{mine}", 5)]
+    orders = Orders(engine, *left)
+    adopted = engine.executor.adopt_working_orders()
+    assert [(a["order_id"], a["trade_id"]) for a in adopted] == [("8", mine)]
+    assert orders.cancelled == ["9"]                    # a second copy of this account's; the other's own is left alone
+
+
+def test_a_position_is_exited_beside_the_exit_of_another_account(engine, monkeypatch):
+    away = _in_both(engine, monkeypatch)
+    mine = _opened(engine)
+    orders = Orders(engine, _order("7", f"exit:{away}", 5))
+    monkeypatch.setattr(engine.executor, "_exchange_closed", lambda: None)
+    r = engine.executor.close_trade(mine)
+    assert r["ok"], r["reason"]
+    assert [(o.tag, o.submitted_qty) for o in orders.sent] == [(f"exit:{mine}", 5)] and orders.cancelled == []
 
 
 def test_a_quit_doesnt_wait_for_a_position_of_another_account(engine, monkeypatch):

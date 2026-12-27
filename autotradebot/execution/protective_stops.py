@@ -426,14 +426,12 @@ class ProtectiveStops:
         """Make the broker's resting orders match the trade records: place, resize, move, cancel."""
         if not self.native_stops_on() or getattr(self.broker, "is_connected", True) is False:
             return
-        records = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self.venue]
-        trades = [t for t in records if not t.get("pair_id")]
-        open_ids = {t["id"] for t in trades}
         # one opened in another account than the one connected now rests nothing here - and keeps what rests there: IBKR
         # lists the orders of every account of the login, so its stop stays among the open trades' (open_ids). Nor is it
         # weighed against the shares this account holds (_fit_to_shares)
-        records = [t for t in records if not t.get("other_account")]
-        trades = [t for t in trades if not t.get("other_account")]
+        records, away = self._open_by_account()
+        trades = [t for t in records if not t.get("pair_id")]
+        open_ids = {t["id"] for t in trades + away if not t.get("pair_id")}
         self._cut &= open_ids
         for tid in [k for k in self._cut_said if k not in open_ids]:
             del self._cut_said[tid]
@@ -1457,9 +1455,8 @@ class ProtectiveStops:
         held = self._held_quantity(symbol)
         if held is None or self._broker_resyncing():
             return False                                 # nothing to check a booking against: change nothing
-        recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self.repo.open_trades()
-                       if x["symbol"] == symbol and x["side"] == t["side"]
-                       and (x.get("broker") or "paper") == self.venue)
+        recorded = sum(abs(float(x.get("quantity") or 0.0)) for x in self._open_here()
+                       if x["symbol"] == symbol and x["side"] == t["side"])
         over = recorded - max(0.0, held if long else -held)       # shares on record that the account no longer holds
         for o, tag, qty, price, fee, when in found:
             fresh = self.repo.get_trade(tid)

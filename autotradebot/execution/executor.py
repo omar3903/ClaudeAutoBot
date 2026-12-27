@@ -340,19 +340,34 @@ class Executor(ProtectiveStops):
                     res.status)
         return {"ok": True, "status": res.status or "WORKING", "order_id": res.order_id, "qty": qty}
 
+    def _open_here(self) -> List[Dict[str, Any]]:
+        """The open trades of the account connected now: the ones on this venue, less those opened in another account
+        than the one connected there (``other_account``) - their shares are in that one. Whatever weighs the records
+        against the shares held adds up these. Raises when the records can't be read."""
+        return self._open_by_account()[0]
+
+    def _open_by_account(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """The open trades on this venue: those of the account connected now, and those opened in another one."""
+        here: List[Dict[str, Any]] = []
+        away: List[Dict[str, Any]] = []
+        for t in self.repo.open_trades():
+            if (t.get("broker") or "paper") == self.venue:
+                (away if t.get("other_account") else here).append(t)
+        return here, away
+
     def _held_beyond_records(self, symbol: str, position_side: str, held: Optional[float]) -> Optional[float]:
         """How many of the ``held`` shares of ``symbol`` (signed, _held_quantity) on ``position_side`` are beyond this
-        venue's open records of that side (negative when it holds fewer), or None when the account or the records
+        account's open records of that side (negative when it holds fewer), or None when the account or the records
         can't be read."""
         if held is None:
             return None
         try:
-            trades = self.repo.open_trades()
+            trades = self._open_here()
         except Exception:  # noqa: BLE001 - the database busy, say: not known
             log.debug("could not read the open records before closing shares without one", exc_info=True)
             return None
         recorded = sum(abs(float(t.get("quantity") or 0.0)) for t in trades if t["symbol"] == symbol
-                       and t["side"] == position_side and (t.get("broker") or "paper") == self.venue)
+                       and t["side"] == position_side)
         return (held if position_side == "LONG" else -held) - recorded
 
     def _unwound(self, symbol: str, position_side: str) -> List[str]:
@@ -536,7 +551,8 @@ class Executor(ProtectiveStops):
         An exit is matched to its open trade by its tag, or else by symbol, direction
         and share count. Extra copies of an exit the app itself sent - more shares
         than the open trades hold - are cancelled. An entry is matched to its play by
-        its tag.
+        its tag. The exit of a trade opened in another account - IBKR lists the orders
+        of every account of the login - is left alone.
 
         A broker whose orders can't be listed has told us nothing, not that none are
         working: each order sync tries again until the list comes back.
@@ -554,7 +570,7 @@ class Executor(ProtectiveStops):
             self._adopt_due = False
             if not working:
                 return []
-            trades = [t for t in self.repo.open_trades() if (t.get("broker") or "paper") == self.venue]
+            trades, away = self._open_by_account()
             adopted: List[Dict[str, Any]] = []
             for t in sorted(trades, key=lambda t: t.get("entry_time") or ""):
                 order = _match_exit(t, working, set(self._pending))
@@ -575,7 +591,8 @@ class Executor(ProtectiveStops):
                                                              adopted=True, decided_at=_decided_at(row))
                     adopted.append({"kind": "entry", "symbol": play.symbol, "order_id": order.order_id,
                                     "play_id": play.id, "qty": _remaining(order)})
-            cancelled = self._cancel_extra_exits(working, trades)
+            theirs = {exit_tag(t["id"]) for t in away}
+            cancelled = self._cancel_extra_exits([o for o in working if o.tag not in theirs], trades)
         if adopted or cancelled:
             msg = (f"Following {len(adopted)} order(s) already working at {venue_label(self.venue)}"
                    + (f"; cancelled {len(cancelled)} duplicate exit(s): "
@@ -695,9 +712,8 @@ class Executor(ProtectiveStops):
         held = self._held_quantity(row["symbol"])
         if held is None:
             return None
-        recorded = sum(abs(float(t.get("quantity") or 0.0)) for t in self.repo.open_trades()
-                       if t["symbol"] == row["symbol"] and t["side"] == side.value
-                       and (t.get("broker") or "paper") == self.venue)
+        recorded = sum(abs(float(t.get("quantity") or 0.0)) for t in self._open_here()
+                       if t["symbol"] == row["symbol"] and t["side"] == side.value)
         take = min(qty, (held if side is Side.LONG else -held) - recorded)
         if take <= 1e-9:
             log.warning("an entry for %s (play %s) filled while the app was off, but the account holds none of "
@@ -1157,8 +1173,22 @@ class Executor(ProtectiveStops):
         """Shares of ``symbol`` still to be sold (or bought back: ``side``) by closing orders - the exits followed here,
         and the other orders in ``working`` that may be closing a position: an exit an earlier run left, the close of
         shares without a record, one sent by hand. An exit is capped at the shares held less these, and a stop (sized
-        from its record) rests only where they still cover it (_place_stop)."""
-        return self._exits_left(symbol) + _closing_left(working, symbol, side, skip=set(self._pending))
+        from its record) rests only where they still cover it (_place_stop). The exit of a trade opened in another
+        account is none of them: it sells the shares held there."""
+        skip = set(self._pending) | {o.order_id for o in working if o.symbol == symbol and self._exits_elsewhere(o)}
+        return self._exits_left(symbol) + _closing_left(working, symbol, side, skip=skip)
+
+    def _exits_elsewhere(self, o: OrderResult) -> bool:
+        """Whether ``o`` is the app's exit of a trade opened in another account than the one connected now: IBKR lists
+        the orders of every account of the login. One whose record can't be read is taken for this account's, the
+        cautious way."""
+        if not o.tag.startswith("exit:"):
+            return False
+        try:
+            t = self.repo.get_trade(o.tag[len("exit:"):])
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(t and t.get("other_account"))
 
     # ------------------------------------------------------------------ #
     def sync_open_orders(self, wait: bool = True) -> bool:
