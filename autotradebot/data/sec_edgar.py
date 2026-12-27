@@ -27,8 +27,9 @@ log = logging.getLogger(__name__)
 _TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 _FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 _FACTS_TTL_S = 7 * 86400
+_CACHE_VERSION = 2               # raised when the reading of the facts changes, so files kept from before are read anew
 _TICKERS_TTL_S = 86400
-_ANNUAL_FORMS = ("10-K", "20-F", "40-F")
+_ANNUAL_FORMS = ("10-K",)
 _YEARS = 5
 _STALE_AFTER_DAYS = 550
 
@@ -86,7 +87,8 @@ def annual_series(gaap: Mapping[str, dict], tags: Sequence[str], balance: bool) 
     out: Series = {}
     for tag in tags:
         latest: Dict[dt.date, Tuple[str, float]] = {}
-        for rows in gaap.get(tag, {}).get("units", {}).values():
+        units = gaap.get(tag, {}).get("units", {})
+        for rows in (units.get("USD") or [], units.get("USD/shares") or []):
             for row in rows:
                 if not str(row.get("form", "")).startswith(_ANNUAL_FORMS):
                     continue
@@ -119,13 +121,17 @@ def _sum_known(*xs: float) -> float:
     return sum(known) if known else math.nan
 
 
-def _shares_outstanding(facts: Mapping[str, dict]) -> float:
+def _shares_outstanding(facts: Mapping[str, dict], today: dt.date) -> float:
     """Every share class's count from the latest cover page, added up."""
     rows = facts.get("dei", {}).get("EntityCommonStockSharesOutstanding", {}).get("units", {}).get("shares", [])
     if not rows:
         return math.nan
-    last_filing = max(str(r.get("accn", "")) for r in rows)
-    return float(sum(r["val"] for r in rows if str(r.get("accn", "")) == last_filing))
+    # an accession number starts with its sender's id, so only the filing date says which report is the latest
+    last = max(rows, key=lambda r: (str(r.get("filed", "")), str(r.get("accn", ""))))
+    filed = _date(last.get("filed"))
+    if filed is not None and (today - filed).days > _STALE_AFTER_DAYS:
+        return math.nan                          # no recent count: the stock sits out rather than on an old one
+    return float(sum(r["val"] for r in rows if r.get("accn") == last.get("accn")))
 
 
 def financials_from_facts(symbol: str, facts: Mapping[str, dict], today: dt.date) -> Optional[Financials]:
@@ -154,7 +160,7 @@ def financials_from_facts(symbol: str, facts: Mapping[str, dict], today: dt.date
 
     return Financials(
         symbol=symbol,
-        shares_out=_shares_outstanding(facts),
+        shares_out=_shares_outstanding(facts, today),
         total_debt=_sum_known(long_term, bal["short_term_borrowings"]),
         cash_and_st_investments=_sum_known(bal["cash"], bal["short_term_investments"]),
         minority_interest=_nz(bal["minority_interest"]),
@@ -188,7 +194,8 @@ class SecEdgarFundamentals(FundamentalsProvider):
             return hit[0]
         cik = self._cik(symbol)
         if cik is None:
-            self._write_cache(symbol, None)
+            if self._ciks:                       # SEC's list is here and hasn't the stock - not: the list didn't come
+                self._write_cache(symbol, None)
             return None
         try:
             facts = self._fetch_json(_FACTS_URL.format(cik=cik)).get("facts", {})
@@ -217,12 +224,12 @@ class SecEdgarFundamentals(FundamentalsProvider):
             doc = json.loads(self._cache_path(symbol).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if time.time() - float(doc.get("fetched_at", 0)) > _FACTS_TTL_S:
+        if doc.get("version") != _CACHE_VERSION or time.time() - float(doc.get("fetched_at", 0)) > _FACTS_TTL_S:
             return None
         data = doc.get("financials")
         return (Financials(**data) if data else None,)
 
     def _write_cache(self, symbol: str, fin: Optional[Financials]) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        doc = {"fetched_at": time.time(), "financials": dataclasses.asdict(fin) if fin else None}
+        doc = {"version": _CACHE_VERSION, "fetched_at": time.time(), "financials": dataclasses.asdict(fin) if fin else None}
         self._cache_path(symbol).write_text(json.dumps(doc), encoding="utf-8")

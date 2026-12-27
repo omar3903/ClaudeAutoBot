@@ -29,7 +29,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import pandas as pd
 
@@ -118,6 +118,7 @@ class Scanner:
         self.listings = listings
         self.fundamentals = fundamentals
         self.watchlist_dir = watchlist_dir
+        self._swing_seen: Set[str] = set()       # the stocks whose swing setups ran on the last closes this session
         self._watchlist_lock = threading.Lock()
         self.watchlist: Optional[DayWatchlist] = DayWatchlist.load_latest(watchlist_dir)
         self.filters = TradeFilters()
@@ -245,8 +246,10 @@ class Scanner:
                                              evidence_weights=self.evidence_weights,
                                              records=self.strategy_records, benchmark=self._benchmark(False),
                                              failures=result.strategy_errors)
-            result.plays += self._signal_plays(swing, {m.symbol for m in ranked[:self.SWING_LEADERS]},
-                                               result.run_id, result.strategy_errors)[0]
+            leaders = {m.symbol for m in ranked[:self.SWING_LEADERS]} if swing else set()
+            extra, looked_at = self._signal_plays(swing, leaders, result.run_id, result.strategy_errors)
+            result.plays += extra
+            self._swing_seen = leaders | set(looked_at)
         with self._timed(result, "valuation_setups"):
             valuation = [s for s in strategies if swing_on and s.kind is StrategyKind.FUNDAMENTAL]
             if valuation:
@@ -344,7 +347,8 @@ class Scanner:
             intraday = self.md.intraday(symbols, self.con_ids(symbols))
         daily = self.md.daily(symbols)
         benchmark = self._benchmark(True)
-        result.universe_size, result.scanned, result.symbols = len(symbols), len(intraday), symbols
+        result.universe_size, result.scanned = len(symbols), len(intraday)
+        result.symbols = [s for s in symbols if s in intraday and s in daily]    # the others keep their plays
 
         market_open = clock.is_market_open()
         active = [s for s in strategies if s.kind is StrategyKind.TECHNICAL and s.timeframe.value in filters.timeframes
@@ -365,10 +369,12 @@ class Scanner:
                 result.plays += plays
                 if activity is not None:
                     heat[symbol] = activity.heat + (_PLAY_BONUS if plays else 0.0)
-            extra, looked_at = self._signal_plays([s for s in active if s.timeframe is Timeframe.SWING], set(symbols),
-                                                  result.run_id, result.strategy_errors)
+            # once a session each, on the daily candles: from then on the re-check of the board and the wide scan
+            # read them at today's prices. They aren't among result.symbols: no day setup was run on them here
+            extra, looked_at = self._signal_plays([s for s in active if s.timeframe is Timeframe.SWING],
+                                                  set(symbols) | self._swing_seen, result.run_id, result.strategy_errors)
             result.plays += extra
-            result.symbols = symbols + looked_at
+            self._swing_seen |= set(looked_at)
         with self._watchlist_lock:
             if not fast:
                 result.decisions = wl.apply_cycle(heat, picks, cfg.kept_per_sector)

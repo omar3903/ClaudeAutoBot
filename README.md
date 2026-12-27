@@ -2304,9 +2304,10 @@ Also: `gap_reversion` and `earnings_drift` (see [What the books taught it](#what
 | `valuation_football_field` | Ch. 12 | overlay 52-week range + comps range + both DCF ranges into one band. Below the band ⇒ long; above ⇒ short. |
 
 Financial statements come from each company's **SEC EDGAR** XBRL filings — the
-last five fiscal years of annual (10-K / 20-F / 40-F) figures, with restatements
-taking precedence, cached for a week. Companies that don't file US-GAAP figures
-(most foreign ADRs file IFRS) aren't covered, so their valuation setups sit out.
+last five fiscal years of annual (10-K) figures in US dollars, with restatements
+taking precedence, cached for a week. Companies that report another way (foreign
+ones on 20-F or 40-F, where one share here may stand for several there) aren't
+covered, so their valuation setups sit out.
 
 ---
 
