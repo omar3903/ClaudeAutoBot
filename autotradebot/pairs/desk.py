@@ -7,7 +7,9 @@ How it stays safe:
 
 - both legs are market orders, in the regular session only, sent one straight after the
   other. If the second can't be sent, doesn't fill, or both haven't filled within two
-  minutes, whatever did fill is closed again: a pair is never left half on;
+  minutes, whatever did fill is closed again: a pair is never left half on. One the app was
+  still entering when it stopped is judged at the next start, once its orders have been
+  looked for at the broker;
 - the legs carry no stop or target of their own, so the regular exit manager leaves them
   alone. The desk closes both together: back at the mean, at the stop, at the time stop -
   and at once, any time of day, when the pair has lost ``emergency_loss_r`` times its
@@ -73,6 +75,7 @@ class PairDesk:
         self.refreshed_for: Optional[str] = None
         self._legs: Dict[str, Tuple[Play, Play]] = {}
         self._entering_at: Dict[str, float] = {}
+        self._left_at: Dict[str, float] = {}    # an earlier run's pair -> when its legs were found still working
         self._exit_sent_at: Dict[str, float] = {}
         self._lock = threading.RLock()
         self._load()
@@ -197,10 +200,23 @@ class PairDesk:
                          f"spread was at z {z:+.2f}. Planned risk ${size.dollar_risk:,.0f}.")}
 
     def sync(self, executor) -> None:
-        """Turn entering pairs into open ones once both legs have filled - or unwind them."""
+        """Turn entering pairs into open ones once both legs have filled - or unwind them.
+
+        One an earlier run was still entering - or this one, when the broker has been connected afresh since - waits
+        until the executor has looked for its legs: it takes over the ones still working, and books the ones that filled
+        meanwhile (Executor.looking_for_entries). Judged before that, a leg the broker holds would look like one that
+        never filled: the other would be sold, and that one left behind with no record. Legs found still working then
+        get the same two minutes. A pair whose legs are on another venue than the orders go to now, or in another
+        account, waits as it is until that one is connected again: nothing of it can be looked for or closed here."""
+        away = self._away()
         for rec in self.repo.pair_trades(statuses=["ENTERING"]):
             pid = rec["id"]
-            legs = {t["symbol"]: t for t in self.repo.trades_for_pair(pid)}
+            if rec["venue"] != executor.venue or pid in away:
+                continue
+            with executor.lock:         # in one go: no order sync takes a leg over, books it or lets it go in between
+                looking = executor.looking_for_entries(_as_dt(rec["created_at"]))
+                working = [w["play_id"] for w in executor.working_entries() if w["pair_id"] == pid]
+                legs = {t["symbol"]: t for t in self.repo.trades_for_pair(pid)}
             first, second = legs.get(rec["first"]), legs.get(rec["second"])
             if first and second and first["status"] == "OPEN" and second["status"] == "OPEN":
                 self.repo.update_pair_trade(
@@ -211,14 +227,18 @@ class PairDesk:
                 self.bus.publish("pairs.opened", pair_trade_id=pid, pair=rec["pair"])
                 log.info("pair %s on: %s", pid, rec["pair"])
                 continue
+            if looking:
+                continue
             plays = self._legs.get(pid)
             failed = plays is not None and any(p.status in (PlayStatus.CANCELED, PlayStatus.ERROR) for p in plays)
-            stale = time.monotonic() - self._entering_at.get(pid, float("-inf")) > ENTRY_TIMEOUT_S
+            since = self._entering_at.get(pid)
+            if since is None:           # an earlier run's: with none of its legs working, nothing more will fill
+                since = self._left_at.setdefault(pid, time.monotonic()) if working else float("-inf")
+            stale = time.monotonic() - since > ENTRY_TIMEOUT_S
             if not (failed or stale):
                 continue
-            for p in plays or ():
-                if not p.trade_id:
-                    executor.cancel_entries_for(p.id)
+            for play_id in working:
+                executor.cancel_entries_for(play_id)
             for t in (first, second):
                 if t and t["status"] == "OPEN":
                     executor.close_trade(t["id"], reason="pair-unwind")
@@ -383,6 +403,7 @@ class PairDesk:
         with self._lock:
             self._legs.pop(pid, None)
             self._entering_at.pop(pid, None)
+            self._left_at.pop(pid, None)
 
     # ------------------------------------------------------------------ what the dashboard shows
     def trade_rows(self, prices: Mapping[str, float], closes: Closes, statuses: List[str] = ACTIVE,

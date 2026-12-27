@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from autotradebot.brokers.base import OrderOutcomeUnknown, OrderRejected
+from autotradebot.brokers.base import BrokerError, OrderOutcomeUnknown, OrderRejected
 from autotradebot.brokers.paper_adapter import PaperBroker
 from autotradebot.config import PairsCfg
 from autotradebot.core.enums import Side
@@ -314,6 +314,119 @@ def test_legs_taken_over_still_working_are_booked_as_legs_of_their_pair_when_the
     s.executor.sync_open_orders()
     legs = _legs(repo, s.pid)
     assert sorted(legs) == ["PRC", "PRD"] and all(t["stop_price"] is None for t in legs.values())
+
+
+def _passes(s, n=3):
+    """The app's own passes: the order sync, then the desk's."""
+    for _ in range(n):
+        s.executor.sync_open_orders()
+        s.desk.sync(s.executor)
+        s.desk.manage(s.executor, s.prices, s.frames.get, in_window=False)
+
+
+@pytest.mark.parametrize("booked", [(), ("PSA",)])
+def test_a_pair_whose_legs_filled_while_the_app_was_off_is_on_once_they_are_booked(setup, repo, tmp_path, booked):
+    s = _left_entering(setup, "PSA", "PSB")
+    s.broker.let(*booked)
+    s.executor.sync_open_orders()                                                # what the app heard before it stopped
+    s.broker.let("PSA", "PSB")
+    _restart(s, repo, tmp_path)
+    for _ in range(3):                                                           # the desk's pass comes round first
+        s.desk.sync(s.executor)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == []
+    _passes(s)
+    rec, legs = _record(repo, s.pid), _legs(repo, s.pid)
+    assert rec["status"] == "OPEN" and s.broker.exits() == []
+    assert (rec["trade_first_id"], rec["trade_second_id"]) == (legs["PSA"]["id"], legs["PSB"]["id"])
+    assert (rec["qty_first"], rec["qty_second"]) == (_held(s, "PSA"), -_held(s, "PSB"))
+
+
+def test_a_pair_waits_for_as_long_as_what_filled_while_the_app_was_off_cant_be_read(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSC", "PSD")
+    s.broker.let("PSC")
+    s.executor.sync_open_orders()
+    s.broker.let("PSD")
+    _restart(s, repo, tmp_path)
+    read = s.broker.get_fills
+
+    def unread(*args, **kwargs):
+        raise BrokerError("no answer in time")
+
+    monkeypatch.setattr(s.broker, "get_fills", unread)
+    monkeypatch.setattr(s.executor, "ENTRY_LOOK_RETRY_S", 0.0)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and _held(s, "PSC") > 0 and s.broker.exits() == []
+    monkeypatch.setattr(s.broker, "get_fills", read)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+@pytest.mark.parametrize("gone, held", [("PSE", "PSF"), ("PSF", "PSE")])
+def test_what_filled_is_closed_when_the_other_leg_ended_while_the_app_was_off(setup, repo, tmp_path, gone, held):
+    s = _left_entering(setup, "PSE", "PSF")
+    s.broker.let(held)
+    for o in s.broker.list_orders("WORKING"):
+        s.broker.cancel_order(o.order_id)
+    _restart(s, repo, tmp_path)
+    assert abs(_held(s, held)) > 0
+    _passes(s)
+    [leg] = repo.trades_for_pair(s.pid)
+    assert (leg["symbol"], leg["status"], leg["exit_reason"]) == (held, "CLOSED", "pair-unwind")
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, held) == _held(s, gone) == 0
+
+
+def test_a_leg_still_working_at_the_start_gets_its_time_to_fill(setup, repo, tmp_path):
+    s = _left_entering(setup, "PSG", "PSH")
+    s.broker.let("PSG")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "ENTERING" and s.broker.exits() == [] and _held(s, "PSG") > 0
+    s.broker.let("PSH")
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_leg_still_working_after_that_time_is_called_off_and_the_other_closed(setup, repo, tmp_path, monkeypatch):
+    s = _left_entering(setup, "PSI", "PSJ")
+    s.broker.let("PSJ")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    monkeypatch.setattr(desk_module, "ENTRY_TIMEOUT_S", -1.0)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "FAILED" and _held(s, "PSI") == _held(s, "PSJ") == 0
+    assert s.broker.list_orders("WORKING") == [] and s.executor.working_entries() == []
+
+
+def test_a_pair_being_entered_as_the_connection_is_made_again_waits_for_its_legs_too(setup, repo, monkeypatch):
+    s = _left_entering(setup, "PSK", "PSL")
+    s.broker.let("PSK", "PSL")                                                   # filled as the connection was lost
+    s.executor.rebind(s.broker, venue=VENUE)                                     # what was followed is let go
+    monkeypatch.setattr(desk_module, "ENTRY_TIMEOUT_S", -1.0)                    # its time is up meanwhile
+    s.desk.sync(s.executor)
+    assert _record(repo, s.pid)["status"] == "ENTERING"
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
+
+
+def test_a_pair_left_half_entered_elsewhere_waits_for_its_venue_and_its_account(setup, repo, tmp_path, monkeypatch):
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    s = _left_entering(setup, "PSM", "PSN")
+    s.broker.let("PSM")
+    s.executor.sync_open_orders()                                                # one leg booked, in that account
+    other = _WaitingBroker(s.prices)
+    other.connect()
+    desk = PairDesk(repo, PairsCfg(), tmp_path / "none.json", bus=SILENT)
+    for venue, account in (("another-venue", "DU1110001"), (VENUE, "DU2220002")):
+        monkeypatch.setitem(repo.accounts, VENUE, account)
+        executor = Executor(other, repo, EXECUTION, bus=SILENT, venue=venue)
+        executor.sync_open_orders()
+        desk.sync(executor)
+        assert _record(repo, s.pid)["status"] == "ENTERING" and other.exits() == []
+    monkeypatch.setitem(repo.accounts, VENUE, "DU1110001")
+    s.broker.let("PSN")
+    _restart(s, repo, tmp_path)
+    _passes(s)
+    assert _record(repo, s.pid)["status"] == "OPEN" and s.broker.exits() == []
 
 
 def test_an_error_after_a_leg_filled_leaves_no_shares_behind(setup, repo, monkeypatch):
