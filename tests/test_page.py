@@ -170,3 +170,17 @@ def test_the_amount_the_capital_dialog_suggests_can_be_saved(page):
     """)
     assert out["suggested"] == ["1234567", "1234567"]
     assert out["sent"] == [1234567, 1234567] and not any("more than the account" in t for t in out["toasts"])
+
+
+# ---- another IBKR account than the one connected ------------------------------------------------- #
+def test_the_pl_summary_names_the_other_ibkr_accounts_row_by_its_last_characters(page):
+    out = page("""
+        const { S } = await load("state.js"), { loadStats } = await load("blotter.js");
+        S.state = { mode: "paper", venue: { trading_on: "ibkr-paper" } };
+        const made = total => ({ n_closed: 1, realized_total: total, win_rate: 0, expectancy: total });
+        answers["/api/pnl"] = { realized_today: 5, realized_week: 5,
+          by_venue: { "ibkr-paper": made(5), "ibkr-paper …0001": made(-50), "paper": made(1) } };
+        await loadStats();
+        return [...el("#tab-stats").innerHTML.matchAll(/<tr><td>(.*?)<\/td>/g)].map(m => m[1].replace(/<[^>]*>/g, ""));
+    """)
+    assert out[:3] == ["IBKR paper · orders go here now", "IBKR paper …0001", "simulator"]

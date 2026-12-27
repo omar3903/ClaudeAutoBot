@@ -373,6 +373,52 @@ def test_the_account_id_leaves_the_records_only_masked(engine, monkeypatch, capl
         assert FIRST not in text and SECOND not in text
 
 
+# ---------------------------------------------------------------- what each account's closed trades made
+def _made_in_both(engine, monkeypatch, first=90.0, second=101.0):
+    """A day trade of 5 closed today in the first account (50 lost) and one in the second (5 made), connected now."""
+    for symbol, price, account in (("AAA", first, FIRST), ("BBB", second, SECOND)):
+        if engine._broker.account_id != account:
+            _log_in(engine, monkeypatch, account)
+        tid = _opened(engine, symbol, days_ago=0)
+        with session_scope() as s:
+            s.get(Trade, tid).timeframe = "INTRADAY"
+        engine.repo.close_trade(tid, price)
+
+
+def test_the_loss_stops_and_pl_today_count_only_the_connected_accounts_trades(engine, monkeypatch):
+    _made_in_both(engine, monkeypatch)
+    ap, pl = engine.autopilot, engine.pnl_summary()
+    ap._realized = ap._rolling = (float("-inf"), 0.0)                       # due to be read afresh
+    assert (ap._realized_today(), ap._realized_day, ap._realized_rolling()) == (5.0, 5.0, 5.0)
+    assert [(row["closed"], row["pl"]) for row in ap.status()["today"]] == [(1, 5.0)]
+    assert (pl["realized_today"], pl["realized_week"], pl["by_type"]["INTRADAY"]["closed"]) == (5.0, 5.0, 1)
+    # the other account's stand beside it, by themselves
+    assert {k: v["realized_total"] for k, v in pl["by_venue"].items()} == {"ibkr-paper": 5.0, "ibkr-paper …0001": -50.0}
+
+    _log_in(engine, monkeypatch, FIRST)
+    pl = engine.pnl_summary()
+    assert (ap._realized_today(), pl["realized_today"], ap._realized_rolling()) == (-50.0, -50.0, -50.0)
+
+
+def test_a_closed_trade_with_no_account_on_record_counts_as_the_connected_ones(engine, monkeypatch):
+    _made_in_both(engine, monkeypatch)
+    with session_scope() as s:
+        s.query(Trade).filter(Trade.symbol == "AAA").one().account = None
+    pl = engine.pnl_summary()
+    assert pl["realized_today"] == -45.0 and list(pl["by_venue"]) == ["ibkr-paper"]
+
+
+def test_the_day_trade_count_is_the_connected_accounts(engine, monkeypatch):
+    _made_in_both(engine, monkeypatch)
+    assert engine.repo.count_day_trades(5, venue="ibkr-paper") == 1         # the rule is counted per account
+    held = _opened(engine, "CCC", days_ago=0)                               # a day trade once today's session ends
+    with session_scope() as s:
+        s.get(Trade, held).timeframe = "INTRADAY"
+    assert engine.repo.count_day_trades(5, venue="ibkr-paper") == 2
+    _log_in(engine, monkeypatch, FIRST)
+    assert engine.repo.count_day_trades(5, venue="ibkr-paper") == 1
+
+
 # ---------------------------------------------------------------- a position that went while the app was off
 def _ago(days, minutes=0):
     return dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days) + dt.timedelta(minutes=minutes)

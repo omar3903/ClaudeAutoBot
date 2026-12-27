@@ -887,7 +887,7 @@ class AutoPilot:
             return "a quarter of the usual risk"
 
     def _today_by_setup(self) -> List[Dict[str, Any]]:
-        """Today's closed trades on the venue Autopilot trades on, by setup - taken by hand or by
+        """Today's closed trades on the account Autopilot trades on, by setup - taken by hand or by
         Autopilot: how many closed, how many won, their R and their P/L. Read with the realized P/L of the
         day, so once every REALIZED_CACHE_S."""
         self._realized_today()
@@ -1353,11 +1353,11 @@ class AutoPilot:
     REALIZED_CACHE_S = 20.0
 
     def _realized_today(self) -> float:
-        """Realized P/L of the trades closed this session on the venue Autopilot trades on, by
-        hand or by Autopilot - they drain the same account. The same read tallies them by setup for
-        the status strip (_today_by_setup); a pair's legs count in the P/L but not in the tally, where
-        two legs with no stop of their own would read as two trades without an R. The day trades' part
-        of the P/L is kept beside it (_realized_day), for the give-back rule."""
+        """Realized P/L of the trades closed this session on the account Autopilot trades on, by hand or by Autopilot -
+        they drain the same account, and those of another IBKR account (``other_account``) don't. The same read tallies
+        them by setup for the status strip (_today_by_setup); a pair's legs count in the P/L but not in the tally,
+        where two legs with no stop of their own would read as two trades without an R. The day trades' part of the P/L
+        is kept beside it (_realized_day), for the give-back rule."""
         mono = time.monotonic()
         if mono - self._realized[0] < self.REALIZED_CACHE_S:
             return self._realized[1]
@@ -1365,7 +1365,8 @@ class AutoPilot:
         total, day, by_setup = 0.0, 0.0, {}
         try:
             for t in self.engine.repo.trades_on(clock.session_date()):
-                if t.get("status") == "CLOSED" and (not venue or (t.get("broker") or "paper") == venue):
+                if (t.get("status") == "CLOSED" and not t.get("other_account")
+                        and (not venue or (t.get("broker") or "paper") == venue)):
                     pl = float(t.get("realized_pl") or 0.0)
                     total += pl
                     if t.get("pair_id"):
@@ -1430,11 +1431,11 @@ class AutoPilot:
     ROLLING_CACHE_S = 60.0
 
     def _realized_rolling(self) -> Optional[float]:
-        """Realized P/L of the trades closed over the sessions the several-session stop counts, on the venue
-        Autopilot trades on, taken by hand or by Autopilot: the last ``rolling_loss_sessions`` sessions, today's
-        included, and none before the session, or the moment, a re-arm set (_rolling_from, _rolling_since) - a trade
-        without the time it closed counts. None when it can't be read at all -
-        a failed read keeps the last figure read, like today's (_realized_today)."""
+        """Realized P/L of the trades closed over the sessions the several-session stop counts, on the account
+        Autopilot trades on (none of another IBKR account's), taken by hand or by Autopilot: the last
+        ``rolling_loss_sessions`` sessions, today's included, and none before the session, or the moment, a re-arm set
+        (_rolling_from, _rolling_since) - a trade without the time it closed counts. None when it can't be read at all
+        - a failed read keeps the last figure read, like today's (_realized_today)."""
         mono = time.monotonic()
         if mono - self._rolling[0] < self.ROLLING_CACHE_S:
             return self._rolling[1]
@@ -1454,7 +1455,7 @@ class AutoPilot:
         try:
             since = self._rolling_since
             total = sum(float(t.get("realized_pl") or 0.0) for t in read(first, today)
-                        if (not venue or (t.get("broker") or "paper") == venue)
+                        if (not venue or (t.get("broker") or "paper") == venue) and not t.get("other_account")
                         and (since is None or (_moment(t.get("exit_time")) or since) >= since))
         except Exception:  # noqa: BLE001
             log.debug("could not read the last sessions' closed trades", exc_info=True)

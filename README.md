@@ -869,7 +869,11 @@ on the account orders go to now (the simulator, the IBKR paper account or the
 live one). The summary's other figures — the closed trades by type and the
 records left out of statistics among them — are that account's own trades too,
 with the other accounts listed beside it: the simulator's trades and a broker's
-were never the same money, so they are never added together.
+were never the same money, so they are never added together. Nor are those of two
+IBKR accounts of one kind: the figures are the connected one's (a trade with no
+account on record counts as its own), and the other is listed by its last four
+characters. The day-trade count and Autopilot's loss stops leave its trades out
+the same way.
 
 ### Results — what the trading really made
 

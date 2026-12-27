@@ -199,7 +199,7 @@ def play_to_dict(p: PlayLog) -> Dict[str, Any]:
 class Repository:
     def __init__(self) -> None:
         #: the account orders go to on each venue (the engine sets it as it connects one): stamped on the trades opened
-        #: there, and what open_trades holds a record's own account against. Whole ids - they never leave here
+        #: there, and what a record's own account is held against (_elsewhere). Whole ids - they never leave here
         self.accounts: Dict[str, str] = {}
 
     # -------------------------------------------------------------- #
@@ -674,11 +674,13 @@ class Repository:
         the session they were entered, or a part sold then), the open ones with a part sold on the session they were
         entered - a day trade already, whatever becomes of the rest - and the open day trades entered today, which
         the session's end will make one. A trade counts once, however many parts it left in. ``venue``: only the
-        trades booked there - the rule is counted per account, and the simulator's or the paper account's trades
-        say nothing about the live one's."""
+        trades booked there, and none opened in another account than the one connected there - the rule is counted
+        per account, and the simulator's or the paper account's trades say nothing about the live one's."""
         today = clock.session_date()
         lo = clock.last_n_sessions(today, lookback_sessions)[0]
-        here = _at_venue(venue)
+        here, account = _at_venue(venue), self.accounts.get(venue)
+        if account:
+            here += (or_(Trade.account.is_(None), Trade.account == account),)       # as _elsewhere has it
         with session_scope() as s:
             closed = s.execute(
                 select(func.count()).select_from(Trade)
@@ -752,16 +754,16 @@ class Repository:
     # -------------------------------------------------------------- #
     def closed_trades_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Trades closed during the New York sessions ``first`` .. ``last``, oldest first, each
-        with the play it came from - its evidence holds what the trade was taken on - and its exit
-        fills averaged (exit_avg_price, exit_parts)."""
+        with the play it came from - its evidence holds what the trade was taken on - its exit
+        fills averaged (exit_avg_price, exit_parts), and ``other_account`` (_elsewhere)."""
         start, end = _session_bounds(first, last)
         with session_scope() as s:
             rows = s.execute(select(Trade, PlayLog).outerjoin(PlayLog, Trade.play_id == PlayLog.id)
                              .where(Trade.status == "CLOSED", Trade.exit_time >= start, Trade.exit_time < end)
                              .order_by(Trade.exit_time)).all()
             exits = _exit_fills(s, [t.id for t, _ in rows])
-            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "play": play_to_dict(p) if p is not None else None}
-                    for t, p in rows]
+            return [{**trade_to_dict(t), **exits.get(t.id, NO_EXITS), "other_account": self._elsewhere(t),
+                     "play": play_to_dict(p) if p is not None else None} for t, p in rows]
 
     def trades_opened_between(self, first: dt.date, last: dt.date) -> List[Dict[str, Any]]:
         """Trades opened during the New York sessions ``first`` .. ``last`` - still open or closed
@@ -806,13 +808,14 @@ class Repository:
         return float(value) if value is not None and float(value) > 0 else None
 
     def trades_on(self, day: dt.date) -> List[Dict[str, Any]]:
-        """Trades opened or closed during the New York session ``day``, oldest first."""
+        """Trades opened or closed during the New York session ``day``, oldest first, each with ``other_account``:
+        whether it was opened in another account than the one connected on its venue now (_elsewhere)."""
         start, end = _session_bounds(day, day)
         with session_scope() as s:
             rows = s.execute(select(Trade).where(or_(and_(Trade.entry_time >= start, Trade.entry_time < end),
                                                      and_(Trade.exit_time >= start, Trade.exit_time < end)))
                              .order_by(Trade.entry_time)).scalars().all()
-            return [trade_to_dict(t) for t in rows]
+            return [{**trade_to_dict(t), "other_account": self._elsewhere(t)} for t in rows]
 
     def plays_on(self, day: dt.date, limit: int = 5000) -> List[Dict[str, Any]]:
         """The plays recorded during the New York session ``day``, oldest first, each with when the scan that
@@ -934,13 +937,15 @@ class Repository:
     #  P/L analytics                                                #
     # -------------------------------------------------------------- #
     def pnl_summary(self, venue: Optional[str] = None) -> Dict[str, Any]:
-        """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in
-        the last five, by when they closed - a swing trade entered last week and closed today is today's - and with
-        ``venue`` only those booked there, the account orders go to now: the account's money, so every record counts
-        there. The rest are statistics over the closed trades but the ones marked as left out of them
-        (Trade.excluded), which ``left_out`` counts apart: the figures at the top are every account's together,
-        ``by_venue`` has them for each account by itself, and ``by_type`` and ``left_out`` are, like today's P/L,
-        only of the trades booked at ``venue`` when it is given - they are shown under that account's figures."""
+        """The closed trades' P/L figures. realized_today / realized_week are the trades closed this session and in the
+        last five, by when they closed - a swing trade entered last week and closed today is today's - and with
+        ``venue`` only those booked there, in the account orders go to now (none opened in another one, _elsewhere):
+        the account's money, so every record counts there. The rest are statistics over the closed trades but the ones
+        marked as left out of them (Trade.excluded), which ``left_out`` counts apart: the figures at the top are every
+        account's together, ``by_venue`` has them for each account by itself - by its venue, followed by the last
+        characters of the account for one that isn't the one connected there now - and ``by_type`` and ``left_out``
+        are, like today's P/L, only of the trades of the account at ``venue`` when it is given: they are shown under
+        its figures."""
         today = clock.session_date()
         wk = clock.last_n_sessions(today, 5)[0]
         # a session runs to the next one's day: a close booked on a weekend or a holiday belongs to the session
@@ -953,7 +958,7 @@ class Repository:
                                                                    Trade.pair_id.is_not(None))).scalars().all())
 
         def asked_for(t: Trade) -> bool:
-            return not venue or (t.broker or SIMULATOR) == venue
+            return not venue or ((t.broker or SIMULATOR) == venue and not self._elsewhere(t))
 
         closed = [t for t in every if not t.excluded]
         left_out = [float(t.realized_pl) for t in every if t.excluded and t.realized_pl is not None and asked_for(t)]
@@ -962,7 +967,8 @@ class Repository:
         at_venue: Dict[str, List[float]] = {}
         for t in closed:
             if t.realized_pl is not None:
-                at_venue.setdefault(t.broker or SIMULATOR, []).append(float(t.realized_pl))
+                key = (t.broker or SIMULATOR) + (f" {mask(t.account)}" if self._elsewhere(t) else "")
+                at_venue.setdefault(key, []).append(float(t.realized_pl))
         # closed trades that made or lost money, by type: a pair is one trade - its legs' P/L together, once both
         # are closed
         by_type = {k: {"closed": 0, "profit": 0, "loss": 0, "even": 0} for k in ("INTRADAY", "SWING", "PAIRS")}

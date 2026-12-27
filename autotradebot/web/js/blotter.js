@@ -404,13 +404,19 @@ export async function loadStats() {
 }
 
 /* Every account's closed trades, each by itself: the built-in simulator's and a broker's were never the same
-   money, so they aren't added up. */
+   money, so they aren't added up. Another IBKR account than the one connected comes as its platform and its last
+   characters ("ibkr-paper …0001"). */
+const accountLabel = key => {
+  const [venue, ...account] = key.split(" ");
+  return [VENUE_SHORT[venue] || venue, ...account].join(" ");
+};
+
 function byVenueHTML(bv, here) {
   const rows = Object.entries(bv || {});
   if (rows.length < 2) return "";
   return `<table><thead><tr><th>Closed trades by account</th><th class="num">Closed</th><th class="num">Realized</th>
     <th class="num">Win rate</th><th class="num">Expectancy / trade</th></tr></thead><tbody>${rows.map(([venue, r]) =>
-    `<tr><td>${escapeHtml(VENUE_SHORT[venue] || venue)}${venue === here ? ` <span class="muted">· orders go here now</span>` : ""}</td>
+    `<tr><td>${escapeHtml(accountLabel(venue))}${venue === here ? ` <span class="muted">· orders go here now</span>` : ""}</td>
       <td class="num">${r.n_closed}</td><td class="num ${r.realized_total >= 0 ? "pl-pos" : "pl-neg"}">${usd(r.realized_total)}</td>
       <td class="num">${num(r.win_rate, 1)}%</td><td class="num">${usd(r.expectancy)}</td></tr>`).join("")}</tbody></table>`;
 }
