@@ -830,6 +830,13 @@ def build_review(day: dt.date, *, trades: Sequence[Mapping[str, Any]], plays: Se
     strategies = strategy_table(live_records(rolling), replay_records, evidence, titles)
     fills = execution_quality(rolling, settings.slippage_bps + settings.commission_bps)
     notes = lessons(day_stats, mistakes, shadows, strategies, regime, titles, breakeven_at_r)
+    refused = [(str(r.get("at")), p["symbol"], r.get("reason")) for p in plays
+               if (r := (p.get("evidence") or {}).get("autopilot_refused")) and p.get("id") not in booked]
+    if refused:
+        _, symbol, reason = max(refused, key=lambda row: row[0])
+        many = "1 play" if len(refused) == 1 else f"{len(refused)} plays"
+        notes.append(f"{many} passed Autopilot's checks and got no order: refused at the last look before it. "
+                     f"The last, {symbol}: {reason}.")
     if fills.get("latency_note"):
         notes.append(fills["latency_note"])
     if entered:

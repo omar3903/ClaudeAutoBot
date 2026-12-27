@@ -969,8 +969,10 @@ record goes with the connected one.
   and the **dollars a session**. An average R counts every trade alike; when
   the size differs from trade to trade the two can point opposite ways, and the
   R per dollar risked is the one the account felt. The dollars a session are
-  over the sessions that had one of the setup's trades closing, here, in the
-  session's report and in the replay's line in the Strategies panel alike.
+  over the sessions that had one of the setup's trades closing, here and in the
+  session's report. The replay's line in the Strategies panel gives dollars a
+  trade instead: it takes every signal on every stock at once, far more than the
+  account could hold, so its total is no day's result.
 * The account's value is the app's own reading of it. An account kept in
   another currency moves with the exchange rate too, so it is the base for the
   percentage and not a check on the trades' P/L.
@@ -1540,7 +1542,10 @@ chase) or the broker - gets the faded robot with the refusal, and a note in
 **Autopilot notes**; it isn't tried again that day unless a setting changes (one
 refused only for want of room under the open-risk ceiling is tried on each pass
 until room frees, and so is one that met an unread account, a missing exchange
-rate or IB Gateway gone for a moment). The
+rate or IB Gateway gone for a moment; one whose price couldn't be read is asked
+about again after a minute). The status strip counts the day's refused tries and
+gives the last one's reason, and the session's report says how many there were.
+The
 refusal is logged too, and kept on the play's row (`evidence.autopilot_refused`)
 with the play's confidence, reward:risk, confirmations and noise flags then.
 
@@ -1877,8 +1882,9 @@ is tested on simulated series whose answer is known.
   play's expected value, and so its score and the `low_expected_value` flag.
   The replay never uses them, so it can't flatter itself.
 * **Mid-day size** — a day trade sized between 12 and 3 pm ET risks
-  `risk.midday_size_pct` (60 %) of the usual: Aziz's thin, choppy hours, when
-  he lowers his share size. Swing trades are untouched.
+  `risk.midday_size_pct` (60 %) of the usual, and its position may hold that
+  share of the usual maximum - the cap that sizes most day trades: Aziz's thin,
+  choppy hours, when he lowers his share size. Swing trades are untouched.
 * **Liquidity cap** — one order never takes more than `risk.max_adv_pct` (1 %)
   of the stock's median daily volume over its last 20 completed sessions
   (today's candle counts only once the session has closed, and the median
@@ -2232,7 +2238,8 @@ spread with its band, stop and past trades); and the recent pair trades.
 **Replay and Autopilot** - **Strategies → Run replay** also chooses pairs on the sessions *before*
 the replayed ones and trades them only on those, paying costs on both legs; their record is
 `pairs_reversion`. Autopilot takes pairs only with the **Pairs** box over the plays ticked, once that
-record is proven (held-out sessions included), and at most `pairs.max_new_per_day` a day.
+record is proven (held-out sessions included) - or at practice size before that, with *Only trade
+strategies the replay has proven* unticked - and at most `pairs.max_new_per_day` a day.
 
 ---
 

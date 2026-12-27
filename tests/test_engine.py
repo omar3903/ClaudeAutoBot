@@ -603,7 +603,7 @@ def test_the_size_factor_resizes_the_plays_is_remembered_and_refuses_what_is_out
     engine._size_plays([p])
     usual = p.suggested_qty
     out = engine.set_size_factor(2)
-    assert out["ok"] and out["capital"]["size_factor"] == 2.0 and "2 times the usual size" in out["note"]
+    assert out["ok"] and out["capital"]["size_factor"] == 2.0 and "2 times the usual risk" in out["note"]
     assert p.suggested_qty > usual                                              # the board is sized again at once
     assert engine.runtime.read()["sizing"] == {"factor": 2.0}                   # remembered
     for bad in (-0.1, 5.5, "lots", None, float("nan")):
@@ -1220,6 +1220,10 @@ def test_a_loss_stop_holds_autopilots_pair_entries_back_too(engine, monkeypatch)
     monkeypatch.setattr(engine, "enter_pair", lambda pid, operator="operator": entered.append(pid) or {"ok": True})
     engine._autopilot_pairs({})
     assert entered == ["P1"]                                                    # nothing stops it: the pair is entered
+    assert engine.pairs_state(prices={})["autopilot"] == {"on": True, "proof": None}    # and the Pairs tab says so
+    ap.require_proven = True
+    assert "proven" in engine.pairs_state(prices={})["autopilot"]["proof"]
+    ap.require_proven = False
     ap._roll_day()
     ap._loss_stop_day, ap._loss_stop_reason = ap._day, "today's closed trades have lost 2,500"
     engine._autopilot_pairs({})
@@ -3452,12 +3456,17 @@ def test_an_entry_never_chases_the_price_past_the_play(engine, monkeypatch):
     def dead(symbol):
         raise RuntimeError("no price")
 
-    live_quote = engine.md.quote
+    live_quote, seen = engine.md.quote, {}
     monkeypatch.setattr(engine.md, "quote", dead)                           # a price source that answers nothing
-    assert "not entering blind" in engine._chase_check(p, plan)
+    assert "not entering blind" in engine._chase_check(p, plan, seen) and seen["unread"]
+    monkeypatch.setattr(engine.md, "quote", lambda s: Quote(symbol=s, bid=100.4, ask=0.0, last=100.5))
+    assert "no live ask" in engine._chase_check(p, plan, seen) and seen["unread"]     # what a buy pays isn't known
+    monkeypatch.setattr(engine.md, "quote", lambda s: wide)
+    assert "spread" in engine._chase_check(p, plan, seen) and not seen["unread"]      # read, and too wide: an answer
     monkeypatch.setattr(engine.md, "quote", live_quote)
     tape["px"] = 102.0                                                      # 0.4R past the entry: the R:R is gone
-    assert "not chasing" in engine._chase_check(p, plan)
+    assert "not chasing" in engine._chase_check(p, plan, seen) and not seen["unread"]
+    assert engine._chase_check(p, plan)                                     # (without a record of the quote too)
     tape["px"], plan["limit_price"] = 99.0, 100.05                          # a pullback under the entry is no chase
     assert engine._chase_check(p, plan) is None and plan["limit_price"] == 100.05
     short = Play(symbol="MSFT", side=Side.SHORT, strategy="vwap_reclaim", kind=StrategyKind.TECHNICAL,
@@ -5242,7 +5251,7 @@ def test_a_last_look_that_refuses_an_entry_is_kept_with_its_play(engine, monkeyp
     monkeypatch.setattr(engine, "_chase_check", refuse)
     monkeypatch.setattr(engine.executor, "execute_play", lambda *a, **k: pytest.fail("a refused entry never goes out"))
     out = engine.approve_play(p.id, operator="autopilot")
-    assert not out["ok"] and out["reason"] == "the spread is too dear to cross"
+    assert not out["ok"] and out["reason"] == "the spread is too dear to cross" and not out["unread"]
     look = engine.repo.get_play(p.id)["evidence"]["last_look"]
     assert (look["by"], look["why"], look["bid"], look["ask"], look["spread_bps"]) == (
         "autopilot", "the spread is too dear to cross", 99.9, 100.1, 20.0)

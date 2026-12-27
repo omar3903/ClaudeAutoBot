@@ -58,7 +58,9 @@ async function changePairs(box) {
   if (!r.ok || !r.autopilot) { toast("Pairs not changed: " + (r.reason || "update failed"), "bad"); syncPairs(); return; }
   S.state.autopilot = r.autopilot;
   emit("autopilot");
-  toast(box.checked ? "Autopilot may enter pair trades once the replay has proven them." : "Autopilot won't enter pair trades.", "good");
+  toast(!box.checked ? "Autopilot won't enter pair trades."
+    : r.autopilot.proof_required === false ? "Autopilot may enter pair trades, at practice size until the replay has proven them."
+    : "Autopilot may enter pair trades once the replay has proven them.", "good");
 }
 
 /* ---------- the day/swing split of the trading capital: only while both kinds are on ---------- */
@@ -107,7 +109,7 @@ function labelSize(factor) {
   $("#size-label").textContent = `${Number(factor).toFixed(1)}x`;
   $("#size-label").classList.toggle("warn-text", Number(factor) !== 1);
   $("#size-range").title = Number(factor) > 0
-    ? `New positions are ${Number(factor).toFixed(1)} times the usual size; the caps on open risk, per stock, liquidity and buying power still hold`
+    ? `New positions take ${Number(factor).toFixed(1)} times the usual risk, up to the caps. Max % per position sizes most day trades, so those may not change`
     : "New positions are sized at nothing: no entries until the factor is above 0";
 }
 

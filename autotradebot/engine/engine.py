@@ -3143,10 +3143,12 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
             # how the entry is sized: the order preview's, unless the last look re-sizes it at a re-priced limit
             sized = dict((pre.get("order_preview") or {}).get("sizing") or {})
             chased = self._chase_check(p, pre["order_plan"], seen, operator=operator, sized=sized)
+            unread = bool(seen.pop("unread", False))
             if chased:
                 self._keep_last_look(p, chased, seen, operator)
-                # with the broker gone for a moment that is no answer about the play: Autopilot asks again
-                return {"ok": False, "reason": chased,
+                # with the broker gone for a moment, or a price that couldn't be read, that is no answer about the
+                # play: Autopilot asks again
+                return {"ok": False, "reason": chased, "unread": unread,
                         "transient": getattr(self._broker, "is_connected", True) is False}
 
             try:
@@ -3383,13 +3385,15 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         entry never waits for a stream. Where it came from and how old it was are logged, and kept in
         ``seen`` as quote_source / quote_age_ms (the trade record keeps only the mid and the spread).
         ``sized``: the entry's sizing record (_sizing_record), replaced by the re-sized one when a re-priced
-        entry passes."""
+        entry passes. ``seen["unread"]``: whether it was refused because the price it pays couldn't be read."""
         cfg = self.settings.config.execution
         risk = abs(float(p.entry) - float(p.stop))
         if risk <= 0 or not self.md.attached:
             return None
         blind = (f"no current price for {p.symbol} - not entering blind"
                  + (f" ({self.md.refused})" if self.md.refused else ""))
+        look = seen if seen is not None else {}
+        look["unread"] = True                        # until the price this entry pays is known
         try:
             q = self.md.quote(p.symbol)
             px = float(q.last or q.mid or 0.0)
@@ -3416,12 +3420,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                         quote_source=source, quote_age_ms=age_ms)
         sign = 1.0 if p.side is Side.LONG else -1.0
         if (px - float(p.stop)) * sign <= 0:
+            look["unread"] = False
             return f"the price ({px:.2f}) is already through the stop {p.stop:.2f} - the setup is void"
         side, pays = ("ask", ask) if p.side is Side.LONG else ("bid", bid)
         if live and pays <= 0:
             return (f"there is no live {side} for {p.symbol} right now (its last price is {px:.2f}), so what this "
                     f"{'buy would pay' if p.side is Side.LONG else 'short sale would get'} isn't known - not entering "
                     f"blind")
+        look["unread"] = False
         max_spread = float(getattr(cfg, "max_spread_r", 0.0) or 0.0)
         if live and max_spread > 0 and spread / risk > max_spread:
             return (f"the spread ({bid:.2f} x {ask:.2f}) is {spread / risk:.2f}R of this trade's risk - too dear to "

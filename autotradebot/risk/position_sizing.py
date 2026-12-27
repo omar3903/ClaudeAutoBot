@@ -92,6 +92,7 @@ def size_play(play: Play, account: Account, cfg, open_risk_used: float = 0.0,
     practising = practice_position is not None and 0.0 <= float(practice_position) < 1.0
     if practising:
         position_pct *= float(practice_position)
+    position_pct *= factor                    # mid-day too: this cap, not the risk budget, sizes most day trades
     max_notional = equity * position_pct / 100.0
     limits["per_position"] = _limit(max_notional, entry, pct=round(position_pct, 4),
                                     **({"practice": True, "usual_pct": float(cfg.max_position_pct_of_equity)}

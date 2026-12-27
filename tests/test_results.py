@@ -288,22 +288,20 @@ def test_each_setups_real_trades_carry_their_dollars_a_session_and_r_per_dollar_
             row["live_pl"]) == (3, record["expectancy_r"], -0.18, -45.0, 2, -90.0)
 
 
-def test_a_replayed_setups_dollars_a_session_are_counted_like_the_real_trades():
+def test_a_replayed_setups_dollars_are_a_trade_not_a_session():
     from autotradebot.research.replay import SimTrade, strategy_records
-    from autotradebot.research.results import money_record
 
     # ten trades, two in each of five sessions, in a replay of many more
     days = [dt.date(2026, 8, 3) + dt.timedelta(days=n) for n in range(5)]
     trades = [SimTrade(strategy="setup_a", symbol="AAA", side="LONG", timeframe="INTRADAY",
                        entered_at=f"{day}T10:00:00-04:00", exited_at=f"{day}T{hour}:00:00-04:00", entry=50.0, exit=51.0,
                        r=r, exit_reason="target") for day in days for hour, r in ((11, 3.0), (15, -1.0))]
-    record, risk = strategy_records(trades)["setup_a"], 1000.0
-    assert (record["trades"], record["total_r"], record["sessions"]) == (10, 10.0, 5)
-    real = money_record([{"pl": t.r * risk, "risk": risk, "session": t.exited_at[:10]} for t in trades])
-    assert record["total_r"] * risk / record["sessions"] == real["pl_a_session"] == 2000.0
-    # the panel's line is worked out from that count, not from every session replayed, traded or not
+    record = strategy_records(trades)["setup_a"]
+    assert (record["trades"], record["expectancy_r"], record["sessions"]) == (10, 1.0, 5)
+    # the replay takes every signal on every stock at once: a total over the sessions would grow with the stocks
+    # replayed, and is no day of trading the setup
     line = (WEB / "strategies.js").read_text(encoding="utf-8").split("function dollarsLine(")[1].split("\n}")[0]
-    assert "rec.total_r * risk / rec.sessions" in line and 'data-term="pl_a_session"' in line
+    assert "rec.expectancy_r * risk" in line and "total_r" not in line
 
 
 def test_the_results_page_lists_each_setup_at_an_account_after_commissions():

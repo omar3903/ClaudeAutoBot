@@ -71,6 +71,18 @@ def test_the_review_finds_the_mistakes_in_a_session():
     assert rows["t2"]["mfe_r"] == 1.3 and "spark" not in rows["t1"]["evidence"]
 
 
+def test_the_review_says_how_many_entries_were_refused_at_the_last_look():
+    refused = [dict(_row(f"r{n}", f"14:0{n}", symbol=f"RF{n}"),
+                    evidence={"autopilot_refused": {"at": f"{DAY}T10:0{n}:00-04:00", "reason": f"reason {n}"}})
+               for n in (2, 1)]
+    said = [line for line in _review(plays=PLAYS + refused)["lessons"] if "last look" in line]
+    assert said == ["2 plays passed Autopilot's checks and got no order: refused at the last look before it. "
+                    "The last, RF2: reason 2."]
+    assert not [line for line in _review()["lessons"] if "last look" in line]
+    taken = _review(plays=PLAYS + refused[:1], opened=[dict(TRADES[0], play_id="r2")])
+    assert not [line for line in taken["lessons"] if "last look" in line]       # one that went out later after all
+
+
 def test_the_plays_not_taken_are_followed_to_their_outcome_once_each():
     assert [p["id"] for p in first_sightings(PLAYS)] == ["p1"]
     shadows = _review()["shadows"]
