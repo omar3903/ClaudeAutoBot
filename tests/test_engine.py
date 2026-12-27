@@ -1964,7 +1964,8 @@ def test_a_quit_calls_off_an_earlier_entry_the_brokers_list_left_out_while_it_re
         _sync_pass(engine)
     assert broker.cancelled == ["1"] and _quit_notes(heard) == []           # found working after all: called off
     _ends(broker, "CANCELED", 0)
-    _sync_pass(engine)
+    for _ in range(2):                                                      # (the broker's orders are read once more)
+        _sync_pass(engine)
     assert _quit_notes(heard) == ["All positions are closed."] and done.wait(3)
 
 
