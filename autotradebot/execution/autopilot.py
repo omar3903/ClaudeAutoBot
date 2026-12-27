@@ -241,6 +241,10 @@ class AutoPilot:
         self._realized_day: float = 0.0         # ...the day trades' part of it, read with it (the give-back rule's)
         #: today's closed trades by setup, read with the realized P/L above (_realized_today)
         self._tally: List[Dict[str, Any]] = []
+        #: whose figures all of these are - the venue orders went to and the account connected there, noted with the
+        #: first read - and the best gain today of the other accounts orders have gone to since (_follow_account)
+        self._figures_of: Optional[tuple] = None
+        self._peaks: Dict[tuple, float] = {}
         self._entries_at: List[float] = []      # monotonic times of the latest entries, for the per-cycle cap
         #: (monotonic time read, {strategy: replayed record}) - the dashboard's rows share one read (_board_record)
         self._record_cache: Optional[tuple] = None
@@ -576,6 +580,7 @@ class AutoPilot:
                 self._counted = {}
                 self._sent_today = 0
             self._peak_realized = 0.0
+            self._peaks = {}
             # yesterday's figures aren't today's: a read of today's trades that fails keeps the last figures read
             # (_realized_today), and yesterday's loss would stop the new session. The time first: a reader on
             # another thread that finds it reads afresh
@@ -597,11 +602,37 @@ class AutoPilot:
         the strategies, Autopilot's own settings, the account orders go to. Every gate reads its setting
         afresh on each pass; what would not follow by itself is a play already refused for the day and
         the reason shown for it. Both are dropped here, so the next pass judges the board on the settings
-        as they are now. Plays it entered stay handled. It never enters anything itself."""
+        as they are now - and, once orders go to another account, the figures of the one before
+        (_follow_account). Plays it entered stay handled. It never enters anything itself."""
+        self._follow_account()
         self._acted -= self._refused
         self._refused.clear()
         self._last_reason.clear()
         self._record_cache = self._pass_cache = None   # the rows read the records afresh too - a new replay lands here
+
+    def _follow_account(self) -> None:
+        """The loss stops are judged on the closed trades of the account orders go to, against its equity, and the
+        figures read are kept for up to a minute: orders sent to another account since, they are the money of the
+        one before, and are dropped, so the next pass reads the new account's. The day's best gain, which the
+        give-back rule measures against, goes with its account: put aside, and found again when orders go back to
+        it. An account that has only now connected (none was known on the venue) is no other one. A stop already
+        reached stands: it is the owner's to re-arm, or the next session's to lift."""
+        was, here = self._figures_of, self._trading_account()
+        if was is None or was == here:
+            return
+        self._figures_of = here
+        self._rolling = self._realized = self._open_loss = (float("-inf"), 0.0)
+        self._realized_day, self._tally = 0.0, []
+        self._open_loss_note = self._open_loss_said = ""
+        if was != (here[0], None):
+            self._peaks[was] = self._peak_realized
+            self._peak_realized = self._peaks.pop(here, 0.0)
+            self._persist()                             # a restart must not take the other account's best for this one's
+
+    def _trading_account(self) -> tuple:
+        """The venue orders go to, and the account connected there (None: none known yet, or none to tell apart)."""
+        venue = getattr(self.engine, "_venue", None)
+        return venue, (getattr(getattr(self.engine, "repo", None), "accounts", None) or {}).get(venue)
 
     def publish_status(self) -> None:
         """Tell the dashboard what Autopilot is set to and holds - without saving or logging anything."""
@@ -1351,6 +1382,7 @@ class AutoPilot:
             # a part-sum would read as a day without its losses, and the daily stop is judged on these
             log.debug("could not read today's closed trades", exc_info=True)
             return self._realized[1]
+        self._figures_of = self._figures_of or self._trading_account()
         # the tally first: a reader on another thread that finds the fresh time finds the fresh tally too
         self._tally = [{"strategy": key, "closed": row["closed"], "wins": row["wins"], "r": round(row["r"], 2),
                         "pl": round(row["pl"], 2)}
@@ -1427,6 +1459,7 @@ class AutoPilot:
         except Exception:  # noqa: BLE001
             log.debug("could not read the last sessions' closed trades", exc_info=True)
             return self._rolling[1] if self._rolling[0] > float("-inf") else None
+        self._figures_of = self._figures_of or self._trading_account()
         self._rolling = (mono, total)
         return total
 

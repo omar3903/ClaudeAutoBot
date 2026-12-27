@@ -1211,6 +1211,63 @@ def test_a_loss_stop_holds_autopilots_pair_entries_back_too(engine, monkeypatch)
     assert entered == ["P1"]
 
 
+def _made(engine, venue, price, day_trade=False):
+    """A trade of 100 shares entered at 100 on ``venue`` today and closed at ``price``."""
+    from autotradebot.persistence.db import session_scope
+    from autotradebot.persistence.models_orm import Trade
+
+    tid = _open(engine, "AAA", venue=venue, qty=100)
+    if day_trade:
+        with session_scope() as s:
+            s.get(Trade, tid).timeframe = "INTRADAY"
+    engine.repo.close_trade(tid, price)
+
+
+def _later_pass(engine):
+    """Autopilot's pass over a minute after the last one, when the closed trades are due to be read again."""
+    ap = engine.autopilot
+    ap.enabled = True
+    ap._realized, ap._rolling = (float("-inf"), ap._realized[1]), (float("-inf"), ap._rolling[1])
+    engine._refresh_account()
+    ap.consider({})
+    return ap
+
+
+def test_after_a_switch_the_loss_stops_are_judged_on_the_new_accounts_own_trades(engine, port):
+    _connect(engine, port)                                         # the IBKR paper account holds 50,000
+    _made(engine, "paper", 85.5)                                   # 1,450 lost of the simulator's 100,000: under 1.5%
+    ap = _later_pass(engine)
+    assert not ap.rolling_stopped and ap.status()["realized_today"] == -1_450.0
+    _on_ibkr(engine)                                               # ...but over it of this account, which lost none
+    ap.consider({})
+    assert not ap.rolling_stopped and not ap.stopped_for_the_day and ap.status()["realized_today"] == 0.0
+
+
+def test_a_loss_the_new_account_made_today_stops_autopilot_right_after_the_switch(engine, port):
+    _connect(engine, port)
+    _made(engine, "ibkr-paper", 60.0)                              # 4,000 of 50,000, past both limits
+    ap = _later_pass(engine)
+    assert not ap.rolling_stopped                                  # orders go to the simulator, which lost nothing
+    _on_ibkr(engine)
+    ap.consider({})
+    assert ap.rolling_stopped and "have lost 4,000" in ap._rolling_stop_reason
+
+
+def test_the_give_back_rule_measures_each_account_against_its_own_best_of_the_day(engine, port):
+    _connect(engine, port)
+    _made(engine, "paper", 130.0, day_trade=True)                  # 3,000 made on the simulator
+    ap = _later_pass(engine)
+    assert ap.status()["peak_realized"] == 3_000.0
+    _on_ibkr(engine)
+    ap.consider({})
+    assert not ap.stopped_for_the_day and ap.status()["peak_realized"] == 0.0      # none of it was made, or lost, here
+    assert engine.runtime.read()["autopilot"]["peak_day_realized"] == 0.0          # nor after a restart
+    assert engine.set_paper_platform("simulator")["ok"]
+    _made(engine, "paper", 80.0, day_trade=True)                   # 2,000 of it given back
+    _later_pass(engine)
+    assert ap.stopped_for_the_day and "fallen from 3,000 to 1,000" in ap._loss_stop_reason
+
+
 def test_a_first_refusal_reaches_the_play_log_through_the_real_repository(engine):
     engine.autopilot.configure(enabled=True, require_proven=True)               # nothing is proven: every play is refused
     p = _play("T05")
