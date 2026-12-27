@@ -287,7 +287,8 @@ class PairDesk:
         return EXIT_REASONS.get(signal(z, rec["side"], held, model) or ""), z, r_now
 
     def close(self, pair_trade_id: str, executor, reason: str = "manual") -> Dict[str, Any]:
-        """Exit both legs of a pair at the market."""
+        """Exit both legs of a pair at the market. When a leg's exit wasn't sent, the answer's ``reason`` says which
+        and why."""
         rec = self.repo.get_pair_trade(pair_trade_id)
         if rec is None or rec["status"] not in ("OPEN", "CLOSING"):
             return _no("That pair trade isn't open.")
@@ -302,10 +303,11 @@ class PairDesk:
                 self._exit_sent_at[t["id"]] = time.monotonic()
                 results.append({"symbol": t["symbol"], "ok": bool(out.get("ok")), "reason": out.get("reason", "")})
         failed = [r for r in results if not r["ok"]]
-        note = (f"Exit sent for both legs of {rec['pair']}." if not failed else
-                f"Not every leg of {rec['pair']} could be closed ({'; '.join(r['symbol'] + ': ' + r['reason'] for r in failed)}) "
-                "- the desk keeps trying.")
-        return {"ok": not failed, "note": note, "results": results}
+        if failed:
+            why = "; ".join(r["symbol"] + ": " + r["reason"] for r in failed)
+            note = f"Not every leg of {rec['pair']} could be closed ({why}) - the desk keeps trying."
+            return {"ok": False, "reason": note, "note": note, "results": results}
+        return {"ok": True, "note": f"Exit sent for both legs of {rec['pair']}.", "results": results}
 
     def _close_leg(self, executor, t: Mapping[str, Any], reason: str, pending: set) -> None:
         if t["id"] in pending:

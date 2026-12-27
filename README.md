@@ -762,7 +762,9 @@ force-quit (positions, and entry orders still working, are then left **unmanaged
 Positions parked on another platform are listed and left alone.
 
 **Exit** (on each position) and **Exit all** (blotter header) close positions at
-the market at any time, including while quitting.
+the market at any time, including while quitting. When Exit all can't send every
+exit, the message says how many it sent and why each of the others didn't go;
+**Exit pair** says which leg didn't, and why.
 
 ## Trade records
 
@@ -821,7 +823,14 @@ broker is known to have taken — is **closed on an estimate**, which its notes 
 and counts in the results like any other trade: at the price its stop rested at
 once that order is no longer working at IBKR, or its target's when the candles
 since show the target was reached first; the exit time is the candle's that
-reached it. When neither can have closed it (sold by hand in TWS, say), it is
+reached it. A target that rested for only a part of the shares (the half taken
+off at the first of two) sold only that part: the rest is priced at the stop, and
+the record's exit price is the average of the two by their shares, its reason the
+stop's. When both orders are gone and IBKR can't give the candles just then (no
+answer in time, or the login is in use elsewhere), the record is kept and they are
+asked for again on the next checks; after ten minutes without them it is closed at
+its stop, and the notes say the candles couldn't be read. When neither order can
+have closed it (sold by hand in TWS, say), it is
 closed at the price of its last exit booked — a part taken off earlier — or, with
 none, of its entry. An estimate leaves out the exit's fee, and what a gap through
 the stop cost.
@@ -1056,9 +1065,11 @@ Either way:
   untracked) use the same money. The day / swing split counts the bot's own trades.
 - The open-risk ceiling (`risk.max_open_risk_pct`, 4%) counts the risk already at
   work on the account: each open trade from its entry to the stop it opened with,
-  times its shares, plus the entries still working (pair legs aside) at the price
+  times its shares, plus the entries still working at the price
   each was sized at when it was sent - one whose fill is being saved counts as
-  working until its record is there. A new position is sized with only what's
+  working until its record is there. A pair counts once, for the risk it was sized
+  at, until both its legs are closed (the legs have no stop of their own to measure
+  from). A new position, a pair too, is sized with only what's
   left under it - and is refused when that isn't enough for one share (Autopilot
   asks again on its next pass: room frees as trades close). While the open trades
   can't be read, nothing is sized.
@@ -1728,7 +1739,11 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   Autopilot (or another tab) has sent it, Execute is gone and the panel says who sent it and when, and when a
   scan changes its entry, stop or target the panel is drawn again with the new order, and says so. Execute sends
   the order on the screen along: if the stop or the target is no longer the one shown, or the order would now
-  risk over a tenth more than shown, nothing is sent and the panel shows the new order to look at again.
+  risk over a tenth more than shown or be for over a tenth more shares, nothing is sent and the panel shows the
+  new order to look at again. That is checked before the last look at the live price: when the price has run
+  past the entry by no more than `execution.max_chase_r` (0.25) of the distance to the stop, the order still goes
+  out, priced and sized at where the price is now, and can risk up to that much more than the panel showed. The
+  message after the click gives the shares that were sent and what they risk.
 * **Trading capital** — how much of the account the bot may use.
 * **Autopilot** + **⚙** — hands-off entry and its caps.
 * **Reset paper** (simulator only) — start again from a balance of $1,000 to $100,000,000.
@@ -2116,7 +2131,9 @@ a pair that has lost twice its planned risk is closed at once, any time of day.
 **Size** - the first stock's dollars are the risk per trade (half-Kelly when the pairs' record
 calls for less, practice size until it is proven, times the Position Size factor - 0 enters none)
 over the z distance to the stop times the spread's standard deviation; the second leg is the hedge
-ratio times that. The risk is never more than the open-risk ceiling leaves. Each leg stays within
+ratio times that. The risk is never more than the open-risk ceiling leaves once the open trades and
+the pairs already on are counted, and what a pair risks is taken off what the next trade of any kind
+may. Each leg stays within
 `max_position_pct_of_equity` (`risk.practice_position_pct` of it at practice size), both together
 within the buying power and the trading capital.
 

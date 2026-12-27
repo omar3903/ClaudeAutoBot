@@ -1922,6 +1922,29 @@ def test_close_all_sends_every_exit(engine):
     assert [t["id"] for t in engine.repo.open_trades()] == [parked]         # other platforms untouched
 
 
+def test_an_exit_all_that_couldnt_close_everything_says_what_was_sent_and_why_the_rest_wasnt(engine, monkeypatch):
+    """The page reads why something was refused in ``reason``: without one it said only that the app had answered with
+    an error - as if nothing had been sent."""
+    client = _client(engine, monkeypatch)
+    for s in ("AAA", "BBB", "CCC"):
+        _open(engine, s)
+    refused = {"BBB": "An exit order for this BBB position is already working."}
+
+    def close(tid, reason="manual"):
+        why = refused.get(engine.repo.get_trade(tid)["symbol"])
+        return {"ok": False, "reason": why} if why else {"ok": True, "status": "SUBMITTED"}
+
+    monkeypatch.setattr(engine.executor, "close_trade", close)
+    out = client.post("/api/trades/close-all", json={})
+    assert out.status_code == 400 and out.json()["reason"] == (
+        "Exit sent for 2 of 3 position(s). BBB: An exit order for this BBB position is already working.")
+
+    refused = dict.fromkeys(("AAA", "BBB", "CCC"), "The market is closed until Monday 09:30 ET.")
+    why = client.post("/api/trades/close-all", json={}).json()["reason"]
+    assert why.startswith("Exit sent for 0 of 3 position(s). ") and all(s in why for s in ("AAA", "BBB", "CCC"))
+    assert why.count("The market is closed until Monday 09:30 ET.") == 1       # one reason for all of them: said once
+
+
 # ---------------------------------------------------------------- broker vs database
 def test_a_record_goes_only_after_repeated_misses_on_a_settled_connection(engine):
     tid = _open(engine, "AAPL")
@@ -2834,6 +2857,61 @@ def test_the_open_risk_counts_this_venues_trades_at_their_opening_stop_and_the_e
     assert engine.open_risk_usd() == pytest.approx(50.0 + 40.0 + 15.0)
 
 
+def _pair_record(engine, pid, risk, status="OPEN", venue="paper", legs=()):
+    """A pair trade on record, sized to risk ``risk``, with the ``legs`` of it that are held."""
+    engine.repo.create_pair_trade({"id": pid, "pair": "AAA/BBB", "first": "AAA", "second": "BBB", "side": "LONG_SPREAD",
+                                   "status": status, "venue": venue, "dollar_risk": risk})
+    for symbol in legs:
+        leg = _wide_play(symbol, stop=50.0)                                 # a placeholder: $1,500 on 30 shares
+        leg.pair_id = pid
+        _hold(engine, leg, 30, venue=venue)
+
+
+def test_a_pair_counts_toward_the_open_risk_once_for_what_it_was_sized_to_risk(engine):
+    _pair_record(engine, "entering", 300.0, status="ENTERING")                  # its legs' orders are working
+    _pair_record(engine, "on", 200.0, legs=("AAA", "BBB"))
+    _pair_record(engine, "half_off", 70.0, status="CLOSING", legs=("BBB",))
+    _pair_record(engine, "unwinding", 5.0, status="FAILED", legs=("AAA",))      # its one leg is still to be closed
+    _pair_record(engine, "gone", 4_000.0)                                       # both legs closed: nothing at risk
+    _pair_record(engine, "elsewhere", 4_000.0, venue="ibkr-paper", legs=("AAA", "BBB"))
+    _pair_record(engine, "failed", 4_000.0, status="FAILED")
+    assert engine.open_risk_usd() == pytest.approx(300.0 + 200.0 + 70.0 + 5.0)
+
+
+def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):
+    """Three pairs entered on the simulator with the risk of each turned up: each is given what the ones before it
+    leave under the ceiling, and so is the next trade that isn't a pair."""
+    from autotradebot.data.market_data import quote_from_price
+    from autotradebot.pairs import desk
+    from test_pair_desk import _closes, _model
+
+    pairs, prices, frames = [("AAA", "AAB"), ("BBA", "BBB"), ("CCA", "CCB")], {}, {}
+    for first, second in pairs:
+        frames.update(_closes(first, second))
+        frames[first]["close"] = 100.0 * (frames[first]["close"] / 100.0) ** 8     # a wide spread: 4% either side
+        prices.update({first: 89.0, second: 50.0})                              # it has dropped: long it
+    monkeypatch.setattr(desk.clock, "current_session", lambda *a: clock.Session.REGULAR)
+    monkeypatch.setattr(engine.md, "daily_frame", frames.get)
+    monkeypatch.setattr(engine, "_quotes", lambda symbols: {s: prices[s] for s in symbols})
+    engine._broker._quote = lambda s: quote_from_price(s, prices[s])
+    monkeypatch.setattr(engine.autopilot, "proof_missing", lambda *a: None)
+    monkeypatch.setattr(engine.settings.config.risk, "max_position_pct_of_equity", 25.0)
+    engine.pairs.models = [_model(first, second) for first, second in pairs]
+    engine.set_filters(timeframes=["SWING"])
+    assert engine.set_size_factor(3)["ok"]
+    engine._refresh_account()
+    ceiling = engine._account.equity * engine.settings.config.risk.max_open_risk_pct / 100.0
+
+    out = [engine.enter_pair(f"{first}/{second}") for first, second in pairs]
+    second, first = [p["dollar_risk"] for p in engine.repo.pair_trades(statuses=["OPEN"])]    # (newest first)
+    assert first > 0.5 * ceiling and 0.0 < second <= ceiling - first
+    assert [o["ok"] for o in out] == [True, True, False]                        # nothing left for the third
+    assert engine.open_risk_usd() == pytest.approx(first + second)
+    p = _wide_play("T04", stop=95.0)
+    engine.board.replace([p])
+    assert first + second + engine.assess_play(p.id)["order_preview"]["est_risk"] <= ceiling
+
+
 def test_an_entry_booked_while_the_open_risk_is_read_counts_twice_never_not_at_all(engine, monkeypatch):
     play, booked = _wide_play("AAA", stop=95.0), []                          # 10 shares, $50 at its stop
     working = {"symbol": "AAA", "timeframe": "SWING", "qty": 10, "notional": 1000.0, "risk": 50.0, "pair_leg": False}
@@ -3490,6 +3568,22 @@ def _client(engine, monkeypatch):
     app = create_app(lambda settings: None)
     app.state.engine = engine
     return TestClient(app, headers={"X-ATB-Request": "1"}, raise_server_exceptions=False)
+
+
+def test_a_click_that_would_buy_many_more_shares_than_shown_is_refused(engine, monkeypatch):
+    """A scan that moves the entry alone, nearer the stop, leaves no more at risk - with far more shares."""
+    _plain_sizing(engine, monkeypatch)
+    monkeypatch.setattr(engine.settings.config.risk, "max_position_pct_of_equity", 40.0)
+    sent = _entries_go_out(engine, monkeypatch)
+    p, again = _play("T07"), _play("T07")
+    p.stop, p.targets = 90.0, [130.0]                                       # 100 shares, $1,000 at the stop
+    again.entry, again.stop, again.targets = 97.0, 90.0, [130.0]
+    engine.board.replace([p])
+    shown = _drawn(engine, p)
+    engine.board.replace([again])
+    out = engine.approve_play(p.id, shown=shown)
+    assert out["changed"] and not sent and "it is now for 142 shares, not the 100 shown" in out["reason"]
+    assert engine.approve_play(p.id, shown=_drawn(engine, p))["ok"] and sent[-1][1] == 142       # looked at again
 
 
 def test_the_approve_route_hands_the_engine_the_order_the_page_drew(engine, monkeypatch):

@@ -112,6 +112,16 @@ def test_execute_sends_the_order_the_panel_drew(page):
     assert out == [["/api/plays/ply_1/approve", {"entry": 50, "stop": 48, "target": 56, "qty": 100}]]
 
 
+def test_execute_says_what_the_order_that_went_out_risks(page):
+    """The last look prices an entry off the quote: at a price that has run it sends fewer shares, and risks more."""
+    out = page(OPENED + """
+        answers["/api/plays/ply_1/approve"] = { ok: true, status: "SUBMITTED", order_type: "LIMIT", qty: 98, est_risk: 245 };
+        await el("#btn-approve").onclick(); await settle();
+        return toasts;
+    """)
+    assert out == ["Order sent for AAA: 98 shares risking $245, LIMIT SUBMITTED"]
+
+
 def test_execute_refused_because_the_order_changed_shows_the_new_one(page):
     out = page(OPENED + """
         answers["/api/plays/ply_1/approve"] = () => {

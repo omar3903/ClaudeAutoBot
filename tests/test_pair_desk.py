@@ -306,6 +306,18 @@ def test_a_leg_closed_outside_the_desk_takes_the_other_with_it(setup, repo):
     assert _record(repo, pid)["status"] == "CLOSED" and all(t["status"] == "CLOSED" for t in repo.trades_for_pair(pid))
 
 
+def test_a_pair_whose_leg_cant_be_closed_says_which_and_why(setup, repo, monkeypatch):
+    s = setup("PDU", "PDV")
+    pid = s.enter()["pair_trade_id"]
+    close, trades = s.executor.close_trade, {t["id"]: t["symbol"] for t in repo.trades_for_pair(pid)}
+    monkeypatch.setattr(s.executor, "close_trade", lambda tid, reason="manual": (
+        {"ok": False, "reason": "no answer from the broker in time"} if trades[tid] == "PDV"
+        else close(tid, reason=reason)))
+    out = s.desk.close(pid, s.executor)
+    assert not out["ok"] and "PDV: no answer from the broker in time" in out["reason"]      # what the page shows
+    assert "the desk keeps trying" in out["reason"]
+
+
 def test_nothing_is_entered_inside_the_band_or_outside_the_regular_session(setup, repo, monkeypatch):
     s = setup("PDL", "PDM")
     s.prices["PDL"] = 100.0
