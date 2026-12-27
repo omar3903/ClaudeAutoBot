@@ -817,6 +817,35 @@ def test_a_first_target_that_filled_on_an_earlier_day_is_put_down_to_its_own_of_
     assert [(t["id"], t["quantity"]) for t in repo.open_trades()] == [("t1", 5), ("t2", 8)]
 
 
+@pytest.mark.parametrize("side, sign", [("LONG", 1), ("SHORT", -1)])
+@pytest.mark.parametrize("exits", [False, True])
+def test_a_target_filling_before_the_second_look_after_a_start_is_booked_once(exits, side, sign):
+    broker, repo = _OcaBroker({"AAA": 10 * sign}), _AuditedRepo([_trade(
+        side=side, stop_price=100 - 2 * sign, initial_stop_price=100 - 2 * sign, initial_quantity=10,
+        target_price=100 + 4 * sign, target2_price=100 + 10 * sign)])
+    executions = []
+    broker.get_fills = lambda symbol=None, timeout=15.0: list(executions)
+    _started(broker, repo).sync_open_orders()                                  # the stop is order 1, the target 2
+    ex = _started(broker, repo)
+    ex.sync_open_orders()                                                      # the first look, and the pair followed
+    assert ex.target_resting("t1") and "t1" not in ex._fills_looked
+    broker.fill("2", 5, 100 + 4 * sign)                                        # today, before the second look
+    broker.positions["AAA"] -= 5 * sign
+    executions.append(_sold(5, order_id="2", side=Side.SHORT if sign > 0 else Side.LONG, price=100 + 4 * sign))
+    if exits:
+        assert ex.close_trade("t1", reason="manual")["ok"]
+    else:
+        ex.sync_open_orders()
+    t = repo.get_trade("t1")
+    assert (t["status"], t["quantity"], t.get("note_append")) == ("OPEN", 5, None)
+    assert [(f["broker_order_id"], f["quantity"]) for f in repo.fills] == [("2", 5)]
+    if exits:
+        assert [o.quantity for o in broker.exits()] == [5] and _resting(broker) == []     # the other half goes
+    else:
+        ex.sync_open_orders()
+        assert _resting(broker) == [("stop:t1", 5.0), ("tgt:t1", 5.0)]         # ...or runs on, with a pair of its own
+
+
 def test_a_stop_the_app_cut_itself_is_no_sign_that_the_target_sold():
     broker, repo = _target_sold_on_an_earlier_day()
     ex = _started(broker, repo)

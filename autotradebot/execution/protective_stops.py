@@ -615,9 +615,12 @@ class ProtectiveStops:
         target sold. They are booked at the target's limit, which a limit order fills at or better, and the record's
         notes say so. Never more than the records hold beyond the account, nor what is booked from that target already.
         A stop the app cut itself (_fit_to_shares) was asked for that size, and shares sold by hand cut no stop: both
-        are left to the share-count warning. Returns whether anything was booked, None when the account can't be
-        read."""
+        are left to the share-count warning. A target this run follows cut it on this very day, if one did: its fill is
+        its follower's to book (_book_target_fill). Returns whether anything was booked, None when the account can't
+        be read."""
         tid, symbol = t["id"], t["symbol"]
+        if tid in self._targets:
+            return False                                 # one just filled no longer works, and may not be booked yet
         fresh, tags = self.repo.get_trade(tid), (stop_tag(tid), target_tag(tid))
         resting = {o.tag: o for o in working if o.tag in tags}
         stop = resting.get(stop_tag(tid))
