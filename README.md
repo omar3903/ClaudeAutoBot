@@ -815,7 +815,8 @@ filled as the app stopped is `quit`, not a close outside the app). Fills the
 record has booked already — a part taken off earlier, known by its order id —
 are skipped, and only those
 fills' fees come off. Shares no fill accounts for are priced as the fills found
-were, and the record's notes say they are an estimate.
+were - or at the target, when they went at it on an earlier day (below) - and the
+record's notes say they are an estimate.
 
 IBKR lists only the current day's fills, so a stop that filled on a day the app
 was off shows none. Such a record — entered on an earlier day, with an order the
@@ -826,16 +827,22 @@ since show the target was reached first; the exit time is the candle's that
 reached it. A target that rested for only a part of the shares (the half taken
 off at the first of two) sold only that part: the rest is priced at the stop, and
 the record's exit price is the average of the two by their shares, its reason the
-stop's; once that half is booked, what is left is the stop's. When both orders are gone and IBKR can't give the candles just then (no
-answer in time, the login is in use elsewhere, or any error but its word that it
-has none for the stock), the record is kept and they are asked for again on the
-next checks; after ten minutes without them it is closed at its stop, and the
-notes say the candles couldn't be read. A check asks for the candles of all such
-records in one request, so while IBKR doesn't answer, the account figures wait for
-it once a check (half a minute), however many positions went. When neither order
-can have closed it (sold by hand in TWS, say), it is closed at the price of its last exit booked — a part taken off earlier — or, with
-none, of its entry. An estimate leaves out the exit's fee, and what a gap through
-the stop cost.
+stop's; once that half is booked, what is left is the stop's. The same goes for a
+half the target sold on an earlier day when the stop sold the rest today, a fill
+IBKR still lists: with a target on the audit for the missing shares that no longer
+rests, and candles that show it was reached, those shares alone are priced at it.
+
+When the candles decide between the two prices and IBKR can't give them just then
+(no answer in time, the login is in use elsewhere, or any error but its word that
+it has none for the stock), the record is kept and they are asked for again on the
+next checks; after ten minutes without them it is closed without the target - at
+its stop, or as today's fills were - and the notes say the candles couldn't be
+read. A check asks for the candles of all such records in one request, so while
+IBKR doesn't answer, the account figures wait for it once a check (half a minute),
+however many positions went. When neither order can have closed it (sold by hand in
+TWS, say), it is closed at the price of its last exit booked — a part taken off
+earlier — or, with none, of its entry. An estimate leaves out the exit's fee, and
+what a gap through the stop cost.
 
 A record is **deleted** only where that can't have happened: one entered today
 whose fills show no exit, one with no sign that the broker ever had an order of

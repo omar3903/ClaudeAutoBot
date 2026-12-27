@@ -21,7 +21,7 @@ from autotradebot.brokers import get_broker
 from autotradebot.brokers.base import BrokerError
 from autotradebot.config import Secrets
 from autotradebot.core.enums import Side
-from autotradebot.core.models import OrderResult
+from autotradebot.core.models import Fill, OrderResult
 from autotradebot.engine import TradingEngine
 from autotradebot.persistence.db import session_scope
 from autotradebot.persistence.models_orm import Trade
@@ -549,6 +549,95 @@ def test_a_target_for_half_the_shares_leaves_the_rest_to_the_stop(engine, monkey
     assert t["exit_time"][:10] == _ago(sold_on).strftime("%Y-%m-%d")        # when the last of them went
     assert ("estimated at 102.50: 5 at 110.00, the price its target rested at for that many, and 5 at 95.00, the price "
             "its stop rested at") in t["notes"]
+
+
+def _sold_today(engine, monkeypatch, tid, price, qty=5, kind="stop", side=Side.SHORT):
+    """IBKR lists one execution of today's: the trade's stop (or target) sold ``qty``."""
+    fill = Fill(order_id=kind, symbol="AAA", side=side, quantity=qty, price=price, ts=_ago(0, -5), commission=0.5,
+                tag=f"{'stop' if kind == 'stop' else 'tgt'}:{tid}")
+    monkeypatch.setattr(engine._broker, "get_fills", lambda symbol=None, **_: [fill])
+
+
+@pytest.mark.parametrize("side, stop, target, bars", [
+    (Side.LONG, 95.0, 110.0, ((2, 108.0, 110.5), (1, 97.0, 106.0))),
+    (Side.SHORT, 105.0, 90.0, ((2, 89.5, 92.0), (1, 94.0, 103.0)))])
+def test_half_sold_at_the_target_on_an_earlier_day_isnt_priced_at_the_stop_that_sold_the_rest_today(
+        engine, monkeypatch, side, stop, target, bars):
+    tid = _went(engine, monkeypatch, side=side, qty=10)
+    _rested(engine, tid, "stop", stop, qty=10)
+    _rested(engine, tid, "target", target, qty=5)
+    _candles(engine, monkeypatch, *bars)
+    _sold_today(engine, monkeypatch, tid, stop, side=Side.SHORT if side is Side.LONG else Side.LONG)
+    [settled] = _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", "stop", (stop + target) / 2)
+    assert t["realized_pl"] == pytest.approx(5 * 10.0 - 5 * 5.0 - 0.5) and settled["exit_price"] == t["exit_price"]
+    assert t["exit_time"][:10] == _ago(0, -5).strftime("%Y-%m-%d")          # when the last of them went
+    assert (f"5 of the shares closed have no execution at the broker (IBKR keeps only today's) - estimated at "
+            f"{target:.2f}, the price its target rested at") in t["notes"]
+
+
+@pytest.mark.parametrize("case", ["not reached", "reached today", "still working", "called off", "it sold today"])
+def test_shares_no_execution_explains_are_priced_as_the_others_unless_a_target_sold_them(engine, monkeypatch, case):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _candles(engine, monkeypatch, {"not reached": (2, 97.0, 109.9), "reached today": (0, 108.0, 110.5)}.get(
+        case, (2, 108.0, 110.5)))
+    if case == "still working":
+        monkeypatch.setattr(engine._broker, "list_orders", lambda status=None: [
+            OrderResult(order_id="target", status="SUBMITTED", symbol="AAA", side=Side.SHORT, submitted_qty=5,
+                        limit_price=110.0, tag=f"tgt:{tid}")])
+    if case == "called off":
+        _rested(engine, tid, "target", 110.0, 3, action="CANCEL")
+    price, kind = (110.0, "target") if case == "it sold today" else (95.0, "stop")
+    _sold_today(engine, monkeypatch, tid, price, kind=kind)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"], t["exit_price"]) == ("CLOSED", kind, price)
+    assert f"estimated at {price:.2f}, the price of its fills found" in t["notes"]
+
+
+def test_a_target_for_fewer_shares_than_are_missing_leaves_the_others_at_the_price_of_the_fills(engine, monkeypatch):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _candles(engine, monkeypatch, (2, 108.0, 110.5))
+    _sold_today(engine, monkeypatch, tid, 95.0, qty=2)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["exit_reason"], t["exit_price"]) == ("stop", 102.5)
+    assert ("8 of the shares closed have no execution at the broker (IBKR keeps only today's) - estimated at 104.38: 5 "
+            "at 110.00, the price its target rested at for that many, and 3 at 95.00, the price of its fills "
+            "found") in t["notes"]
+
+
+def test_the_candles_that_say_whether_a_target_sold_the_missing_shares_are_waited_for_too(engine, monkeypatch):
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _sold_today(engine, monkeypatch, tid, 95.0)
+    _candles(engine, monkeypatch)                                           # no answer
+    assert _minutes_pass(engine, checks=4) == [] and engine.repo.get_trade(tid)["status"] == "OPEN"
+    [settled] = _minutes_pass(engine, checks=8)
+    assert settled["exit_price"] == 95.0
+    assert ("the price of its fills found - the candles that would say whether its target was reached first couldn't be "
+            "read") in engine.repo.get_trade(tid)["notes"]
+
+
+def test_half_sold_at_the_target_while_off_counts_when_the_app_books_the_stops_fill_itself(engine, monkeypatch):
+    """Started again before the stop filled: the app moved it, followed it and booked its fill."""
+    tid = _went(engine, monkeypatch, qty=10)
+    _rested(engine, tid, "stop", 95.0, qty=10)
+    _rested(engine, tid, "target", 110.0, qty=5)
+    _rested(engine, tid, "stop", 98.0, 0, action="MODIFY")
+    engine.repo.reduce_trade(tid, 5, 98.0, "trailing-stop", broker_order_id="stop")
+    _candles(engine, monkeypatch, (2, 108.0, 110.5), (1, 97.0, 106.0))
+    _sold_today(engine, monkeypatch, tid, 98.0)
+    _minutes_pass(engine)
+    t = engine.repo.get_trade(tid)
+    assert (t["status"], t["exit_reason"]) == ("CLOSED", "target")
+    assert t["realized_pl"] == pytest.approx(5 * 10.0 - 5 * 2.0)
 
 
 def test_a_target_for_half_the_shares_with_the_stop_still_working_says_nothing_shows_what_sold_the_rest(
