@@ -484,9 +484,22 @@ def create_app(engine_factory: Callable[[Settings], TradingEngine] = TradingEngi
             await sock.send_json({"topic": "hello", "payload": {**snap, "web_build": web_build()}})
             rows = await loop.run_in_executor(None, eng().current_plays)     # slim, like every later push
             await sock.send_json({"topic": "plays.updated", "payload": {"plays": rows}})
-            while True:
-                evt = await q.get()
-                await sock.send_json(evt.as_dict())
+
+            async def closed() -> None:                    # the tab is gone, or the app is shutting down
+                while (await sock.receive())["type"] != "websocket.disconnect":
+                    pass
+
+            gone = asyncio.ensure_future(closed())
+            try:
+                while True:                                # without the wait for it, the app would end at the next event
+                    event = asyncio.ensure_future(q.get())
+                    await asyncio.wait({event, gone}, return_when=asyncio.FIRST_COMPLETED)
+                    if not event.done():
+                        event.cancel()
+                        break
+                    await sock.send_json(event.result().as_dict())
+            finally:
+                gone.cancel()
         except WebSocketDisconnect:
             pass
         except Exception as e:  # noqa: BLE001

@@ -47,6 +47,8 @@ async function loadReplay() {
   try { S.replay = await api("/api/replay"); } catch { S.replay = null; }
 }
 
+const progressText = p => `${p.stage} ${p.done}/${p.total}…`;
+
 /* The replay's events. "replay" is emitted when it starts or stops running, for the scan status beside the plays. */
 export async function onReplayEvent(topic, p) {
   const was = !!(S.replay || {}).running;
@@ -56,6 +58,8 @@ export async function onReplayEvent(topic, p) {
     S.replay = { ...(S.replay || {}), running: true, progress: { stage: "starting", done: 0, total: 1 } };
   } else if (topic === "replay.progress") {
     S.replay = { ...(S.replay || {}), running: true, progress: p };
+    const line = $("#replay-progress");
+    if (was && line) { line.textContent = progressText(p); return; }   // the rest stays: a weight may be being typed in
   } else {
     if (topic === "replay.failed") toast("Replay failed: " + (p.reason || "unknown error"), "bad");
     else toast(`Replay finished: ${p.trades} simulated trades. Strategy records are updated.`, "good");
@@ -109,7 +113,7 @@ function replayHTML() {
   const rp = S.replay || {};
   const labels = { ...((S.state.autopilot || {}).noise_labels || {}), ...EXTRA_CHECK_LABELS };
   const progress = rp.running && rp.progress
-    ? `<span class="muted">${escapeHtml(rp.progress.stage)} ${rp.progress.done}/${rp.progress.total}…</span>` : "";
+    ? `<span class="muted" id="replay-progress">${escapeHtml(progressText(rp.progress))}</span>` : "";
   const heldFrom = rp.held_out_from || {}, costs = rp.costs || {};
   const when = rp.ran_at
     ? `Last replay ${escapeHtml(new Date(rp.ran_at).toLocaleString())}: ${rp.trade_count} simulated trades — day-trade setups over the last ${rp.sessions} sessions` +

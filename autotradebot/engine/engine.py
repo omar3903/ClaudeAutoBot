@@ -888,9 +888,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 "Close them, or let their automatic exits finish, before switching.")
 
     def _locked(self) -> Optional[str]:
-        """While quitting with positions open, only exits may happen."""
+        """While quitting with positions open, only exits may happen - and nothing once the quit is done: what is
+        bought before the process has ended would be left without a record or a stop."""
         if not self.quit_state:
-            return None
+            return "AutoTradeBot has shut down: nothing new is done any more." if self._stop.is_set() else None
         entries, n = self._entries_note(self._entries_left() or []), len(self._positions_here())
         if entries and not n:
             return f"Quitting: nothing else can change until it's done. {entries}"
@@ -1742,7 +1743,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                 log.exception("could not save the scan")
         if not light:                                      # the light checks make no watchlist decision
             self._publish("watchlist.updated", **self.watchlist_state())
-        if not self.quit_state:
+        if not self.quit_state and not self._stop.is_set():
             try:
                 self.autopilot.consider(self.board.plays)
             except Exception:  # noqa: BLE001

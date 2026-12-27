@@ -26,7 +26,7 @@ from autotradebot.engine.reconcile import PositionCheck
 from autotradebot.engine.runtime import load_filters
 from autotradebot.risk.position_sizing import size_play
 from autotradebot.scanner.filters import TradeFilters
-from autotradebot.scanner.scanner import BENCHMARK
+from autotradebot.scanner.scanner import BENCHMARK, ScanResult
 from autotradebot.util import clock
 
 
@@ -1402,6 +1402,28 @@ def test_paper_quit_closes_everything_resets_and_shuts_down(engine):
     assert engine._account.cash == pytest.approx(engine.settings.config.account.paper_start_cash)
     assert "quit" not in engine.runtime.read()
     assert done.wait(3)
+
+
+def test_once_a_quit_is_done_nothing_is_entered_while_the_app_is_still_ending(engine, monkeypatch):
+    """The process takes a moment to end, and the quit has just freed Autopilot's slots."""
+    _open(engine, "AAPL")
+    _closes_fill(engine)
+    waiting = _play("MSFT")
+    engine.board.replace([waiting], ["MSFT"])
+    sent, looked = [], []
+    monkeypatch.setattr(engine.executor, "submit", lambda *a, **k: sent.append(a), raising=False)
+    monkeypatch.setattr(engine.autopilot, "consider", lambda plays: looked.append(plays))
+    monkeypatch.setattr(engine.scanner, "run_cycle",
+                        lambda *a, **k: ScanResult(kind="cycle", symbols=["MSFT"], plays=[waiting]))
+    engine._run_scan("cycle")
+    assert len(looked) == 1                                                # the scan does reach Autopilot
+    engine.on_shutdown = lambda: None
+    assert engine.begin_quit(close_all=True)["ok"] and engine.quit_state is None
+    refused = engine.approve_play(waiting.id, operator="autopilot")
+    assert not refused["ok"] and "shut down" in refused["reason"]
+    assert "shut down" in engine.enter_pair("AAA/BBB")["reason"]
+    engine._run_scan("cycle")                                              # one that was already on its way
+    assert len(looked) == 1 and sent == []
 
 
 def test_a_quit_can_keep_the_swing_positions_that_have_a_stop_at_the_broker(engine):
