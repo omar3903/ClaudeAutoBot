@@ -213,7 +213,9 @@ class Repository:
                     plays: Optional[List[Play]] = None) -> None:
         """The scan, and its plays: ``plays`` when given (the ones the board took - a setup already
         acted on this session isn't offered again, so it isn't logged again), else all of them. A play
-        whose row says it was decided - sent, filled, dismissed - keeps that row as it is."""
+        whose row says it was decided - sent, filled, dismissed - keeps that row as it is. Its long
+        explanation and its little chart are two thirds of a row and are read only on a trade's record:
+        they are saved once the play is taken (record_play)."""
         with session_scope() as s:
             s.merge(ScanRun(
                 id=result.run_id, kind=result.kind, started_at=_naive(result.started_at),
@@ -228,7 +230,9 @@ class Repository:
                 row = s.get(PlayLog, p.id)
                 if row is not None and row.status != "PROPOSED":
                     continue
-                s.merge(_keeping_refusal(row, _linked(s, _play_row(p))))
+                new = _play_row(p)
+                new.explanation, new.evidence = "", {k: v for k, v in new.evidence.items() if k != "spark"}
+                s.merge(_keeping_refusal(row, _linked(s, new)))
 
     def record_play(self, play: Play) -> None:
         with session_scope() as s:
