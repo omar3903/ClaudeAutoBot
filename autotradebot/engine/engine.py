@@ -690,21 +690,29 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The risk already at work on the account orders go to, in US dollars - what risk.max_open_risk_pct caps,
         so sizing (size_play's open_risk_used) gives a new trade only what's left under that ceiling. An open trade
         risks the distance from its entry to the stop it was opened with, times its shares - a stop moved since
-        doesn't hand its risk back; an entry order still working risks what it was sized for. Pair legs are left
-        out: their stops are placeholders, the desk closes the legs together. A trade's prices are dollars and so
-        is the account sizing sees (Account: US stocks are sized in dollars), so nothing needs converting.
+        doesn't hand its risk back; an entry order still working risks what it was sized for. A pair's legs have no
+        stop of their own to measure from - the one they are sent with is a placeholder, the desk closes them
+        together - so a pair counts once, for the risk it was sized at (its record's dollar_risk), from before its
+        legs are sent until neither is held. A trade's prices are dollars and so is the account sizing sees
+        (Account: US stocks are sized in dollars), so nothing needs converting.
         None when the open trades can't be read: no trades read would hand a new trade the whole ceiling, so the
         callers size nothing instead (_risk_used). The working entries are read first: one whose fill the order sync
-        books in between is then counted twice - working, and in the records - rather than not at all."""
+        books in between is then counted twice - working, and in the records - rather than not at all. The pairs being
+        entered are read before the legs held, for the same reason."""
         working = sum(float(w.get("risk") or 0.0) for w in self.working_entries() if not w.get("pair_leg"))
         try:
-            opens = self.repo.open_trades()
+            pairs = {p["id"]: p for p in self.repo.pair_trades(statuses=["ENTERING"]) if p["venue"] == self._venue}
+            opens = [t for t in self.repo.open_trades()
+                     if (t.get("broker") or "paper") == self._venue and not t.get("other_account")]
+            # by the legs held, not the pair's status: with the pairs desk off a pair stays OPEN once its legs are out
+            for pid in {t["pair_id"] for t in opens if t.get("pair_id")} - set(pairs):
+                pairs[pid] = self.repo.get_pair_trade(pid) or {}
         except Exception:  # noqa: BLE001
             log.debug("could not read the open trades for the open risk", exc_info=True)
             return None
-        total = 0.0
+        total = sum(float(p.get("dollar_risk") or 0.0) for p in pairs.values())
         for t in opens:
-            if t.get("pair_id") or (t.get("broker") or "paper") != self._venue or t.get("other_account"):
+            if t.get("pair_id"):
                 continue
             entry = float(t.get("entry_price") or 0.0)
             stop = float(t.get("initial_stop_price") or t.get("stop_price") or 0.0)

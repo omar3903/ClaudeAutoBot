@@ -1047,9 +1047,11 @@ Either way:
   untracked) use the same money. The day / swing split counts the bot's own trades.
 - The open-risk ceiling (`risk.max_open_risk_pct`, 4%) counts the risk already at
   work on the account: each open trade from its entry to the stop it opened with,
-  times its shares, plus the entries still working (pair legs aside) at the price
+  times its shares, plus the entries still working at the price
   each was sized at when it was sent - one whose fill is being saved counts as
-  working until its record is there. A new position is sized with only what's
+  working until its record is there. A pair counts once, for the risk it was sized
+  at, until both its legs are closed (the legs have no stop of their own to measure
+  from). A new position, a pair too, is sized with only what's
   left under it - and is refused when that isn't enough for one share (Autopilot
   asks again on its next pass: room frees as trades close). While the open trades
   can't be read, nothing is sized.
@@ -2111,7 +2113,9 @@ a pair that has lost twice its planned risk is closed at once, any time of day.
 **Size** - the first stock's dollars are the risk per trade (half-Kelly when the pairs' record
 calls for less, practice size until it is proven, times the Position Size factor - 0 enters none)
 over the z distance to the stop times the spread's standard deviation; the second leg is the hedge
-ratio times that. The risk is never more than the open-risk ceiling leaves. Each leg stays within
+ratio times that. The risk is never more than the open-risk ceiling leaves once the open trades and
+the pairs already on are counted, and what a pair risks is taken off what the next trade of any kind
+may. Each leg stays within
 `max_position_pct_of_equity` (`risk.practice_position_pct` of it at practice size), both together
 within the buying power and the trading capital.
 

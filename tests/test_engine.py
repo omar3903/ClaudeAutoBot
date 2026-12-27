@@ -2800,6 +2800,61 @@ def test_the_open_risk_counts_this_venues_trades_at_their_opening_stop_and_the_e
     assert engine.open_risk_usd() == pytest.approx(50.0 + 40.0 + 15.0)
 
 
+def _pair_record(engine, pid, risk, status="OPEN", venue="paper", legs=()):
+    """A pair trade on record, sized to risk ``risk``, with the ``legs`` of it that are held."""
+    engine.repo.create_pair_trade({"id": pid, "pair": "AAA/BBB", "first": "AAA", "second": "BBB", "side": "LONG_SPREAD",
+                                   "status": status, "venue": venue, "dollar_risk": risk})
+    for symbol in legs:
+        leg = _wide_play(symbol, stop=50.0)                                 # a placeholder: $1,500 on 30 shares
+        leg.pair_id = pid
+        _hold(engine, leg, 30, venue=venue)
+
+
+def test_a_pair_counts_toward_the_open_risk_once_for_what_it_was_sized_to_risk(engine):
+    _pair_record(engine, "entering", 300.0, status="ENTERING")                  # its legs' orders are working
+    _pair_record(engine, "on", 200.0, legs=("AAA", "BBB"))
+    _pair_record(engine, "half_off", 70.0, status="CLOSING", legs=("BBB",))
+    _pair_record(engine, "unwinding", 5.0, status="FAILED", legs=("AAA",))      # its one leg is still to be closed
+    _pair_record(engine, "gone", 4_000.0)                                       # both legs closed: nothing at risk
+    _pair_record(engine, "elsewhere", 4_000.0, venue="ibkr-paper", legs=("AAA", "BBB"))
+    _pair_record(engine, "failed", 4_000.0, status="FAILED")
+    assert engine.open_risk_usd() == pytest.approx(300.0 + 200.0 + 70.0 + 5.0)
+
+
+def test_pairs_and_other_trades_together_stay_under_the_open_risk_ceiling(engine, monkeypatch):
+    """Three pairs entered on the simulator with the risk of each turned up: each is given what the ones before it
+    leave under the ceiling, and so is the next trade that isn't a pair."""
+    from autotradebot.data.market_data import quote_from_price
+    from autotradebot.pairs import desk
+    from test_pair_desk import _closes, _model
+
+    pairs, prices, frames = [("AAA", "AAB"), ("BBA", "BBB"), ("CCA", "CCB")], {}, {}
+    for first, second in pairs:
+        frames.update(_closes(first, second))
+        frames[first]["close"] = 100.0 * (frames[first]["close"] / 100.0) ** 8     # a wide spread: 4% either side
+        prices.update({first: 89.0, second: 50.0})                              # it has dropped: long it
+    monkeypatch.setattr(desk.clock, "current_session", lambda *a: clock.Session.REGULAR)
+    monkeypatch.setattr(engine.md, "daily_frame", frames.get)
+    monkeypatch.setattr(engine, "_quotes", lambda symbols: {s: prices[s] for s in symbols})
+    engine._broker._quote = lambda s: quote_from_price(s, prices[s])
+    monkeypatch.setattr(engine.autopilot, "proof_missing", lambda *a: None)
+    monkeypatch.setattr(engine.settings.config.risk, "max_position_pct_of_equity", 25.0)
+    engine.pairs.models = [_model(first, second) for first, second in pairs]
+    engine.set_filters(timeframes=["SWING"])
+    assert engine.set_size_factor(3)["ok"]
+    engine._refresh_account()
+    ceiling = engine._account.equity * engine.settings.config.risk.max_open_risk_pct / 100.0
+
+    out = [engine.enter_pair(f"{first}/{second}") for first, second in pairs]
+    second, first = [p["dollar_risk"] for p in engine.repo.pair_trades(statuses=["OPEN"])]    # (newest first)
+    assert first > 0.5 * ceiling and 0.0 < second <= ceiling - first
+    assert [o["ok"] for o in out] == [True, True, False]                        # nothing left for the third
+    assert engine.open_risk_usd() == pytest.approx(first + second)
+    p = _wide_play("T04", stop=95.0)
+    engine.board.replace([p])
+    assert first + second + engine.assess_play(p.id)["order_preview"]["est_risk"] <= ceiling
+
+
 def test_an_entry_booked_while_the_open_risk_is_read_counts_twice_never_not_at_all(engine, monkeypatch):
     play, booked = _wide_play("AAA", stop=95.0), []                          # 10 shares, $50 at its stop
     working = {"symbol": "AAA", "timeframe": "SWING", "qty": 10, "notional": 1000.0, "risk": 50.0, "pair_leg": False}
