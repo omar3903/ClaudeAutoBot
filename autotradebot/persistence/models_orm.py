@@ -11,6 +11,7 @@ order_audit        every order placed, cancel or change asked for, and error the
 insider_trades     open-market insider purchases and sales, from SEC Form 4 filings
 filings_read       the SEC filings already read, so none is fetched twice
 news_items         company headlines and 8-K filings, with their sentiment
+social_readings    how much each stock was talked about on X and Reddit, and in what tone, day by day
 daily_reviews      the 16:15 review of each session
 pair_trades        a pair trade's two legs and its z-score model
 sim_trades         the replay's simulated trades, with the features at the signal (research/dataset.py)
@@ -279,6 +280,26 @@ class NewsLog(Base):
     sentiment: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)  # -1 .. 1
     sentiment_conf: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)
     fetched_at: Mapped[dt.datetime] = mapped_column(sa.DateTime, default=_utcnow)
+
+
+class SocialLog(Base):
+    """What social media said about a stock on a day (signals/social.py): as it stood on a source's list last read before
+    the open, on the one last read that day, and when the app asked about it by name because it had a play in it."""
+
+    __tablename__ = "social_readings"
+
+    day: Mapped[dt.date] = mapped_column(sa.Date, primary_key=True)            # New York
+    part: Mapped[str] = mapped_column(sa.String(4), primary_key=True)          # pre (before the open) / day / own (asked)
+    source: Mapped[str] = mapped_column(sa.String(12), primary_key=True)       # x / reddit / apewisdom
+    symbol: Mapped[str] = mapped_column(sa.String(16), primary_key=True)
+    read_at: Mapped[dt.datetime] = mapped_column(sa.DateTime)                  # UTC
+    mentions: Mapped[Optional[int]] = mapped_column(sa.Integer, nullable=True)  # none: the source doesn't know the stock
+    spread: Mapped[Optional[int]] = mapped_column(sa.Integer, nullable=True)   # the people or threads they come from
+    tone: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)     # -1 .. 1
+    bull: Mapped[Optional[int]] = mapped_column(sa.Integer, nullable=True)     # % of the posts
+    bear: Mapped[Optional[int]] = mapped_column(sa.Integer, nullable=True)
+    attention: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)  # 0 .. 100, of the day so far
+    usual: Mapped[Optional[float]] = mapped_column(sa.Float, nullable=True)    # of a whole day - see signals/social.py
 
 
 class DailyReviewLog(Base):

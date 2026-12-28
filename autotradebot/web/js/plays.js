@@ -9,6 +9,7 @@ import { loadOpen, openRecord, showTab } from "./blotter.js";
 import { orderMark } from "./orders.js";
 import { openChart } from "./chart.js";
 import { openSignals } from "./signals.js";
+import { socialLines } from "./social.js";
 import { watchPrice } from "./price.js";
 
 const DONE = new Set(["ACCEPTED", "SUBMITTED", "WORKING", "PARTIAL", "FILLED", "ERROR"]);
@@ -103,6 +104,12 @@ function signalMark(p) {
   const ev = p.evidence || {}, delta = Number(ev.signal_nudge || 0);
   if (!ev.signal_reasons) return "";
   return `<span class="badge sig-mark ${delta > 0 ? "good" : delta < 0 ? "bad" : ""}" title="Signals ${delta > 0 ? "+" : ""}${delta.toFixed(3)}: ${escapeHtml(ev.signal_reasons)}">signal</span>`;
+}
+
+/** A stock talked about far more than usual on social media: click for the list. It moved nothing - it says to look twice. */
+function talkMark(p) {
+  const note = (p.evidence || {}).social_note;
+  return note ? `<span class="badge faint sig-mark talk-mark" title="Far more talk than usual on social media. ${escapeHtml(note)}. The score doesn't count it.">talk</span>` : "";
 }
 
 /* How far a price is past the play's entry in R (negative: short of it), or null when the play has no risk. */
@@ -218,7 +225,7 @@ function playRow(p) {
       ? `<span class="badge ${p.status === "ERROR" ? "bad" : "good"}" data-term="executed">${p.status === "FILLED" ? "✓ executed" : p.status.toLowerCase()}</span>`
       : `<span class="info-dot">i</span>`;
   const html = `
-    <td class="sym">${escapeHtml(p.symbol)} ${sectorTag(p.sector)}${orderMark(p)}${signalMark(p)}${apMark}${p.extended_hours_ok ? '<span class="ext" data-term="ext">ext</span>' : ""}${isNoisy(p) && !done ? `<span class="badge warn" data-term="noise" title="${escapeHtml(p.noise.map(noiseLabel).join(", "))}">noisy</span>` : ""}</td>
+    <td class="sym">${escapeHtml(p.symbol)} ${sectorTag(p.sector)}${orderMark(p)}${signalMark(p)}${talkMark(p)}${apMark}${p.extended_hours_ok ? '<span class="ext" data-term="ext">ext</span>' : ""}${isNoisy(p) && !done ? `<span class="badge warn" data-term="noise" title="${escapeHtml(p.noise.map(noiseLabel).join(", "))}">noisy</span>` : ""}</td>
     <td>${sideBadge(p.side)}</td>
     <td>${stratLabel(p.strategy)} ${recordChip(p.record)}</td>
     <td class="tf">${tfLabel(p.timeframe)}</td>
@@ -471,9 +478,10 @@ function evidenceHTML(ev) {
       (ne ? `<span>Next earnings</span><span>${escapeHtml(ne.date)} ${escapeHtml({ bmo: "before the open", amc: "after the close", dmh: "during the session" }[ne.hour] || "")} - ${ne.sessions === 0 ? "today" : ne.sessions === 1 ? "next session" : `in ${ne.sessions} sessions`}</span>` : "") +
       `</div>`);
   }
+  if (ev.social) blocks.push(`<h4>Social media</h4>${socialLines(ev.social)}<div class="muted">The score and the order don't count it.</div>`);
   const skip = new Set(["signal", "dcf", "football_field", "spark", "verdict", "peer_median", "target_multiples", "peers",
     "price_character", "vol_forecast", "market_regime", "evidence_weight", "at_entry", "hold_from_half_life",
-    "market_move", "next_earnings", "as_confirmed", "last_look"]);
+    "market_move", "next_earnings", "as_confirmed", "last_look", "social", "social_note"]);
   const rest = Object.entries(ev).filter(([k]) => !skip.has(k));
   if (rest.length) {
     blocks.push(`<h4>Signal detail</h4><div class="kv">` +
@@ -560,7 +568,7 @@ export function initPlays() {
     if (!p) return;
     if (e.target.closest(".chart-btn")) openChart(p);
     else if (e.target.closest(".order-mark")) showTab("orders");
-    else if (e.target.closest(".sig-mark")) openSignals(p.symbol);
+    else if (e.target.closest(".sig-mark")) openSignals(p.symbol, e.target.closest(".talk-mark") ? "social" : "stocks");
     else selectPlay(p.id);
   });
   body.addEventListener("mousemove", e => {

@@ -4399,7 +4399,8 @@ def _explained_play(symbol, strategy="setup_a"):
     p = _play(symbol, strategy=strategy)
     p.rationale, p.explanation, p.invalidation = "one line", "THE EDGE ... " * 200, "a close below 95.00"
     p.evidence = {"spark": [100.0 + i / 10 for i in range(60)], "signal_nudge": 0.02, "signal_reasons": "a filing",
-                  "expected_r": 0.6, "bar_at": "2026-01-05T15:30:00+00:00", "vol_forecast": {"vol": 0.02}}
+                  "expected_r": 0.6, "bar_at": "2026-01-05T15:30:00+00:00", "vol_forecast": {"vol": 0.02},
+                  "social": {"x": {"mentions": 120}}, "social_note": "X: attention 71 so far"}
     return p
 
 
@@ -4414,7 +4415,8 @@ def test_the_board_push_sends_only_what_the_dashboard_reads_of_a_play(engine, mo
     for row in rows:
         assert DASHBOARD_READS <= set(row)
         assert not {"explanation", "invalidation", "tags", "probability", "notional"} & set(row)
-        assert row["evidence"] == {"signal_nudge": 0.02, "signal_reasons": "a filing", "expected_r": 0.6}
+        assert row["evidence"] == {"signal_nudge": 0.02, "signal_reasons": "a filing", "expected_r": 0.6,
+                                   "social_note": "X: attention 71 so far"}
         # Autopilot's verdict and the replay record go whole
         assert set(row["autopilot"]) == {"eligible", "why_not", "waiting", "acted", "skipped", "reason"}
         assert row["autopilot"]["why_not"] == "Autopilot is off" and row["record"]["why"]
@@ -4872,6 +4874,22 @@ def test_the_plays_autopilot_would_take_stream_ahead_of_the_rest_while_on_offer(
 
     plays[2].status = PlayStatus.ACCEPTED                                   # sent since: no longer a play on offer
     assert engine._resync_streams() == ["T03", "T04"]
+
+
+def test_social_media_is_asked_about_the_stocks_held_and_the_plays_autopilot_may_take(engine, monkeypatch):
+    from autotradebot.core.enums import PlayStatus
+
+    plays = [_play("T03"), _play("T04", strategy="abcd_pattern"), _play("T05"), _play("T06", strategy="abcd_pattern"), _play("T07")]
+    for p, score in zip(plays, (0.9, 0.7, 0.5, 0.3, 0.95)):
+        p.score = score
+    engine.board.replace(plays, None)
+    plays[-1].status = PlayStatus.ACCEPTED                                  # sent since: no longer a play on offer
+    monkeypatch.setattr(engine, "_open_trades", lambda: [{"symbol": "T09"}])
+    engine._ap_candidates = ("T05",)                                        # what Autopilot would take this moment
+    asks = engine.signals.social._plays
+    assert asks() == (["T09", "T05"], ["T03", "T04", "T05", "T06"])
+    monkeypatch.setattr(engine.autopilot, "strategies", ["abcd_pattern"])   # and the setups it is set to take
+    assert asks() == (["T09", "T05", "T04", "T06"], ["T03", "T04", "T05", "T06"])
 
 
 def test_the_watch_tier_streams_after_the_positions_and_plays(engine, monkeypatch):

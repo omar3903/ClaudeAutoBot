@@ -311,3 +311,157 @@ def test_a_replay_in_progress_leaves_a_weight_being_typed_alone(page):
     """)
     assert 'id="replay-progress"' in out["drawn"]
     assert out["kept"] == "a weight is being typed" and out["progress"] == "day trades 3/40…"
+
+
+# ---- social media --------------------------------------------------------------------------------- #
+#: the Signals page's answer with a list from each source, at 10:40 of a Monday; what the scenario changes in it goes in
+#: before the page opens
+SIGNALS = """
+Date.now = () => Date.parse("2026-12-28T15:40:00Z");
+const { S } = await load("state.js"), { openSignals } = await load("signals.js");
+const at = "2026-12-28T14:05:00+00:00", source = (key, title, keyed, more) => ({ key, title, keyed, read_at: at, stocks: 200, asked: 0,
+  asked_at: null, typical: null, error: "", ...more });
+const loud = { mentions: 1204, spread: 840, bull: 62, bear: 8, lean: 15, attention: 71.2, usual: 35, unusual: true, read_at: at };
+const quiet = { mentions: 0, asked: true, read_at: "2026-12-28T15:10:00+00:00" };
+const social = { key: true, own_error: "", poll_minutes: 30, requests_left: 231, stocks: 312,
+  sources: [source("x", "X", true, { asked: 24, asked_at: quiet.read_at, typical: 36 }), source("reddit", "Reddit", true, { stocks: 100, typical: 11.5 }),
+            source("apewisdom", "Reddit mentions", false, { stocks: 57 })],
+  rows: [{ symbol: "SOCA", note: "X: attention 71", followed: true, readings: { x: loud, apewisdom: { mentions: 41, usual: 6, unusual: true, read_at: at } } },
+         { symbol: "SOCQ", note: "", followed: true, readings: { x: quiet, reddit: { mentions: 40, bull: 10, bear: 30, lean: -15, read_at: at } } },
+         { symbol: "SOCN", note: "", followed: false, readings: { x: { mentions: 30, bull: 40, bear: 10, lean: 14, read_at: at }, reddit: { mentions: 30, bull: 40, bear: 10, lean: -14, read_at: at } } },
+         { symbol: "<b>", note: "", followed: false, readings: { reddit: { mentions: 1, spread: 1, attention: 12, usual: 11, bull: 100, bear: 0, read_at: at }, apewisdom: { mentions: 5, read_at: at } } }] };
+const page = { enabled: true, checking: false, report: {}, sentiment: {}, settings: {}, signals: [], filings: [], headlines: [],
+  calendar: { reports: 0 }, boosts: {}, strategies: {}, days: 30, social };
+const plain = html => html.replace(/<[^>]+>/g, " ").replace(/\\s+/g, " ").trim(), text = () => plain(el("#signals-body").innerHTML);
+const cells = () => [...el("#signals-body").innerHTML.matchAll(/<tr.*?<\\/tr>/gs)].map(([row]) => [...row.matchAll(/<t[hd].*?<\\/t[hd]>/gs)].map(([c]) => plain(c)));
+answers["/api/signals"] = () => page;
+answers["/api/signals/stock/SOCA"] = () => ({ symbol: "SOCA", filings: [], headlines: [], social: { x: loud, apewisdom: { mentions: 5, read_at: at } } });
+"""
+
+
+def test_the_signals_page_shows_the_talk_against_each_stocks_usual(page):
+    out = page(SIGNALS + """
+        openSignals("SOCA", "social"); await settle();
+        return { html: el("#signals-body").innerHTML, shown: text(), table: cells() };
+    """)
+    assert "Social media · 312" in out["shown"]
+    assert "Posts on X 30 min ago 200 stocks read Mon 09:05 AM ET · asked about 24 more the bot has plays in · 231 requests left this month · Adanos" in out["shown"]
+    assert "Posts on Reddit 2 h ago 100 stocks read Mon 09:05 AM ET · Adanos" in out["shown"]
+    assert "Reddit mentions 2 h ago 57 stocks · every 30 min from 4 AM to 8 PM on trading days · ApeWisdom" in out["shown"]
+    assert "For the typical stock the bullish posts less the bearish ones come to 36 points on X and 12 on Reddit;" in out["shown"]
+    head, *rows = out["table"]
+    assert head == ["Stock", "Attention on X Mon 09:05 AM ET", "Tone on X", "Attention on Reddit Mon 09:05 AM ET", "Tone on Reddit",
+                    "Reddit mentions, 24 hours Mon 09:05 AM ET"]
+    assert rows == [
+        ["SOCA followed", "71 usually 35 unusual 1,204 posts by 840 people", "62% bullish, 8% bearish more bullish than most stocks",
+         "–", "–", "41 6 the day before unusual"],
+        ["SOCQ followed", "– no posts since the evening before Mon 10:10 AM ET", "–",      # asked at its own time
+         "– 40 posts", "10% bullish, 30% bearish less bullish than most stocks", "–"],
+        ["SOCN", *["– 30 posts", "40% bullish, 10% bearish about like most stocks"] * 2, "–"],
+        ["&lt;b&gt;", "–", "–", "12 usually 11 1 post in 1 thread", "100% bullish, 0% bearish too few posts to tell", "5"]]      # a name is only text
+    assert out["html"].count('<tr class="open">') == 1 and "<td><b><b>" not in out["html"]
+
+
+def test_the_signals_page_says_what_social_media_still_needs(page):
+    out = page(SIGNALS + """
+        const seen = {}, show = async name => { openSignals("SOCA", "social"); await settle(); seen[name] = text(); };
+        Object.assign(social, { key: false, rows: [], stocks: 0 });
+        await show("without");
+        for (const s of social.sources) s.read_at = s.asked_at = null;
+        social.key = true; await show("added");
+        social.sources[0].error = "the key wasn't accepted - check it in Connections"; await show("refused");
+        return seen;
+    """)
+    assert "Posts on X and Reddit No key Free from adanos.com: add it in Connections" in out["without"]
+    assert "stocks read" not in out["without"] and "57 stocks" in out["without"]
+    assert "Posts on X not yet the first reading comes within a minute" in out["added"] and "No key Free" not in out["added"]
+    assert "Nothing read yet - the first lists come within a minute of the app's start." in out["added"]
+    assert "Posts on X Couldn't be read the key wasn&#39;t accepted" in out["refused"]
+    assert "Nothing could be read yet - the cards above say why." in out["refused"] and "Nothing read yet" not in out["refused"]
+
+
+def test_a_source_that_fails_is_named_with_its_own_time_and_an_old_one_with_its_date(page):
+    out = page(SIGNALS + """
+        const reddit = social.sources[1];
+        reddit.error = "it answered 503"; reddit.read_at = "2026-12-25T14:05:00+00:00";
+        openSignals("SOCA", "social"); await settle(); const days = text();
+        reddit.read_at = "2026-12-16T14:05:00+00:00";
+        openSignals("SOCA", "social"); await settle(); const weeks = text();
+        reddit.read_at = null;
+        openSignals("SOCA", "social"); await settle();
+        return { days, weeks, never: text(), columns: cells()[0] };
+    """)
+    assert "Posts on X 30 min ago 200 stocks" in out["days"]
+    assert "Posts on Reddit Couldn't be read it answered 503 · last read Fri 09:05 AM ET" in out["days"]
+    assert "it answered 503 · last read Wed, Dec 16, 09:05 AM ET" in out["weeks"]
+    assert "it answered 503 Reddit mentions" in out["never"]
+    assert [c.split(" Mon")[0] for c in out["columns"]] == ["Stock", "Attention on X", "Tone on X", "Reddit mentions, 24 hours"]
+
+
+def test_the_card_of_x_tells_its_list_from_the_stocks_asked_about(page):
+    out = page(SIGNALS + """
+        const x = social.sources[0], seen = {}, show = async name => {
+          openSignals("SOCA", "social"); await settle(); seen[name] = text().match(/Posts on X (.*?) Posts on Reddit/)[1]; };
+        x.read_at = "2026-12-28T15:31:00+00:00"; await show("later");              // the list was read again after asking
+        x.error = "it answered 503"; x.asked_at = "2026-12-28T15:36:00+00:00"; await show("failed");
+        x.error = ""; social.own_error = "<i>no answer in time"; await show("own");
+        return { ...seen, told: text().split("plays failed").length - 1 };
+    """)
+    assert out["later"].startswith("9 min ago 200 stocks read Mon 10:31 AM ET · asked about 24 more the bot has plays in ·")
+    assert out["failed"] == "Couldn't be read it answered 503 · last read 9 min ago"
+    assert out["own"] == ("4 min ago 200 stocks read Mon 10:31 AM ET · asked about 24 more the bot has plays in · the last request"
+                          " about the bot's plays failed: &lt;i&gt;no answer in time · 231 requests left this month · Adanos")
+    assert out["told"] == 1                                   # it is X that is asked
+
+
+def test_a_stocks_story_has_what_is_said_about_it_and_switched_off_its_tab_is_gone(page):
+    out = page(SIGNALS + """
+        page.signals = [{ symbol: "SOCA", filings: [], effect: { LONG: { delta: 0, why: [] }, SHORT: { delta: 0, why: [] } } }];
+        const tab = () => (el("#signals-body").innerHTML.match(/class="seg mini active" data-view="(\\w+)"/) || [])[1];
+        const said = () => el("#signals-sub").textContent + el("#signals-tools").innerHTML;
+        openSignals("SOCA", "social"); await settle(); const on = [tab(), said()];
+        page.social = null;                                   // switched off in the settings: the stocks show, and the open one's story
+        openSignals("SOCA", "social"); await settle();
+        return { on, off: [tab(), said()], shown: text(), story: plain(el('[data-story="SOCA"] td').innerHTML) };
+    """)
+    assert out["on"][0] == "social" and out["off"][0] == "stocks" and "Social media" not in out["shown"]
+    assert out["on"][1].count("social media") == 2 and "The lists of X and Reddit stay as read" in out["on"][1]
+    assert "social media" not in out["off"][1] and "latest filings and the news now" in out["off"][1]
+    assert ("On social media X 1,204 posts by 840 people · 62% bullish, 8% bearish (more bullish than most stocks)"
+            " · attention 71 so far, usually 35 in a whole day unusual Mon 09:05 AM ET") in out["story"]
+    assert "Reddit mentions 5 mentions in 24 hours Mon 09:05 AM ET" in out["story"]
+
+
+def test_a_play_shows_what_is_said_about_its_stock_and_a_badge_only_when_it_is_unusual(page):
+    out = page(OPENED + """
+        const rows = [], create = document.createElement;
+        document.createElement = tag => { const e = create(tag); rows.push(e); return e; };        // the row as it is drawn
+        const row = p => { rows.length = 0; push(p); return rows.map(r => r.innerHTML).join(""); };
+        const social = { x: { mentions: 120, spread: 96, bull: 90, bear: 1, lean: 40, attention: 71, usual: 35, unusual: true,
+          read_at: "2026-12-28T14:05:00+00:00" } };
+        const usual = row({ ...play, evidence: { social } });
+        assessed = { ...play, evidence: { social, social_note: 'X: attention 71 so far"' } };
+        const loud = row(assessed);
+        selectPlay("ply_1"); await settle();
+        return { usual, loud, panel: el("#detail-body").innerHTML.replace(/<[^>]+>/g, " ").replace(/\\s+/g, " ") };
+    """)
+    assert out["usual"] == ""                                 # usual talk changes nothing in the row: it isn't drawn again
+    assert "talk-mark" in out["loud"] and "attention 71 so far&quot;. The score doesn't count it." in out["loud"]
+    assert ("Social media X 120 posts by 96 people · 90% bullish, 1% bearish (more bullish than most stocks)"
+            " · attention 71 so far, usually 35 in a whole day") in out["panel"]
+    assert "social_note" not in out["panel"] and "The score and the order don't count it." in out["panel"]
+
+
+def test_the_talk_badge_opens_the_social_media_tab(page):
+    out = page(SIGNALS + """
+        const { initPlays } = await load("plays.js"), heard = {}, seen = {};
+        el("#plays-body").addEventListener = (type, act) => { heard[type] = act; };
+        S.plays = [{ id: "ply_1", symbol: "SOCA" }];
+        initPlays();
+        for (const badges of [[".sig-mark", ".talk-mark"], [".sig-mark"]]) {
+          heard.click({ target: { closest: s => badges.includes(s) ? {} : s.startsWith("tr") ? { dataset: { id: "ply_1" } } : null } });
+          await settle(); seen[badges.at(-1)] = (el("#signals-body").innerHTML.match(/class="seg mini active" data-view="(\\w+)"/) || [])[1];
+        }
+        return seen;
+    """)
+    assert out == {".talk-mark": "social", ".sig-mark": "stocks"}

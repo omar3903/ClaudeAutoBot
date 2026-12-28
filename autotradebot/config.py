@@ -17,7 +17,7 @@ import datetime as dt
 import functools
 import os
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import yaml
 from dotenv import load_dotenv
@@ -71,6 +71,8 @@ class Secrets(BaseSettings):
 
     # Finnhub company news (free key from finnhub.io; optional)
     finnhub_api_key: str = ""
+    # Adanos: what is said about stocks on X and Reddit (free key from adanos.com; optional)
+    adanos_api_key: str = ""
 
     # database
     database_url: str = ""
@@ -495,7 +497,7 @@ class JournalCfg(_Model):
 
 
 class SignalsCfg(_Model):
-    """Insider trades, company news and headline sentiment - see autotradebot/signals/."""
+    """Insider trades, company news, headline sentiment and social media - see autotradebot/signals/."""
 
     enabled: bool = True
     insider_poll_minutes: float = 3.0          # how often SEC's live feed of Form 4 filings is read
@@ -516,6 +518,18 @@ class SignalsCfg(_Model):
     boost_news: float = 0.06                   # at a news sentiment of +1 or -1
     calendar_hours: float = 6.0                # how often Finnhub's earnings calendar is read (with a key)
     calendar_days_ahead: int = 30              # how far ahead it's read
+    social: bool = True                        # what is said about stocks on Reddit and X (signals/social.py)
+    social_poll_minutes: float = 30.0          # how often the list that needs no key is read, 4 AM to 8 PM
+    #: when the lists behind the Adanos key are read on a trading day, New York time - three requests each time, of
+    #: the free plan's 250 a month
+    social_times: List[str] = Field(default_factory=lambda: ["09:05"])
+    social_requests: int = 7                   # a trading day, about the app's own stocks: ten stocks each (0 = none)
+
+    @field_validator("social_times", mode="after")
+    @classmethod
+    def _times_of_day(cls, value: List[str]) -> List[str]:
+        """Times like 09:05 - one that doesn't read as one is refused, with the setting named."""
+        return sorted(dt.time.fromisoformat(t.strip()).strftime("%H:%M") for t in value)
 
 
 class DatabaseCfg(_Model):

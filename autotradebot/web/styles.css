@@ -472,7 +472,7 @@ button.link:hover{text-decoration:underline; filter:none}
 .signal-sources div span{display:block}
 .signals-table td{vertical-align:top; padding:6px}
 .signals-table tr.mover{cursor:pointer}
-.signals-table tr.mover:hover, .signals-table tr.mover.open{background:var(--sel)}
+.signals-table tr.mover:hover, .signals-table tr.open{background:var(--sel)}
 .sig-mark{font-size:10px; margin-left:4px; cursor:pointer}
 .badge.faint{color:var(--muted); font-weight:600}
 /* a play's replay record, beside its setup; in the detail panel with the setup's off switch */

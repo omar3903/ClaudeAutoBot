@@ -1,13 +1,14 @@
 /* The Signals page, opened from the top bar (signals/ on the server): where the signals come from and
    whether each source is working, the stocks with unusual insider trading or news and what that does
-   to their plays, every insider filing with how long after the trade it was filed, and the latest
-   headlines with the tone FinBERT reads in them. */
-import { $, $$, api, escapeHtml, fmtEt, num, post, usd } from "./util.js";
+   to their plays, every insider filing with how long after the trade it was filed, the latest
+   headlines with the tone FinBERT reads in them, and what is said on social media. */
+import { $, $$, api, count, escapeHtml, fmtEt, num, post, usd } from "./util.js";
 import { toastResult } from "./ui.js";
 import { openConnections } from "./connections.js";
 import { openStrategies } from "./strategies.js";
 import { sheet, sheetOpen } from "./sheet.js";
 import { watchPrice } from "./price.js";
+import { socialLines, socialTable } from "./social.js";
 
 let view = "stocks";
 let open = null;                 // the stock whose story is showing
@@ -20,13 +21,13 @@ const safeUrl = u => /^https:\/\//.test(u || "") ? u : "";
 
 export function initSignals() { $("#btn-signals").onclick = () => openSignals(); }
 
-export function openSignals(symbol) {
+export function openSignals(symbol, tab = "stocks") {
   sheet("signals", "Signals").classList.remove("hidden");
-  if (symbol) { view = "stocks"; open = symbol; }
+  if (symbol) { view = tab; open = symbol; }
   load();
 }
 
-/** The server finished a pass over the filings or the news. */
+/** The server finished a pass over the filings, the news or the social-media lists. */
 export function signalsUpdated() { if (sheetOpen("signals")) load(); }
 
 function ago(iso) {
@@ -40,19 +41,22 @@ async function load() {
   let d;
   try { d = await api("/api/signals"); } catch { body.innerHTML = `<div class="empty">Couldn't load the signals.</div>`; return; }
   if (!sheetOpen("signals")) return;
-  $("#signals-sub").textContent = "Insider trades and company news - they nudge the scores of plays on the same stocks";
+  if (view === "social" && !d.social) view = "stocks";
+  $("#signals-sub").textContent = `Insider trades and company news - they nudge the scores of plays on the same stocks${d.social ? " - and social media, which doesn't" : ""}`;
   $("#signals-tools").innerHTML = `<button class="mini" id="signals-check" ${d.enabled && !d.checking ? "" : "disabled"}
-    title="Read SEC's latest filings and the news now instead of waiting for the next pass">${d.checking ? "Checking…" : "Check now"}</button>`;
+    title="Read SEC's latest filings${d.social ? ", the news and social media" : " and the news"} now instead of waiting for the next pass${d.social && d.social.key
+      ? ". The lists of X and Reddit stay as read at their set time: every reading uses some of the month's requests" : ""}">${d.checking ? "Checking…" : "Check now"}</button>`;
   $("#signals-check").onclick = async e => {
     e.currentTarget.disabled = true;
     toastResult(await post("/api/signals/check"));
     setTimeout(load, 1500);
   };
-  const lists = { stocks: d.signals, filings: d.filings, news: d.headlines };
+  const tabs = [["stocks", "Stocks with signals", d.signals.length], ["filings", "Insider filings", d.filings.length],
+    ["news", "Headlines", d.headlines.length], ...(d.social ? [["social", "Social media", d.social.stocks]] : [])];
   body.innerHTML = `${sourcesHTML(d)}
     <div class="movers-head">
-      <div class="seg-group">${[["stocks", "Stocks with signals"], ["filings", "Insider filings"], ["news", "Headlines"]].map(([k, label]) =>
-        `<button class="seg mini ${view === k ? "active" : ""}" data-view="${k}">${label} · ${lists[k].length}</button>`).join("")}</div>
+      <div class="seg-group">${tabs.map(([k, label, n]) =>
+        `<button class="seg mini ${view === k ? "active" : ""}" data-view="${k}">${label} · ${n}</button>`).join("")}</div>
     </div>
     <div id="signals-view">${viewHTML(d)}</div>`;
   $$("[data-view]", body).forEach(b => { b.onclick = () => { view = b.dataset.view; load(); }; });
@@ -83,6 +87,7 @@ function sourcesHTML(d) {
       ${!d.finnhub ? card("Earnings calendar", "Needs the Finnhub key", "reports ahead of time, with estimates", "loss")
         : card("Earnings calendar", d.calendar.fetched_at ? ago(d.calendar.fetched_at) : "not read yet",
           `${d.calendar.reports.toLocaleString()} reports kept · every ${num(d.calendar.hours, 0)} h`)}
+      ${d.social ? socialCards(d.social, card) : ""}
       ${lag ? card("Insiders filed", `${num(lag.median_days, lag.median_days % 1 ? 1 : 0)} business day${lag.median_days === 1 ? "" : "s"}`, `median after the trade · ${Math.round(lag.on_time * 100)}% within SEC's 2 days`) : ""}
     </div>
     ${errors.length ? `<ul class="warnings">${errors.map(([what, e]) => `<li>The last ${escapeHtml(what)} check had a problem: ${escapeHtml(e)}</li>`).join("")}</ul>` : ""}
@@ -92,7 +97,24 @@ function sourcesHTML(d) {
       <button class="link" data-go="strategies">Strategies</button></p>`;
 }
 
+/** A card for each source: when it last said something and about how many stocks, or why it couldn't be read. */
+function socialCards(s, card) {
+  const note = q => !q.keyed ? `${count(q.stocks)} stocks · every ${num(s.poll_minutes, 0)} min from 4 AM to 8 PM on trading days · ApeWisdom`
+    : [`${count(q.stocks)} stocks read ${escapeHtml(fmtEt(q.read_at))}`, q.asked ? `asked about ${count(q.asked)} more the bot has plays in` : "",
+      q.key === "x" && s.own_error ? `the last request about the bot's plays failed: ${escapeHtml(s.own_error)}` : "",
+      q.key === "x" && s.requests_left != null ? `${count(s.requests_left)} requests left this month` : "", "Adanos"].filter(Boolean).join(" · ");
+  const state = q => {
+    const title = q.keyed ? `Posts on ${escapeHtml(q.title)}` : escapeHtml(q.title);
+    if (q.error) return card(title, "Couldn't be read", `${escapeHtml(q.error)}${q.read_at ? ` · last read ${ago(q.read_at)}` : ""}`, "loss");
+    const latest = Date.parse(q.asked_at) > Date.parse(q.read_at) ? q.asked_at : q.read_at;
+    return card(title, ago(latest), latest ? note(q) : "the first reading comes within a minute");
+  };
+  return s.sources.filter(q => s.key || !q.keyed).map(state).join("") + (s.key ? ""
+    : `<div><label>Posts on X and Reddit</label><b class="loss">No key</b><span class="muted small">Free from adanos.com: <button class="link" data-go="connections">add it in Connections</button></span></div>`);
+}
+
 function viewHTML(d) {
+  if (view === "social" && d.social) return socialTable(d.social, open);
   if (view === "filings") return filingsHTML(d.filings, d.filing_delays, d.days, true);
   if (view === "news") return headlinesHTML(d.headlines, true);
   if (!d.signals.length) return `<p class="muted">No stock has a signal right now. Unusual insider trading shows up here as SEC publishes the filings;
@@ -145,6 +167,7 @@ async function openStock(symbol, keep = false) {
     <p class="muted small">${d.earnings.filter(e => e.eps_actual != null).map(e => `${escapeHtml(e.date)}: EPS ${num(e.eps_actual)} vs ${num(e.eps_estimate)} estimated${e.surprise != null ? ` (${e.surprise >= 0 ? "+" : ""}${Math.round(e.surprise * 100)}%)` : ""}`).join(" · ")}</p></div>` : "";
   cell.innerHTML = `<p class="muted small">Market price <span data-price></span></p>
     <div class="mover-story">${reasons}${effect}${earnings}
+    ${Object.keys(d.social || {}).length ? `<div class="wide"><h5>On social media</h5>${socialLines(d.social)}</div>` : ""}
     <div class="wide"><h5>Its insiders' filings over the past year</h5>${filingsHTML(d.filings, d.filing_delays, 365, false)}</div>
     <div class="wide"><h5>Its news, the last 30 days</h5>${headlinesHTML(d.headlines, false)}</div></div>`;
   watchPrice($("[data-price]", cell), symbol);         // until the story closes or the page draws it again

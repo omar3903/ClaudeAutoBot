@@ -89,12 +89,12 @@ export function fmtWhen(s) {
   const d = parseDate(s);
   return isNaN(d) ? s : d.toDateString() === new Date().toDateString() ? fmtClock(s) : fmtTime(s);
 }
-/** A market time, shown in New York time like the scan settings. */
+/** A market time, shown in New York time like the scan settings - with its date when the weekday could be another week's. */
 export function fmtEt(s) {
   if (!s) return "–";
-  const d = parseDate(s);
+  const d = parseDate(s), date = Math.abs(d - Date.now()) > 6 * 864e5 ? { month: "short", day: "numeric" } : {};
   return isNaN(d) ? s : d.toLocaleString(undefined,
-    { weekday: "short", hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" }) + " ET";
+    { weekday: "short", ...date, hour: "2-digit", minute: "2-digit", timeZone: "America/New_York" }) + " ET";
 }
 
 /* ---------- small per-browser preferences ---------- */

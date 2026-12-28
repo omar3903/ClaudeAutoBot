@@ -165,12 +165,16 @@ def test_a_quoted_value_with_a_unicode_line_separator_stays_one_line(env, monkey
     assert after["IBKR_HOST"] == before["IBKR_HOST"] and after["FINNHUB_API_KEY"] == "abcd1234efgh5678"
 
 
-def test_the_news_key_has_its_own_group_and_stays_secret(env, monkeypatch):
-    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
-    assert "FINNHUB_API_KEY" not in {r["key"] for r in ss.describe(env)}
-    assert ss.write({"FINNHUB_API_KEY": "abcd1234efgh5678"}, env) == ["FINNHUB_API_KEY"]
-    [row] = ss.describe(env, fields=ss.SIGNAL_FIELDS)
-    assert row["secret"] and row["set"] and row["hint"] == "…5678" and "abcd1234" not in repr(row)
+def test_the_signals_keys_have_their_own_group_and_stay_secret(env, monkeypatch):
+    keys = {"FINNHUB_API_KEY": "abcd1234efgh5678", "ADANOS_API_KEY": "sk_live_made_up_9012"}
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    assert not set(keys) & {r["key"] for r in ss.describe(env)}
+    assert ss.write(keys, env) == sorted(keys)
+    rows = ss.describe(env, fields=ss.SIGNAL_FIELDS)
+    assert [r["key"] for r in rows] == list(keys) and all(r["secret"] and r["set"] for r in rows)
+    assert [r["hint"] for r in rows] == ["…5678", "…9012"]
+    assert "abcd1234" not in repr(rows) and "made_up" not in repr(rows)
 
 
 def test_the_hidden_characters_these_tests_use_are_written_as_escapes():

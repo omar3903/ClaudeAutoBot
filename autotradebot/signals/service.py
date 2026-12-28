@@ -15,6 +15,10 @@ headlines when it is installed. A new 8-K's acceptance time is taken from the fi
 own page, once, because SEC's list of a company's filings can give it hours off
 (signals/accepted.py).
 
+Social media: how much stocks are talked about on Reddit and X and in what tone, from lists read
+at their own times and, in between, about the stocks the app has plays in (signals/social.py). It is
+shown and kept, and nudges nothing.
+
 After each pass the signal book is rebuilt and ``signals.updated`` published.
 """
 
@@ -47,6 +51,7 @@ from .form4 import InsiderTrade, parse_form4
 from .insiders import InsiderSettings, filing_delays, insider_signals
 from .news import NewsItem, eight_k_news, ibkr_headline, is_material
 from .sentiment import HeadlineSentiment, symbol_sentiment
+from .social import SocialFeed
 from .store import SignalStore
 
 log = logging.getLogger(__name__)
@@ -73,13 +78,15 @@ class SignalService:
     def __init__(self, cfg: Any, store: SignalStore, book: SignalBook, state_path: Path, *,
                  watched: Callable[[], Iterable[str]], news_source: Callable[[], Any],
                  con_ids: Callable[[Sequence[str]], Dict[str, int]],
+                 plays: Callable[[], Tuple[Iterable[str], Iterable[str]]] = lambda: ((), ()),
                  finnhub_key: Callable[[], str] = lambda: os.environ.get("FINNHUB_API_KEY", ""),
-                 sec: SecHttp = SEC, sentiment: Optional[HeadlineSentiment] = None,
+                 sec: SecHttp = SEC, sentiment: Optional[HeadlineSentiment] = None, social: Optional[SocialFeed] = None,
                  today: Callable[[], dt.date] = lambda: clock.now_ny().date(),
                  now: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.timezone.utc), bus: Any = BUS) -> None:
         self.cfg, self.store, self.book, self.sec, self.bus = cfg, store, book, sec, bus
         self.state_path = state_path
         self.sentiment = sentiment or HeadlineSentiment()
+        self.social = social or SocialFeed(cfg, store, book, plays=plays, now=now, stopping=self._stopping)
         self.settings = InsiderSettings(
             window_days=cfg.insider_window_days, history_days=cfg.insider_history_days, buy_floor=cfg.buy_floor,
             buy_full=cfg.buy_full, sell_floor=cfg.sell_floor, sell_full=cfg.sell_full,
@@ -104,9 +111,13 @@ class SignalService:
     # ---- the loop ------------------------------------------------------------ #
     def run(self, stop: threading.Event) -> None:
         self._stop = stop
+        if self.cfg.social:
+            self._safely("social media", self.social.restore)
         stop.wait(20.0)                                  # let the app connect first
         while not stop.is_set():
             with self._checking:
+                if self.cfg.social:                      # first: its lists take seconds, a first start's filings minutes
+                    self._safely("social media", self.poll_social)
                 if time.monotonic() - self._insiders_at >= self.cfg.insider_poll_minutes * 60:
                     self._safely("insider filings", self.poll_insiders)
                     self._insiders_at = time.monotonic()
@@ -119,7 +130,7 @@ class SignalService:
             stop.wait(15.0)
 
     def check_now(self) -> Dict[str, Any]:
-        """Read the filings and the news straight away, in the background - after adding a Finnhub key,
+        """Read the filings, the news and social media straight away, in the background - after adding a key,
         say. The loop's own passes wait for it."""
         if not self.cfg.enabled:
             return {"ok": False, "reason": "The signals are off (signals.enabled in config.yaml)."}
@@ -128,6 +139,8 @@ class SignalService:
 
         def check() -> None:
             with self._checking:
+                if self.cfg.social:
+                    self._safely("social media", lambda: self.poll_social(asked=True))
                 self._safely("insider filings", self.poll_insiders)
                 self._safely("news", self.poll_news)
                 self._insiders_at = self._news_at = time.monotonic()
@@ -135,7 +148,8 @@ class SignalService:
                     self._safely("earnings calendar", self.poll_calendar)
                     self._calendar_at = time.monotonic()
         threading.Thread(target=check, name="signals-check", daemon=True).start()
-        return {"ok": True, "note": "Checking the insider filings and the news now - the page updates when it's done."}
+        what = "the insider filings, the news and social media" if self.cfg.social else "the insider filings and the news"
+        return {"ok": True, "note": f"Checking {what} now - the page updates when it's done."}
 
     def _safely(self, what: str, step: Callable[[], Any]) -> None:
         self._misses, note = [], ""
@@ -417,6 +431,15 @@ class SignalService:
         self.store.set_sentiment({key: score for (key, _), score in zip(rows, scores)})
         return len(scores)
 
+    # ---- social media ---------------------------------------------------------- #
+    def poll_social(self, asked: bool = False) -> None:
+        """Reads the lists to be read now, or when someone ``asked`` for it, and asks about the app's own stocks when it
+        may."""
+        lists = self.social.due(asked)
+        self.social.read(lists)
+        if self.social.ask() or lists:
+            self.bus.publish("signals.updated", report={"social": lists})
+
     # ---- for the dashboard ----------------------------------------------------- #
     def state(self) -> Dict[str, Any]:
         signals = sorted(self.book.all(), key=lambda s: (-max(s.buying.score if s.buying else 0.0,
@@ -436,10 +459,11 @@ class SignalService:
             "headlines": self.store.news(None, now - dt.timedelta(days=self.cfg.news_lookback_days), PAGE_HEADLINES),
             "calendar": {"fetched_at": self.calendar.fetched_at, "reports": len(self.calendar),
                          "hours": self.cfg.calendar_hours},
+            "social": self.social.state(self._watched()) if self.cfg.enabled and self.cfg.social else None,
         }
 
     def symbol_state(self, symbol: str) -> Dict[str, Any]:
-        """One stock's signals, its insiders' filings over the past year and its recent news."""
+        """One stock's signals, its insiders' filings over the past year, its recent news and what is said about it."""
         signals = self.book.get(symbol)
         filings = self.store.insider_filings(self._today() - dt.timedelta(days=self.cfg.insider_history_days), [symbol])
         since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=PAGE_DAYS)
@@ -447,7 +471,7 @@ class SignalService:
         upcoming = next_report(reports, clock.now_ny())
         return {"symbol": symbol, "signals": self._signal_row(signals) if signals else None, "filings": filings,
                 "filing_delays": filing_delays(filings), "headlines": self.store.news([symbol], since, PAGE_HEADLINES),
-                "earnings": reports[-6:],
+                "earnings": reports[-6:], "social": self.social.readings(symbol) if self.cfg.social else {},
                 "next_earnings": {**upcoming, "sessions": sessions_until(upcoming, clock.now_ny())} if upcoming else None}
 
     def _signal_row(self, signals) -> Dict[str, Any]:
