@@ -1,6 +1,6 @@
 """Read and update the machine-local ``.env`` from the dashboard.
 
-Only a fixed allow-list - the IB Gateway settings and the signals' news key - can be written. Values are
+Only a fixed allow-list - the IB Gateway settings and the signals' keys - can be written. Values are
 validated (no line breaks or other hidden characters, so nothing can smuggle
 extra lines into the file, and no ``$``), the file is read without ``${VAR}``
 expansion, so one setting can't show another's value,
@@ -50,10 +50,12 @@ FIELDS: Tuple[EnvField, ...] = (
              help="auto = real-time if you're subscribed, otherwise delayed"),
     EnvField("IBKR_READONLY", "Read-only (data only, never send orders)", kind="bool"),
 )
-#: keys for the signals' news feeds - shown in their own part of the Connections panel
+#: keys for the signals' feeds - shown in their own part of the Connections panel
 SIGNAL_FIELDS: Tuple[EnvField, ...] = (
     EnvField("FINNHUB_API_KEY", "Finnhub API key", secret=True,
              help="Optional: a free key from finnhub.io adds company news to the signals"),
+    EnvField("ADANOS_API_KEY", "Adanos API key", secret=True,
+             help="Optional: a free key from adanos.com adds what is said about stocks on X and Reddit, and in what tone"),
 )
 _BY_KEY = {f.key: f for f in FIELDS + SIGNAL_FIELDS}
 

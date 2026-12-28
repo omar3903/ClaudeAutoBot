@@ -6,6 +6,9 @@ play's score and takes as much from a short; unusual insider selling takes up to
 ``insider_selling`` from a long and adds half of that to a short; the news moves a
 play by up to ``news`` either way once enough headlines are scored. Every nudge is
 written into the play's evidence, so it can be seen and measured.
+
+What is said about the stock on social media (signals/social.py) is written there too and
+nudges nothing.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from ..core.enums import Side
 from ..core.models import Play
 from .insiders import InsiderSignal
+from .social import FRESH, SocialList, unusual_note
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,7 @@ class SignalBook:
         self._by_symbol: Dict[str, SymbolSignals] = {}
         self._stories: Dict[str, Tuple[dt.datetime, List[Dict[str, Any]]]] = {}
         self._earnings: Dict[str, List[Dict[str, Any]]] = {}
+        self._social: Dict[str, SocialList] = {}
         self._lock = threading.Lock()
 
     def set_insiders(self, found: Mapping[str, Tuple[Optional[InsiderSignal], Optional[InsiderSignal]]]) -> None:
@@ -120,6 +125,19 @@ class SignalBook:
         with self._lock:
             return list(self._earnings.get(symbol, []))
 
+    def set_social(self, lists: Mapping[str, SocialList]) -> None:
+        """The social-media lists read last, one per source."""
+        with self._lock:
+            self._social = dict(lists)
+
+    def social_for(self, symbol: str, now: Optional[dt.datetime] = None) -> Dict[str, Dict[str, Any]]:
+        """What the lists of the last 12 hours say about the stock, by source; those it isn't on are left out."""
+        now = now or dt.datetime.now(dt.timezone.utc)
+        with self._lock:
+            lists = [found for found in self._social.values() if now - found.read_at <= FRESH]
+        readings = {found.source: found.reading(symbol) for found in lists}
+        return {source: r for source, r in readings.items() if r}
+
     def get(self, symbol: str) -> Optional[SymbolSignals]:
         with self._lock:
             return self._by_symbol.get(symbol)
@@ -135,7 +153,14 @@ class SignalBook:
         return [s.symbol for s in sorted(found, key=lambda s: -s.buying.score)]
 
     def apply(self, play: Play) -> None:
-        """Nudge ``play``'s score by its stock's signals and note why in its evidence."""
+        """Nudge ``play``'s score by its stock's signals and note why in its evidence. What is said about the stock on
+        social media is noted there as well, and nudges nothing."""
+        social = self.social_for(play.symbol)
+        if social:
+            play.evidence["social"] = social
+            note = unusual_note(social)
+            if note:
+                play.evidence["social_note"] = note
         signals = self.get(play.symbol)
         if signals is None:
             return

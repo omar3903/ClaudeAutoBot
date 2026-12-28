@@ -48,9 +48,10 @@ function render(d) {
     </section>
 
     <section class="conn">
-      <h4>Company news <span class="muted">· optional, for the signals</span></h4>
-      <p class="muted small">Insider trades and 8-K filings come from SEC, and headlines from IBKR, without any key.
-        A free Finnhub key adds more company news.</p>
+      <h4>Company news and social media <span class="muted">· optional, for the signals</span></h4>
+      <p class="muted small">Insider trades and 8-K filings come from SEC, headlines from IBKR, and how often Reddit names a stock from
+        ApeWisdom, without any key. A free Finnhub key adds more company news; a free Adanos key adds what is said on X and
+        Reddit and in what tone. Both of those see which stocks the bot asks about.</p>
       <form class="field-grid" id="form-signals">${(d.signal_fields || []).map(fieldHTML).join("")}</form>
       <div class="row-gap"><button class="mini" id="signals-save">Save</button></div>
     </section>

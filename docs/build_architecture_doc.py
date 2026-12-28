@@ -169,7 +169,7 @@ def elbow(s: Svg, a, b, label=None, dash=None, end="arr", start=None, via="h", s
 def fig_components() -> str:
     s = Svg(720, 700)
     # browser
-    ui = s.box(20, 15, 680, 58, "Dashboard  (autotradebot/web/  -  index.html, styles.css, 30 ES modules, no build step)",
+    ui = s.box(20, 15, 680, 58, "Dashboard  (autotradebot/web/  -  index.html, styles.css, 31 ES modules, no build step)",
                ["opens http://127.0.0.1:8787  -  REST calls for actions, a WebSocket for live events (every panel"
                 " re-renders from the engine snapshot)"], fill="#f5f9ff", title_fill="#dbe7fb")
     # server
@@ -203,8 +203,8 @@ def fig_components() -> str:
                lsize=8.5)
     pr = s.box(cols[0], r2, cw, ch, "PairDesk", ["pairs/  cointegrated pairs,", "z-score bands, both legs"],
                lsize=8.5)
-    sg = s.box(cols[1], r2, cw, ch, "SignalService", ["signals/  SEC Form 4, 8-K,", "IBKR / Finnhub news,",
-                                                    "FinBERT sentiment"], lsize=8.5)
+    sg = s.box(cols[1], r2, cw, ch, "SignalService", ["signals/  SEC Form 4, 8-K,", "IBKR / Finnhub news, FinBERT,",
+                                                    "X and Reddit (shown only)"], lsize=8.5)
     rp = s.box(cols[2], r2, cw, ch, "ReplayRunner", ["research/  backtest with", "costs + held-out third,",
                                                    "worker processes"], lsize=8.5)
     jn = s.box(cols[3], r2, cw, ch, "Journal + MarketRegime", ["research/journal.py 16:15 review,",
@@ -227,7 +227,7 @@ def fig_components() -> str:
                                                                           "news, account, orders"], lsize=8.5,
                fill="#fff7e6")
     db = s.box(260, 510, 200, 50, "SQLite  data/autotradebot.sqlite", ["(MySQL if DATABASE_URL is set)",
-                                                                       "13 tables - see figure 6"], lsize=8.5,
+                                                                       "14 tables - see figure 6"], lsize=8.5,
                fill="#f0fff0")
     fs = s.box(40, 510, 200, 50, "Files under data/", ["bars/, cache/, watchlists/, journal/,",
                                                        "research/, signals/, runtime.json"], lsize=8.5,
@@ -235,11 +235,13 @@ def fig_components() -> str:
     connect(s, cn, gw, "TCP socket (ib_async)")
     connect(s, rep, db, "SQL")
     connect(s, md, fs, "pickle / JSON")
-    ext = s.box(40, 590, 640, 70, "External HTTP sources (requests)", [
+    ext = s.box(40, 590, 640, 82, "External HTTP sources (requests)", [
         "SEC EDGAR: company financials (companyfacts), Form 4 insider trades, 8-K earnings dates      "
         "Nasdaq Trader: the list of US stocks and ADRs",
         "ECB: reference exchange rates (fallback for FX)      Finnhub (optional, with a key): company news, "
         "earnings calendar",
+        "ApeWisdom: how often Reddit names a stock      Adanos (optional, with a key): what X and Reddit say about "
+        "stocks, and in what tone",
         "Hugging Face (optional): the FinBERT model for headline sentiment, downloaded once"], lsize=8.5,
         fill="#fff")
     s.line(140, 590, 140, 470, end="arr", dash="4,3")
@@ -432,6 +434,8 @@ def fig_er() -> str:
                                                 "role, title, code (P/S)", "trade_date, shares, price",
                                                 "planned, direct, offering, filed"])
     fr = ent(500, 567, 200, "filings_read", ["accession  PK", "form, filed, trades, read_at"])
+    so = ent(500, 632, 200, "social_readings", ["day + part + source + symbol  PK", "read_at, mentions, spread",
+                                                 "tone, bull, bear", "attention, usual"])
     st = ent(20, 560, 200, "sim_trades", ["id  PK, run_id, ran_at", "strategy, symbol, side, timeframe",
                                            "entered_at, exited_at, entry, exit", "r, exit_reason, mfe_r, held_out",
                                            "features (JSON), feature_schema"], fill="#f3f0ff")
@@ -445,7 +449,7 @@ def fig_er() -> str:
                     "at start-up (persistence/db.py _add_missing_columns).", 8.5, fill="#555")
     s.text(20, 764, "Shaded: what a model learns from (research/dataset.py) - with trades.entry_context, the three "
                     "populations of the learning guide.", 8.5, fill="#555")
-    return s.render("Figure 6 - The database (persistence/models_orm.py): thirteen tables, SQLite by default.")
+    return s.render("Figure 6 - The database (persistence/models_orm.py): fourteen tables, SQLite by default.")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -555,7 +559,8 @@ def fig_threads(journal_s, pairs_s) -> str:
         ("snapshot-loop", "every 30 s (10 s while day-trading): connections.refresh(), Gateway watch, "
                           "get_account(), reconcile records, publish account.snapshot"),
         ("orders-loop", "every 5 s: the list of orders working at the broker, for the dashboard"),
-        ("signals-loop", "every 15 s: SEC Form 4 feed (3 min), news (15 min), Finnhub calendar (6 h)"),
+        ("signals-loop", "every 15 s: SEC Form 4 feed (3 min), news (15 min), Finnhub calendar (6 h), social media at "
+                         "its own times"),
         ("journal-loop", f"every {journal_s:.0f} s: earnings-ahead warnings on positions; the 16:15 review "
                          "when due (+ the movers report)"),
         ("pairs-loop", f"every {pairs_s:.0f} s: refresh the pair list after a new session, watch z-scores, "
@@ -936,7 +941,7 @@ def build() -> str:
          "<code>account.allow_live_mode</code>)"),
         ("Dashboard", "Vanilla JS ES modules", "No bundler, no framework; <code>state.js</code> is a small "
          "pub/sub store"),
-        ("Tests", "pytest, about 1,600 tests in 73 files", "<code>tests/fakes.py</code> fakes the Gateway; "
+        ("Tests", "pytest, about 1,900 tests in 74 files", "<code>tests/fakes.py</code> fakes the Gateway; "
          "<code>test_page.py</code> runs the dashboard's scripts in node, when it is installed; "
          "<code>-m slow</code> boots the whole engine"),
         ("Optional ML", "transformers + torch (FinBERT)", "Headline sentiment; the app runs without it"),
@@ -963,7 +968,7 @@ def build() -> str:
       '  quant/                    stationarity, cointegration, volatility, regime, bands, sizing, market_model\n'
       '  pairs/                    model, finder, backtest, desk\n'
       '  signals/                  service, store, book, form4, edgar, news, accepted, earnings, finnhub,\n'
-      '                            sentiment, calendar\n'
+      '                            sentiment, calendar, social\n'
       '  data/                     market_data, bars, listings, symbols, sec_edgar, fundamentals, fx, sectors\n'
       '  valuation/                enterprise_value, multiples, dcf, projections, football_field\n'
       '  analysis/                 levels (support/resistance), candles\n'
@@ -1298,6 +1303,10 @@ def build() -> str:
         ("daily_reviews", "the 16:15 review per session (JSON) plus its headline numbers", "JournalOps"),
         ("news_items", "a headline from IBKR, SEC 8-K or Finnhub, with FinBERT sentiment", "SignalStore"),
         ("insider_trades / filings_read", "Form 4 open-market trades and which filings were parsed", "SignalStore"),
+        ("social_readings", "what X and Reddit said about a stock on a day - posts, tone, attention against its usual: "
+         "as on the list last read before the open (part pre), on the one last read that day (day), and when the app "
+         "asked about it by name because it had a play in it (own; without a count when the service doesn't know the "
+         "stock). Shown and kept to be measured; no score or order uses it", "SignalStore"),
         ("pair_trades", "a two-leg pair position with its z-score model and both trade ids", "PairDesk"),
         ("sim_trades", "one simulated trade of a replay run, with the play's features at the signal, a held_out "
          "flag, and what the stock's own drift made (drift_r) and costs took (cost_r) while it was held",
@@ -1363,7 +1372,7 @@ def build() -> str:
          "are masked, and a line repeated while the Gateway is away is written every 15 minutes with a count"),
     ]))
     A('<h3>Configuration precedence</h3>')
-    A('<ol><li><code>.env</code> (secrets: IBKR host/ports/client id/account, Finnhub key, DATABASE_URL). '
+    A('<ol><li><code>.env</code> (secrets: IBKR host/ports/client id/account, Finnhub and Adanos keys, DATABASE_URL). '
       'Written only through the Connections panel by <code>secrets_store.py</code>, an allow-listed writer.</li>'
       '<li><code>config/config.yaml</code>: defaults for every section (<code>config.py</code> AppConfig: account, '
       'risk, scanner, strategies, valuation, execution, exit_manager, autopilot, noise, replay, journal, pairs, '
@@ -1500,7 +1509,8 @@ def build() -> str:
         ("results.js, yardstick.js", "the Results page: one account at a time, session by session - before "
          "commissions, the commissions, after them, in R - beside the S&amp;P 500 fund held, and bought at each open "
          "and sold at each close, over the same sessions"),
-        ("signals.js, pairs.js, connections.js, quit.js", "the Signals page, the pairs desk, the Connections "
+        ("signals.js, social.js, pairs.js, connections.js, quit.js", "the Signals page and its social-media "
+         "table, the pairs desk, the Connections "
          "drawer (routing, .env), the quit dialog"),
     ]))
     A('<h3>REST routes (server/app.py)</h3>')

@@ -1,22 +1,25 @@
 """Where the signals are kept: insider trades, the SEC filings already read (so none
-is fetched twice), and company news with its sentiment."""
+is fetched twice), company news with its sentiment, and the social-media lists."""
 
 from __future__ import annotations
 
 import datetime as dt
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, insert, select
 
 from ..persistence.db import session_scope
-from ..persistence.models_orm import FilingRead, InsiderTradeLog, NewsLog
+from ..persistence.models_orm import FilingRead, InsiderTradeLog, NewsLog, SocialLog
+from ..util import clock
 from .accepted import UTC, superseded
 from .edgar import FilingRef
 from .form4 import BUY, InsiderTrade
 from .news import NewsItem
+from .social import SocialList, SocialRow
 
 _TRADE_FIELDS = ("accession", "line", "symbol", "issuer_cik", "issuer_name", "owner_cik", "owner_name", "role",
                  "title", "code", "trade_date", "shares", "price", "shares_after", "planned", "direct", "offering")
+_SOCIAL_FIELDS = ("symbol", "mentions", "spread", "tone", "bull", "bear", "attention", "usual")
 _CHUNK = 500                       # keys per IN (...) - SQLite caps a statement's parameters
 
 
@@ -125,6 +128,41 @@ class SignalStore:
                 row = s.get(NewsLog, key)
                 if row is not None:
                     row.sentiment, row.sentiment_conf = float(score), float(confidence)
+
+    # ---- social media -------------------------------------------------------- #
+    def save_social(self, found: SocialList) -> None:
+        """Keeps the list in place of the one read earlier in the same part of the day - before the open, or since -
+        and each stock asked about by name, once a day."""
+        at = found.read_at.astimezone(clock.NY)
+        place = {"day": at.date(), "part": "pre" if at.time() < clock.OPEN else "day", "source": found.source}
+        said = [(r, {f: getattr(r, f) for f in _SOCIAL_FIELDS}) for r in found.rows]
+        listed = [{**place, "read_at": _naive_utc(found.read_at), **row} for r, row in said if not r.asked_at]
+        with session_scope() as s:
+            s.execute(delete(SocialLog).filter_by(**place))
+            if listed:
+                s.execute(insert(SocialLog), listed)
+            for r, row in said:
+                if r.asked_at:
+                    s.merge(SocialLog(**{**place, "part": "own"}, read_at=_naive_utc(r.asked_at), **row))
+
+    def last_social(self, since: dt.datetime) -> List[SocialList]:
+        """Each source's last list, if it was read on the day of ``since`` or later, with the stocks asked about by name
+        that day."""
+        out: List[SocialList] = []
+        recent, own = SocialLog.day >= since.astimezone(clock.NY).date(), SocialLog.part == "own"
+        with session_scope() as s:
+            last = select(SocialLog.source, func.max(SocialLog.read_at)).where(recent, ~own).group_by(SocialLog.source)
+            for source, at in s.execute(last).all():
+                read_at = at.replace(tzinfo=UTC)
+                on = select(SocialLog).where(SocialLog.day == read_at.astimezone(clock.NY).date(), SocialLog.source == source)
+                rows = [_social_row(r) for r in s.scalars(on.where(~own, SocialLog.read_at == at))]
+                rows += [_social_row(r, r.read_at.replace(tzinfo=UTC)) for r in s.scalars(on.where(own))]
+                out.append(SocialList(source, read_at, tuple(rows)))
+        return out
+
+
+def _social_row(r: SocialLog, asked_at: Optional[dt.datetime] = None) -> SocialRow:
+    return SocialRow(**{f: getattr(r, f) for f in _SOCIAL_FIELDS}, asked_at=asked_at)
 
 
 def _trade(r: InsiderTradeLog) -> InsiderTrade:

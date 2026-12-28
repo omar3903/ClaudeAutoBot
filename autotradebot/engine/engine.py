@@ -254,7 +254,7 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         self.signals = SignalService(cfg.signals, SignalStore(), self.signal_book, data_dir / "signals" / "state.json",
                                      watched=self._signal_watchlist,
                                      news_source=lambda: self.md.source if self.md.attached else None,
-                                     con_ids=self.scanner.con_ids)
+                                     con_ids=self.scanner.con_ids, plays=self._stocks_to_ask_about)
 
         #: set while quitting with positions still open - everything but exits is locked
         self.quit_state: Optional[Dict[str, Any]] = saved["quit"] if isinstance(saved.get("quit"), dict) else None
@@ -1104,6 +1104,14 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
         """The stocks whose news the signals follow: those held, then the day's hot list."""
         wl = self.scanner.watchlist
         return list(dict.fromkeys([t["symbol"] for t in self._open_trades()] + (wl.hot_symbols() if wl else [])))
+
+    def _stocks_to_ask_about(self) -> Tuple[List[str], List[str]]:
+        """For the requests to social media that name stocks: those held, those with a play Autopilot would take and those
+        with one of a setup ticked under Only these setups, and then every stock on offer to fill a request up - each best
+        play first."""
+        offered = [p for p in self.board.ranked() if p.status is PlayStatus.PROPOSED]
+        ticked = [p.symbol for p in offered if p.strategy in self.autopilot.strategies]
+        return [*(t["symbol"] for t in self._open_trades()), *self._ap_candidates, *ticked], [p.symbol for p in offered]
 
     def _scan_loop(self) -> None:
         self._stop.wait(2.0)
@@ -3859,9 +3867,10 @@ class TradingEngine(ResearchOps, JournalOps, PairsOps, CapitalOps, QuitOps, DayS
                   "reward_risk", "confidence", "score", "rationale", "suggested_qty", "dollar_risk",
                   "extended_hours_ok", "status", "trade_id", "noise", "confirmations", "created_at", "expires_at",
                   "last_price", "last_at", "autopilot", "record")
-    #: the evidence the table reads: the signals' nudge to the score and why, and the expected R (the detail
-    #: panel says what it assumes; the play's line states the setup's measured record instead, row["record"])
-    ROW_EVIDENCE = ("signal_nudge", "signal_reasons", "expected_r")
+    #: the evidence the table reads: the signals' nudge to the score and why, unusual talk about the stock, and the
+    #: expected R (the detail panel says what it assumes; the play's line states the setup's measured record
+    #: instead, row["record"])
+    ROW_EVIDENCE = ("signal_nudge", "signal_reasons", "social_note", "expected_r")
 
     @classmethod
     def _slim(cls, row: Dict[str, Any]) -> Dict[str, Any]:

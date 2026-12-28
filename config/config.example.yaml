@@ -310,8 +310,9 @@ journal:
   movers: 10
 
 signals:
-  # What a company's insiders buy and sell (SEC Form 4 filings) and what the news says
-  # about it (IBKR news, SEC 8-K filings, and Finnhub with a free key in Connections).
+  # What a company's insiders buy and sell (SEC Form 4 filings), what the news says
+  # about it (IBKR news, SEC 8-K filings, and Finnhub with a free key in Connections),
+  # and what is said about it on social media.
   # Unusual insider buying creates swing buy plays; insider selling and the news only
   # nudge the scores of other plays. Headlines are scored by FinBERT on this computer.
   enabled: true
@@ -333,6 +334,15 @@ signals:
   boost_news: 0.06                    # at a news sentiment of +1 or -1
   calendar_hours: 6                   # Finnhub's earnings calendar (needs the key): how often it's read...
   calendar_days_ahead: 30             # ...and how far ahead
+  # Social media is shown and kept with each play; it moves no score and no order.
+  social: true
+  social_poll_minutes: 30             # how often Reddit's mentions are counted (ApeWisdom, no key), 4 AM to 8 PM ET
+  # The posts on X and Reddit and their tone come from Adanos, with a free key in Connections: 250 requests a month.
+  # When its lists of the most talked about stocks are read on a trading day, New York time, three requests each time
+  # (keep the quotes)...
+  social_times: ["09:05"]
+  # ...and how many requests a trading day ask X about the stocks this app has plays in, ten stocks each (0 = none).
+  social_requests: 7
 
 database:
   echo_sql: false

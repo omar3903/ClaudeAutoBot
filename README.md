@@ -1706,7 +1706,7 @@ has read at least half the watch stocks.
 
 ---
 
-## Signals — insider trades and company news
+## Signals — insider trades, company news and social media
 
 A background service (`autotradebot/signals/`) watches what happens off the price chart. It is on by default
 (`signals.enabled` in `config.yaml`; `SIGNALS_ENABLED=0` turns it off, and the tests do).
@@ -1725,7 +1725,8 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
 **Company news**
 - Every 15 minutes, for the stocks held, the hot list and those with unusual insider buying (up to 40): IBKR
   headlines (on a paper account mostly Briefing.com columns and analyst actions), SEC 8-K filings (material items
-  such as earnings or an officer leaving), and Finnhub stories with a free key (Connections → Company news).
+  such as earnings or an officer leaving), and Finnhub stories with a free key (Connections → Company news and
+  social media).
 - **When an 8-K was filed** (`autotradebot/signals/accepted.py`). SEC's list of a company's filings gives each
   one an acceptance time marked as UTC, and on a new filing the mark can't be trusted: the list has shown New
   York's clock time under it - four or five hours early, so an earnings release filed after the close looks
@@ -1752,6 +1753,41 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   downloaded from Hugging Face the first time a headline is scored and cached under `~/.cache/huggingface`.
   It is pinned to one upload of the model, and once that is in the cache it loads from there without
   contacting Hugging Face. Without FinBERT headlines carry no sentiment and the news nudge does nothing.
+
+**Social media** (`autotradebot/signals/social.py`)
+- **How often Reddit names a stock** (no key needed): the posts and comments on its stock forums over the last 24
+  hours and the 24 before, counted by ApeWisdom. Read every 30 minutes from 4 AM to 8 PM New York on trading days
+  and every four hours otherwise.
+- **What X and Reddit say, and in what tone** (a free key from adanos.com, typed into Connections → Company news and
+  social media): for each stock the posts since the evening before, the people (X) or threads (Reddit) behind them, the
+  share that sounds bullish and bearish, and an attention score from 0 to 100, for the day so far and for each whole day
+  before. The free plan answers 250 requests a month, so they are spent where they count:
+  - at 9:05 on a trading day (`signals.social_times`) the 200 stocks with the most attention on X and the 100 on
+    Reddit, three requests;
+  - from then to the close, up to seven requests (`signals.social_requests`) that ask X by name about stocks the app
+    plays and its list leaves out, ten in each, at least 15 minutes apart. The stocks held, those Autopilot would
+    take and those of a setup ticked under *Only these setups* call for one; the best of the other plays fill it up.
+    What X says of a stock is good for the day, and one Adanos doesn't know has no reading.
+
+  That is 230 in the longest month. After a failure the app waits 10 minutes, then 20 and so on up to three hours. Those
+  don't count against the month; an answer nobody can use does, so after five of them in a row it is one try a day. The
+  lists leave out most of the stocks this app plays, so without the second kind few plays would have a reading. Adanos
+  sees which stocks are asked about that way; ApeWisdom hands out its whole list and sees none.
+- **Unusual talk** is at least 10 posts with an attention score 20 points above the stock's own usual (the middle of the
+  days before), or a third of what is left to 100 where that is less: the score climbs ever more slowly, and from 80 a
+  third takes about five times the posts. In ApeWisdom's counts it is three times the mentions of the day before. Being
+  talked about a lot isn't unusual for a stock that always is.
+- **Tone** is set against the other stocks: most stocks are talked up, so what a stock's posts say only means
+  something next to the typical one of the day's list. 15 points away from it reads *more* or *less bullish than most
+  stocks*; under 10 posts say nothing.
+- **It moves nothing.** No score, order, stop or exit uses it. The research finds small effects, before costs, and says
+  that on the next day's price the tone's edge is gone since January 2021 (Cookson, Lu, Mullins and Niessner, *The Social
+  Signal*, Journal of Financial Economics, 2024). It is kept, to be measured on this app's own plays first: of each day
+  the lists as last read before the open and as last read that day, and every stock asked about; and with a play what
+  was said at the last scan that found it, with a trade at its entry. Each reading has its time, since talk may follow a
+  move as well as go before it.
+- Neither service is run by the app's makers, and either may change or stop. Then the Signals page says so and everything
+  else goes on.
 
 **What the signals do**
 - **Insider buying** (`insider_buying`, a swing setup): unusual buying in the last 10 days, while the stock is no
@@ -1783,15 +1819,17 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   the moment it was published, and the S&P 500 ETF's candles feed the market model), so as the store
   grows, Autopilot learns to skip them the way it learns the statistical checks. The earnings flag
   needs a calendar history the app doesn't keep.
-- They are kept in the `insider_trades`, `filings_read` and `news_items` tables, the calendar in
+- They are kept in the `insider_trades`, `filings_read`, `news_items` and `social_readings` tables, the calendar in
   `data/signals/earnings_calendar.json`, the replay's earnings history (when SEC accepted each company's
   earnings releases) in `data/signals/earnings/`, and the acceptance times read from filings' own headers in
   `data/signals/sec_accepted.json`.
 
 **The Signals page** (header → **Signals**)
 - **Sources**: when SEC's filings and the news were last read, whether IBKR's news feeds are connected, whether a
-  Finnhub key is saved, FinBERT's state and how many headlines it has scored, and any check that failed.
-  **Check now** reads the filings and the news straight away (after adding a Finnhub key, say).
+  Finnhub key is saved, FinBERT's state and how many headlines it has scored, when social media was last read and how
+  many of the month's requests are left, and any check that failed. **Check now** reads the filings, the news and how
+  often Reddit names each stock straight away, and tries again what failed. The lists of X and Reddit stay as read at
+  their set time: every reading uses some of the month's requests.
 - **Stocks with signals**: insider buying and selling (score, dollars, insiders, who), the news tone, recent
   material 8-Ks, and exactly what each does to a long and a short play's score. Click a stock for its insiders'
   filings over the past year, why the wave counts as unusual, and its news of the last 30 days.
@@ -1799,7 +1837,10 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   business days late - with the median delay and the share that met SEC's two-business-day deadline. The app
   reads SEC's feed every 3 minutes, so the delay shown is the insiders'.
 - **Headlines**: the latest stories with their source and FinBERT's tone.
-- Plays whose score a signal moved carry a **signal** badge; click it for that stock on the page.
+- **Social media**: the stocks talked about, with their attention, posts and tone on X and Reddit and their mentions on
+  Reddit's forums: unusual talk first, then the stocks the app follows, then the most talked about.
+- Plays whose score a signal moved carry a **signal** badge, and those whose stock is talked about far more than usual a
+  **talk** badge; click either for that stock on the page. A play's detail panel has what was said under *Social media*.
 - API: `GET /api/signals`, `GET /api/signals/stock/{symbol}`, `POST /api/signals/check`.
 
 ## Dashboard controls
@@ -1824,7 +1865,7 @@ A background service (`autotradebot/signals/`) watches what happens off the pric
   named in its status line with how many stocks it failed on (it found nothing on
   them); its first failure each day is logged as a warning with the traceback, the
   rest at DEBUG.
-* **Signals** — insider trades and company news, their sources and what they do to plays (see [Signals](#signals--insider-trades-and-company-news)).
+* **Signals** — insider trades, company news and social media, their sources and what they do to plays (see [Signals](#signals--insider-trades-company-news-and-social-media)).
 * **Reports** — each session's report (see [Reports](#reports--every-session-the-market-and-the-bot));
   a dot marks one you haven't opened.
 * **Scan now** — rescan the hot list and the next buffer names. The plays header
@@ -2354,7 +2395,7 @@ session's close, and enter at the price now.
 | `double_bottom` | swing | twin lows within 4%, 2–7 weeks apart, a 10% rally between - taken **only on the confirming close** above that rally's peak; the stop sits inside the pattern (Bulkowski, Murphy). Tops are the mirror |
 | `week52_breakout` | swing | push to a new 52-week high/low on volume expansion |
 
-Also: `gap_reversion` and `earnings_drift` (see [What the books taught it](#what-the-books-taught-it--the-quantitative-layer)) and `insider_buying` (see [Signals](#signals--insider-trades-and-company-news)).
+Also: `gap_reversion` and `earnings_drift` (see [What the books taught it](#what-the-books-taught-it--the-quantitative-layer)) and `insider_buying` (see [Signals](#signals--insider-trades-company-news-and-social-media)).
 
 ### Valuation — from *Pignataro, Financial Modeling and Valuation* (2nd ed.)
 
@@ -2457,7 +2498,7 @@ autotradebot/
   research/                the replay (replay, runner, history), the evidence weights, the daily journal and the movers report,
                            results.py: the Results page's arithmetic (commissions, estimates, yardsticks), and
                            the event-study bench on daily candles and the ledger of tests
-  signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, the signal book
+  signals/                 SEC Form 4 insider trades, company news, 8-K earnings dates, social media, the signal book
   pairs/                   pairs trading: the model, the finder, the backtest and the desk that trades both legs
   scanner/                 schedule, heat, watchlist, evaluator, filters, the scans
   risk/                    position sizing + PDT guard
